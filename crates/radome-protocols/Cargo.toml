@@ -1,0 +1,32 @@
+[package]
+name = "radome-protocols"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+eventsource-stream.workspace = true
+futures-util.workspace = true
+prost.workspace = true
+prost-reflect.workspace = true
+protox.workspace = true
+radome-auth = { path = "../radome-auth" }
+radome-core = { path = "../radome-core" }
+reqwest.workspace = true
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-tungstenite.workspace = true
+tonic.workspace = true
+ulid.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

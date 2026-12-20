@@ -1,0 +1,45 @@
+# cargo-deny configuration for Radome (https://embarkstudios.github.io/cargo-deny/)
+# Checked in CI by the `cargo-deny` job (`cargo deny check`), both for the root
+# Cargo workspace and for `apps/desktop/src-tauri` (excluded from the workspace,
+# checked via `--manifest-path apps/desktop/src-tauri/Cargo.toml`).
+
+[advisories]
+# Fail on yanked crate versions.
+yanked = "deny"
+# No advisories are ignored. Add entries only with a documented reason.
+ignore = []
+
+[licenses]
+# Require high confidence when inferring a license from license text.
+confidence-threshold = 0.9
+# Permissive / common OSS licenses covering the current dependency tree.
+# A new dependency must use a license from this allow list.
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Unicode-3.0",
+    "Unicode-DFS-2016",
+    "Zlib",
+    "MPL-2.0",
+    "BSL-1.0",
+    "CC0-1.0",
+    "Unlicense",
+    "0BSD",
+    "CDLA-Permissive-2.0",
+    "OpenSSL",
+]
+
+[bans]
+# Report duplicate crate versions as warnings instead of failing.
+multiple-versions = "warn"
+# Warn on wildcard version requirements (e.g. `*`) instead of allowing them.
+wildcards = "warn"
+
+[sources]
+# Only crates.io (the default allowed registry) is permitted as a crate source.
+unknown-registry = "deny"
+unknown-git = "deny"

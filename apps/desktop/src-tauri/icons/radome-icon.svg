@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024" role="img" aria-label="Radome">
+  <title>Radome</title>
+  <rect width="1024" height="1024" rx="228" fill="#4f46e5"/>
+  <g fill="none" stroke="#ffffff" stroke-linecap="round">
+    <path d="M 212 608 A 300 300 0 0 1 812 608" stroke-width="64"/>
+    <path d="M 420 608 A 92 92 0 0 1 604 608" stroke-width="40"/>
+    <path d="M 352 608 A 160 160 0 0 1 672 608" stroke-width="40"/>
+    <path d="M 284 608 A 228 228 0 0 1 740 608" stroke-width="40"/>
+  </g>
+  <circle cx="512" cy="608" r="36" fill="#ffffff"/>
+  <rect x="190" y="656" width="644" height="64" rx="32" fill="#ffffff"/>
+</svg>
