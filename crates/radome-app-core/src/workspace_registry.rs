@@ -119,16 +119,40 @@ fn platform_default_workspace_registry_path() -> Option<PathBuf> {
 
 fn trim_trailing_separators(raw: &str) -> String {
     let trimmed = raw.trim_end_matches(['/', '\\']);
-    if trimmed.is_empty() && !raw.is_empty() {
+    if (trimmed.is_empty() && !raw.is_empty()) || trimmed.ends_with(':') {
         raw.to_owned()
     } else {
         trimmed.to_owned()
     }
 }
 
-fn workspace_path_string(root: &Path) -> String {
+fn normalize_path_components(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::Prefix(prefix) => out.push(prefix.as_os_str()),
+            Component::RootDir => out.push(component.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => match out.components().next_back() {
+                Some(Component::Normal(_)) => {
+                    out.pop();
+                }
+                Some(Component::RootDir | Component::Prefix(_)) => {}
+                _ => out.push(".."),
+            },
+            Component::Normal(part) => out.push(part),
+        }
+    }
+    out
+}
+
+pub(crate) fn workspace_path_string(root: &Path) -> String {
     match std::path::absolute(root) {
-        Ok(absolute) => trim_trailing_separators(&absolute.to_string_lossy()),
+        Ok(absolute) => {
+            let normalized = normalize_path_components(&absolute);
+            trim_trailing_separators(&normalized.to_string_lossy())
+        }
         Err(_) => root.to_string_lossy().trim().to_owned(),
     }
 }
@@ -318,20 +342,22 @@ impl AppCoreState {
         let mut current_name = None;
         if let Some(root) = &current_root {
             let root_path = workspace_path_string(root);
+            active_path = Some(root_path.clone());
             let ws_file = root.join(WORKSPACE_META_DIR).join("workspace.yaml");
-            let config: WorkspaceConfig = read_yaml(&ws_file).map_err(|err| err.to_string())?;
-            current_name = Some(config.name.clone());
-            current = Some(WorkspaceConfigDto {
-                schema_version: config.schema_version,
-                id: config.id,
-                name: config.name,
-                ai_policy: config.ai_policy,
-                path: Some(root_path.clone()),
-            });
-            active_path = Some(root_path);
+            if let Ok(config) = read_yaml::<WorkspaceConfig>(&ws_file) {
+                current_name = Some(config.name.clone());
+                current = Some(WorkspaceConfigDto {
+                    schema_version: config.schema_version,
+                    id: config.id,
+                    name: config.name,
+                    ai_policy: config.ai_policy,
+                    path: Some(root_path),
+                });
+            }
         }
 
         let mut workspaces = Vec::new();
+        let mut active_registry_name: Option<String> = None;
         if let Some(registry_path) = self.configured_registry_path() {
             let registry = load_registry(&registry_path);
             for entry in registry.workspaces {
@@ -344,6 +370,11 @@ impl AppCoreState {
                 } else {
                     entry.name
                 };
+                if let Some(active) = active_path.as_deref()
+                    && workspace_paths_match(&entry.path, active)
+                {
+                    active_registry_name = Some(name.clone());
+                }
                 workspaces.push(WorkspaceEntryDto {
                     path: entry.path,
                     name,
@@ -352,14 +383,19 @@ impl AppCoreState {
             }
         }
 
-        if let (Some(root_path), Some(name)) = (active_path.clone(), current_name) {
+        if let Some(root_path) = active_path.clone() {
+            let readable = current.is_some();
+            let name = current_name
+                .clone()
+                .or(active_registry_name)
+                .unwrap_or_else(|| fallback_entry_name(&root_path));
             workspaces.retain(|entry| !workspace_paths_match(&entry.path, &root_path));
             workspaces.insert(
                 0,
                 WorkspaceEntryDto {
                     path: root_path,
                     name,
-                    available: true,
+                    available: readable,
                 },
             );
             workspaces.truncate(MAX_REGISTRY_ENTRIES);
@@ -722,6 +758,74 @@ mod tests {
     }
 
     #[test]
+    fn list_workspaces_tolerates_corrupt_active_workspace_and_remove_succeeds() {
+        let base = TestDir::new("corrupt-active");
+        let (state, registry_path) = registry_state(base.path());
+        let alpha = base.path().join("alpha");
+        let beta = base.path().join("beta");
+        let alpha_abs = workspace_path_string(&alpha);
+        let beta_abs = workspace_path_string(&beta);
+        let alpha_str = alpha.to_string_lossy().into_owned();
+        let beta_str = beta.to_string_lossy().into_owned();
+        state.init_workspace(alpha_str.clone(), "Alpha").unwrap();
+        state.init_workspace(beta_str, "Beta").unwrap();
+        state.open_workspace(alpha_str).unwrap();
+
+        let ws_yaml = alpha.join(WORKSPACE_META_DIR).join("workspace.yaml");
+        std::fs::write(&ws_yaml, "name: [broken").unwrap();
+
+        let list = state.list_workspaces().unwrap();
+        assert_eq!(list.active_path.as_deref(), Some(alpha_abs.as_str()));
+        assert!(list.current.is_none());
+        assert_eq!(list.workspaces.len(), 2);
+        assert_eq!(list.workspaces[0].path, alpha_abs);
+        assert_eq!(list.workspaces[0].name, "Alpha");
+        assert!(!list.workspaces[0].available);
+        assert_eq!(list.workspaces[1].path, beta_abs);
+        assert_eq!(list.workspaces[1].name, "Beta");
+        assert!(list.workspaces[1].available);
+
+        let list2 = state.remove_workspace_entry(&beta_abs).unwrap();
+        assert_eq!(list2.workspaces.len(), 1);
+        assert_eq!(list2.workspaces[0].path, alpha_abs);
+        let stored = read_registry_json(&registry_path);
+        let entries = stored["workspaces"].as_array().unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0]["path"].as_str(), Some(alpha_abs.as_str()));
+    }
+
+    #[test]
+    fn list_workspaces_tolerates_missing_active_directory() {
+        let base = TestDir::new("missing-active");
+        let (state, _registry_path) = registry_state(base.path());
+        let alpha = base.path().join("alpha");
+        let beta = base.path().join("beta");
+        let alpha_abs = workspace_path_string(&alpha);
+        let beta_abs = workspace_path_string(&beta);
+        state
+            .init_workspace(alpha.to_string_lossy().into_owned(), "Alpha")
+            .unwrap();
+        state
+            .init_workspace(beta.to_string_lossy().into_owned(), "Beta")
+            .unwrap();
+        state
+            .open_workspace(alpha.to_string_lossy().into_owned())
+            .unwrap();
+        std::fs::remove_dir_all(&alpha).unwrap();
+
+        let list = state.list_workspaces().unwrap();
+        assert_eq!(list.active_path.as_deref(), Some(alpha_abs.as_str()));
+        assert!(list.current.is_none());
+        assert_eq!(list.workspaces.len(), 2);
+        assert_eq!(list.workspaces[0].path, alpha_abs);
+        assert_eq!(list.workspaces[0].name, "Alpha");
+        assert!(!list.workspaces[0].available);
+        assert_eq!(list.workspaces[1].path, beta_abs);
+        assert_eq!(list.workspaces[1].name, "Beta");
+        assert!(list.workspaces[1].available);
+    }
+
+    #[test]
     fn removing_entries_updates_registry_and_rejects_active() {
         let base = TestDir::new("remove");
         let (state, registry_path) = registry_state(base.path());
@@ -846,5 +950,159 @@ mod tests {
         let stored = read_registry_json(&registry_path);
         assert!(stored["active_path"].is_null());
         assert_eq!(stored["workspaces"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn init_workspace_rejects_existing_workspace_without_modifying_it() {
+        let base = TestDir::new("existing");
+        let (state, registry_path) = registry_state(base.path());
+        let ws = base.path().join("alpha");
+        let ws_str = ws.to_string_lossy().into_owned();
+        let expected = workspace_path_string(&ws);
+        let ws_yaml = ws.join(WORKSPACE_META_DIR).join("workspace.yaml");
+
+        state.init_workspace(ws_str.clone(), "Alpha").unwrap();
+        let original_yaml = std::fs::read_to_string(&ws_yaml).unwrap();
+
+        let err = state.init_workspace(ws_str, "Other Name").unwrap_err();
+        assert!(err.contains("already exists"), "unexpected error: {err}");
+        assert!(
+            err.contains(&expected),
+            "error should identify the existing workspace path: {err}"
+        );
+
+        assert_eq!(std::fs::read_to_string(&ws_yaml).unwrap(), original_yaml);
+        assert!(state.has_workspace());
+        let list = state.list_workspaces().unwrap();
+        assert_eq!(list.active_path.as_deref(), Some(expected.as_str()));
+        assert_eq!(list.current.as_ref().unwrap().name, "Alpha");
+        assert_eq!(entry_names(&list), vec!["Alpha"]);
+        let stored = read_registry_json(&registry_path);
+        assert_eq!(stored["active_path"].as_str(), Some(expected.as_str()));
+        let entries = stored["workspaces"].as_array().unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0]["name"].as_str(), Some("Alpha"));
+        assert_eq!(entries[0]["path"].as_str(), Some(expected.as_str()));
+    }
+
+    #[test]
+    fn init_workspace_blank_name_defaults_to_radome_workspace() {
+        let base = TestDir::new("blank-name");
+        let (state, registry_path) = registry_state(base.path());
+        let ws = base.path().join("alpha");
+        let expected = workspace_path_string(&ws);
+
+        let raw = state
+            .init_workspace(ws.to_string_lossy().into_owned(), "   ")
+            .unwrap();
+        let dto: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(dto["name"].as_str(), Some("Radome Workspace"));
+        assert_eq!(dto["path"].as_str(), Some(expected.as_str()));
+
+        let stored = read_registry_json(&registry_path);
+        assert_eq!(
+            stored["workspaces"][0]["name"].as_str(),
+            Some("Radome Workspace")
+        );
+        let list = state.list_workspaces().unwrap();
+        assert_eq!(list.current.as_ref().unwrap().name, "Radome Workspace");
+        assert_eq!(entry_names(&list), vec!["Radome Workspace"]);
+    }
+
+    #[test]
+    fn init_workspace_rejects_whitespace_only_path() {
+        let base = TestDir::new("blank-path");
+        let (state, registry_path) = registry_state(base.path());
+
+        let err = state
+            .init_workspace("   \t\n ".to_owned(), "Alpha")
+            .unwrap_err();
+        assert!(
+            err.contains("workspace path cannot be empty"),
+            "unexpected error: {err}"
+        );
+        assert!(!state.has_workspace());
+        assert!(!registry_path.exists());
+
+        let err = state.open_workspace("   ".to_owned()).unwrap_err();
+        assert!(
+            err.contains("workspace path cannot be empty"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn workspace_dto_paths_are_absolute_and_normalized() {
+        let base = TestDir::new("dto-path");
+        let (state, _registry_path) = registry_state(base.path());
+        let ws = base.path().join("alpha");
+        let expected = workspace_path_string(&ws);
+        let with_trailing_separator =
+            format!("{}{}", ws.to_string_lossy(), std::path::MAIN_SEPARATOR);
+
+        let raw = state
+            .init_workspace(with_trailing_separator.clone(), "Alpha")
+            .unwrap();
+        let dto: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(dto["path"].as_str(), Some(expected.as_str()));
+        assert!(Path::new(dto["path"].as_str().unwrap()).is_absolute());
+
+        let reopened = state.open_workspace(with_trailing_separator).unwrap();
+        assert_eq!(reopened.path.as_deref(), Some(expected.as_str()));
+        assert!(Path::new(reopened.path.as_deref().unwrap()).is_absolute());
+
+        let list = state.list_workspaces().unwrap();
+        assert_eq!(list.active_path.as_deref(), Some(expected.as_str()));
+        assert_eq!(list.workspaces[0].path, expected);
+    }
+
+    #[test]
+    fn workspace_paths_match_normalizes_dot_and_parent_components() {
+        let base = TestDir::new("normalize-dot-parent");
+        let direct = workspace_path_string(&base.path().join("alpha"));
+        let parent = workspace_path_string(&base.path().join("sub").join("..").join("alpha"));
+        let dot = workspace_path_string(&base.path().join(".").join("alpha"));
+        assert_eq!(direct, parent);
+        assert_eq!(direct, dot);
+        assert!(workspace_paths_match(&direct, &parent));
+        assert!(workspace_paths_match(&direct, &dot));
+    }
+
+    #[test]
+    fn init_workspace_with_parent_component_rejects_existing_after_normalization() {
+        let base = TestDir::new("parent-existing");
+        let (state, _registry_path) = registry_state(base.path());
+        let ws = base.path().join("alpha");
+        let expected = workspace_path_string(&ws);
+
+        let raw = state
+            .init_workspace(ws.to_string_lossy().into_owned(), "Alpha")
+            .unwrap();
+        let dto: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(dto["path"].as_str(), Some(expected.as_str()));
+
+        let ws_yaml = ws.join(WORKSPACE_META_DIR).join("workspace.yaml");
+        let original_yaml = std::fs::read_to_string(&ws_yaml).unwrap();
+
+        let tricky = base
+            .path()
+            .join("sub")
+            .join("..")
+            .join("alpha")
+            .to_string_lossy()
+            .into_owned();
+        let err = state.init_workspace(tricky, "Other").unwrap_err();
+        assert!(err.contains("already exists"), "unexpected error: {err}");
+        assert_eq!(std::fs::read_to_string(&ws_yaml).unwrap(), original_yaml);
+        assert!(state.has_workspace());
+    }
+
+    #[test]
+    fn trim_trailing_separators_preserves_roots_and_strips_regular_paths() {
+        assert_eq!(trim_trailing_separators("/"), "/");
+        assert_eq!(trim_trailing_separators("C:\\"), "C:\\");
+        assert_eq!(trim_trailing_separators("C:/"), "C:/");
+        assert_eq!(trim_trailing_separators("C:\\workspace\\"), "C:\\workspace");
+        assert_eq!(trim_trailing_separators("/tmp/ws///"), "/tmp/ws");
     }
 }

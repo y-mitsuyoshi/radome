@@ -1,11 +1,11 @@
 # Multi-Workspace Management
 
 Radome can keep multiple independent, Git-friendly workspaces on disk and
-switch between them from the desktop sidebar. Each workspace is a normal
-directory with its own `.radome/workspace.yaml`, `environments/`,
-`collections/`, `specs/`, and optional encrypted vault
-`.radome/secrets.vault.enc` (see `docs/TEAM_SHARING.md`). Nothing is synced to
-a Radome cloud service.
+switch between them from the sidebar in both the desktop app and the
+browser/Docker UI (`radome-server`). Each workspace is a normal directory with
+its own `.radome/workspace.yaml`, `environments/`, `collections/`, `specs/`,
+and optional encrypted vault `.radome/secrets.vault.enc` (see
+`docs/TEAM_SHARING.md`). Nothing is synced to a Radome cloud service.
 
 ## 1. Concepts
 
@@ -24,9 +24,10 @@ a Radome cloud service.
   `active_path` — never secrets, tokens, vault passphrases, or workspace
   contents.
 
-## 2. Desktop UI Flow (Sidebar)
+## 2. Sidebar UI Flow (Desktop & Browser)
 
-`apps/desktop/src/components/Sidebar.tsx` provides a workspace switcher:
+`apps/desktop/src/components/Sidebar.tsx` provides a workspace switcher that
+works in the Tauri desktop app and in the browser UI served by `radome-server`:
 
 - Toggle button: `data-testid="workspace-switcher-toggle"` opens the panel
   `data-testid="workspace-switcher-panel"` (re-fetches the list on open).
@@ -39,13 +40,26 @@ a Radome cloud service.
   entry from the recent list only ("Remove from list"). Removing the active
   workspace is rejected (`cannot remove the active workspace from the list`).
 - **Open path…** (`data-testid="workspace-open"`): open an existing workspace
-  directory by typing a path or using **Browse…** (`data-testid="workspace-browse"`,
-  native directory picker via the Tauri dialog plugin).
+  directory by typing a path or using **Browse…** (`data-testid="workspace-browse"`).
+  The path input starts empty. **Browse…** uses the native Tauri dialog plugin
+  and is a no-op in a plain browser — type the path manually there.
 - **New workspace…** (`data-testid="workspace-new"`): path + workspace name
-  form that initializes a new workspace (`init_radome_workspace`).
+  form that initializes a new workspace (`init_radome_workspace`). Both inputs
+  start empty (they are not prefilled with the current workspace path/name);
+  submit is disabled until a non-blank path is entered. An init-mode hint
+  explains that the path is on the machine running Radome (for example
+  `./my-workspace` or `/workspace/my-workspace`). Initializing a path that
+  already contains `.radome/workspace.yaml` fails with a clear error saying the
+  workspace already exists and to open it instead, without overwriting the
+  existing workspace.
+- Workspace switcher action buttons stack vertically so the larger labels
+  fit in both English and Japanese.
 - Empty state: "No saved workspaces yet." when the registry has no entries.
 - All switcher labels are localized in English and Japanese
   (`apps/desktop/src/lib/i18n.ts`, `sidebar.workspace*` keys).
+- **Typography**: UI font sizes were raised overall by roughly 1–2 px
+  (arbitrary 9 → 11 px, 10 → 12 px, 11 → 13 px; Tailwind `text-xs` 12 → 13 px,
+  `text-sm` 14 → 15 px, `text-base` 16 → 17 px; CodeMirror editor 13 → 14 px).
 
 Store actions (`apps/desktop/src/store/useWorkspaceStore.ts`):
 `refreshWorkspaces`, `switchWorkspace(path)` (delegates to `openWorkspace`),
@@ -70,18 +84,36 @@ Implementation: `crates/radome-app-core/src/workspace_registry.rs`.
 - **Max 20 entries** (`MAX_REGISTRY_ENTRIES`), most-recent first. Opening or
   initializing a workspace moves it to the front, updates its stored name, and
   sets `active_path`.
-- **Last-active restore**: on Tauri startup, `.setup()` configures the default
-  registry path and calls `restore_last_workspace()`. If the saved active
-  workspace still contains `.radome/workspace.yaml` and opens cleanly it is
-  restored; otherwise `active_path` is cleared (the entries remain in the
-  list).
+- **Last-active restore**: on startup, both the Tauri `.setup()` and
+  `radome-server` configure the default registry path and call
+  `restore_last_workspace()`. If the saved active workspace still contains
+  `.radome/workspace.yaml` and opens cleanly it is restored; otherwise
+  `active_path` is cleared (the entries remain in the list). In
+  `radome-server`, when there is no valid saved active workspace it falls back
+  to opening/initializing `RADOME_DEMO_WORKSPACE` as `"Radome Docker Demo"`.
+- **Initialization guards & path normalization**: initializing at a path that
+  already contains `.radome/workspace.yaml` fails with a clear "already exists
+  … open it instead" error and does not overwrite the existing workspace; an
+  empty path is rejected and a blank name defaults to `"Radome Workspace"`.
+  When records are created (init/open/restore) and for all path comparisons,
+  paths are made absolute and lexically normalized (`.`/`..` components
+  collapsed, trailing separators trimmed; Windows drive roots keep their
+  separator). Legacy or hand-edited registry entries are listed as stored
+  without being rewritten.
 - **Missing handling**: `list_workspaces` checks each entry for
   `.radome/workspace.yaml` and returns `available: false` (shown as Missing)
   while preserving the entry. The active workspace is always included first
   with `available: true`.
 - **Robustness**: unreadable/corrupt registry files or unknown schema versions
-  are treated as empty; save is atomic (temp file + rename); duplicate paths
-  are collapsed. Registry failures never make workspace operations fail.
+  are tolerated on load (treated as an empty list); the registry is saved via
+  a temp file + rename (with an explicit replace fallback on Windows) so
+  partially written files are avoided, though it is not fsynced; duplicate
+  paths are collapsed. Registry save errors (for example a read-only config
+  directory) are returned to the caller as errors. `list_workspaces`
+  tolerates an unreadable or missing active-workspace metadata file: it
+  returns the saved list with `current: null` and the active entry marked
+  unavailable (`available: false`) instead of failing; in that situation
+  `remove_workspace_entry` still succeeds for non-active entries.
 - **No secrets**: the registry never reads or stores workspace contents or
   credentials.
 
@@ -91,14 +123,41 @@ Implementation: `crates/radome-app-core/src/workspace_registry.rs`.
   in `apps/desktop/src-tauri/src/lib.rs` (53 commands total in
   `generate_handler!`).
 - **`radome-server`**: exposes the same `list_workspaces` /
-  `remove_workspace_entry` bridge arms (53 IPC arms total). The server binary
-  does not configure a workspace registry path by default and opens its demo
-  workspace from `RADOME_DEMO_WORKSPACE`; the registry remains disabled
-  unless `set_workspace_registry_path` is configured by an embedding caller
-  or tests.
+  `remove_workspace_entry` bridge arms (53 IPC arms total). The binary
+  configures the workspace registry at startup: `main.rs` sets
+  `ServerConfig.workspace_registry` from `default_workspace_registry_path()`
+  (`RADOME_WORKSPACE_REGISTRY` override else the platform default; in the
+  Docker image this resolves to `/home/radome/.config/radome/workspaces.json`).
+  `ServerState::from_config` calls `restore_last_workspace()` when a registry
+  path is configured and, if there is no valid saved active workspace, falls
+  back to opening/initializing `RADOME_DEMO_WORKSPACE` as
+  `"Radome Docker Demo"`. If the demo workspace metadata
+  (`.radome/workspace.yaml`) is corrupt or unreadable during startup, the
+  server logs a warning to stderr and starts without a workspace instead of
+  crash-looping; a workspace can then be created or opened from the UI.
+  Init/open auto-record into the registry, and
+  `list_workspaces`, `remove_workspace_entry`, `init_radome_workspace`, and
+  `open_radome_workspace` work over the HTTP IPC bridge in browser mode, so
+  the Sidebar Workspaces switcher lists all saved workspaces in the Docker
+  demo as it does in the Tauri app. Creating a new workspace keeps previous
+  entries selectable; switching and removing non-active entries work; the
+  active entry cannot be removed from the list; removing only forgets the
+  registry entry (files stay on disk).
+- **Docker persistence**: `docker-compose.yml` mounts named volumes
+  `radome-workspace:/workspace` and
+  `radome-config:/home/radome/.config/radome` (declared top-level) on the
+  `radome` service, so workspaces under `/workspace` and the registry survive
+  `docker compose up -d --build` and container recreation. Fresh named volumes
+  are seeded from the image; `Dockerfile` creates
+  `/home/radome/.config/radome` owned by user `radome`. In the browser demo,
+  create new workspaces under `/workspace` (for example `./my-workspace` or
+  `/workspace/my-workspace`) so they live on the persisted volume. To reset
+  persisted data deliberately, run `docker compose down -v` (warning: deletes
+  saved workspaces/config). **Browse…** is a native Tauri dialog and a no-op
+  in a plain browser; type the path manually there.
 - **CLI**: `radome` is headless and takes `--workspace <dir>` (or current
-  directory inference) per command instead of a persistent workspace
-  switcher; it does not auto-restore via the desktop registry.
+  directory inference) per command instead of a persistent workspace switcher;
+  it has no startup auto-restore via the desktop registry.
 - **Dev mock IPC**: the browser mock maintains an in-memory workspace list
   seeded with `./workspace` and implements list/remove/open behavior; it never
   writes `workspaces.json`.
@@ -106,7 +165,8 @@ Implementation: `crates/radome-app-core/src/workspace_registry.rs`.
 ## 5. Limitations
 
 - No remote/cloud sync and no shared team workspace registry; recent
-  workspaces are local to the machine/user profile only.
+  workspaces are local to the machine/user profile only (inside the Docker
+  demo they live in the `radome-config` named volume).
 - "Remove" only forgets the list entry — it never deletes workspace files,
   collections, or the encrypted vault. Delete directories manually if needed.
 - The active workspace cannot be removed from the list; switch to another
@@ -114,5 +174,15 @@ Implementation: `crates/radome-app-core/src/workspace_registry.rs`.
 - Registry entries are path-based; moving/renaming a workspace directory
   shows it as Missing until re-opened via **Open path…** (the old entry can be
   removed separately).
-- `radome-server` does not expose a persistent registry unless configured by
-  the embedding application.
+- **Browse…** relies on the native Tauri dialog plugin and is a no-op in a
+  plain browser; type the path manually in the browser/Docker UI.
+- Path equality comparisons are case-sensitive; on case-insensitive
+  filesystems, opening the same directory under different letter case may
+  create a second registry entry.
+- Dev mock IPC (`apps/desktop/src/lib/mockIpc.ts`) only trims paths and does
+  not collapse `.`/`..` or normalize trailing separators the way the Rust
+  backend does.
+- In the Docker demo, paths are resolved inside the container: create
+  workspaces under `/workspace` to keep them on the persistent
+  `radome-workspace` volume. `docker compose down` keeps named volumes, while
+  `docker compose down -v` deletes saved workspaces/config.

@@ -88,7 +88,7 @@ export function MigrationWizardModal() {
         <div className="flex items-center justify-between border-b border-[#1F2B42] px-5 py-3">
           <div>
             <h2 className="text-sm font-semibold text-slate-100">{t("mig.title")}</h2>
-            <p className="text-[11px] text-slate-400">{t("mig.subtitle")}</p>
+            <p className="text-[13px] text-slate-400">{t("mig.subtitle")}</p>
           </div>
           <button
             type="button"
@@ -150,7 +150,7 @@ export function MigrationWizardModal() {
                 ))}
               </select>
               {fileName && (
-                <span className="rounded bg-[#141E33] px-2 py-1 font-mono text-[11px] text-slate-300">
+                <span className="rounded bg-[#141E33] px-2 py-1 font-mono text-[13px] text-slate-300">
                   {fileName}
                 </span>
               )}
@@ -169,7 +169,7 @@ export function MigrationWizardModal() {
                   setFileName(null);
                   clearMigrationState();
                 }}
-                className="text-[11px] text-slate-400 hover:text-slate-200"
+                className="text-[13px] text-slate-400 hover:text-slate-200"
               >
                 {t("common.clear")}
               </button>
@@ -181,7 +181,7 @@ export function MigrationWizardModal() {
               onChange={(e) => setRawContent(e.target.value)}
               rows={5}
               placeholder={t("mig.pastePlaceholder")}
-              className="radome-input w-full rounded border border-[#1F2B42] bg-[#0B1120] p-2.5 font-mono text-[11px] text-slate-100 placeholder:text-slate-500 focus:border-[#22D3EE] focus:outline-none"
+              className="radome-input w-full rounded border border-[#1F2B42] bg-[#0B1120] p-2.5 font-mono text-[13px] text-slate-100 placeholder:text-slate-500 focus:border-[#22D3EE] focus:outline-none"
             />
             <div className="flex flex-wrap items-center justify-between gap-2">
               <input
@@ -190,7 +190,7 @@ export function MigrationWizardModal() {
                 value={targetFolder}
                 onChange={(e) => setTargetFolder(e.target.value)}
                 placeholder={t("mig.targetFolderPlaceholder")}
-                className="radome-input w-64 rounded border border-[#1F2B42] bg-[#0B1120] px-2.5 py-1.5 font-mono text-[11px] text-slate-100 placeholder:text-slate-500"
+                className="radome-input w-64 rounded border border-[#1F2B42] bg-[#0B1120] px-2.5 py-1.5 font-mono text-[13px] text-slate-100 placeholder:text-slate-500"
               />
               <button
                 type="button"
@@ -222,7 +222,7 @@ export function MigrationWizardModal() {
                   <span className="font-semibold text-slate-100">{t("mig.previewHeading")}</span>
                   <span
                     data-testid="migration-detected-format"
-                    className="rounded border border-[#1F2B42] bg-[#0B1120] px-2 py-0.5 font-mono text-[10px] uppercase text-slate-200"
+                    className="rounded border border-[#1F2B42] bg-[#0B1120] px-2 py-0.5 font-mono text-[12px] uppercase text-slate-200"
                   >
                     {t("mig.detectedFormat", { format: migrationPreview.detectedFormat })}
                   </span>
@@ -237,38 +237,38 @@ export function MigrationWizardModal() {
                   <div className="font-mono text-base font-semibold text-slate-100">
                     {migrationPreview.folders.length}
                   </div>
-                  <div className="text-[10px] text-slate-400">{t("mig.stat.folders")}</div>
+                  <div className="text-[12px] text-slate-400">{t("mig.stat.folders")}</div>
                 </div>
                 <div className="rounded border border-[#1F2B42] bg-[#0B1120] p-2 text-center">
                   <div className="font-mono text-base font-semibold text-slate-100">
                     {migrationPreview.requests.length}
                   </div>
-                  <div className="text-[10px] text-slate-400">{t("mig.stat.requests")}</div>
+                  <div className="text-[12px] text-slate-400">{t("mig.stat.requests")}</div>
                 </div>
                 <div className="rounded border border-[#1F2B42] bg-[#0B1120] p-2 text-center">
                   <div className="font-mono text-base font-semibold text-slate-100">
                     {migrationPreview.environments.length}
                   </div>
-                  <div className="text-[10px] text-slate-400">{t("mig.stat.environments")}</div>
+                  <div className="text-[12px] text-slate-400">{t("mig.stat.environments")}</div>
                 </div>
                 <div className="rounded border border-[#1F2B42] bg-[#0B1120] p-2 text-center">
                   <div className="font-mono text-base font-semibold text-slate-100">
                     {scriptCount}
                   </div>
-                  <div className="text-[10px] text-slate-400">{t("mig.stat.scripts")}</div>
+                  <div className="text-[12px] text-slate-400">{t("mig.stat.scripts")}</div>
                 </div>
                 <div className="rounded border border-[#1F2B42] bg-[#0B1120] p-2 text-center">
                   <div className="font-mono text-base font-semibold text-amber-300">
                     {migrationPreview.detectedSecrets.length}
                   </div>
-                  <div className="text-[10px] text-slate-400">{t("mig.stat.secrets")}</div>
+                  <div className="text-[12px] text-slate-400">{t("mig.stat.secrets")}</div>
                 </div>
               </div>
 
               {migrationPreview.detectedSecrets.length > 0 && (
                 <div className="space-y-2 rounded border border-amber-800/60 bg-amber-950/20 p-3">
                   <div className="font-semibold text-amber-200">{t("mig.secretsHeading")}</div>
-                  <div className="space-y-1 font-mono text-[11px]">
+                  <div className="space-y-1 font-mono text-[13px]">
                     {migrationPreview.detectedSecrets.map((sec) => (
                       <div
                         key={`${sec.key}-${sec.source}`}
@@ -294,10 +294,10 @@ export function MigrationWizardModal() {
               )}
 
               {migrationPreview.requests.length > 0 && (
-                <div className="max-h-36 space-y-1 overflow-auto rounded border border-[#1F2B42] bg-[#0B1120] p-2 font-mono text-[11px]">
+                <div className="max-h-36 space-y-1 overflow-auto rounded border border-[#1F2B42] bg-[#0B1120] p-2 font-mono text-[13px]">
                   {migrationPreview.requests.slice(0, 15).map((req, idx) => (
                     <div key={`${req.name}-${idx}`} className="flex items-center gap-2">
-                      <span className="w-12 shrink-0 font-semibold text-[#22D3EE]">
+                      <span className="w-16 shrink-0 font-semibold text-[#22D3EE]">
                         {req.method}
                       </span>
                       <span className="truncate text-slate-200">{req.name}</span>
@@ -313,7 +313,7 @@ export function MigrationWizardModal() {
               )}
 
               {migrationPreview.warnings.length > 0 && (
-                <div className="space-y-1 rounded border border-amber-900/60 bg-amber-950/30 p-2 text-[11px] text-amber-200">
+                <div className="space-y-1 rounded border border-amber-900/60 bg-amber-950/30 p-2 text-[13px] text-amber-200">
                   {migrationPreview.warnings.map((w, i) => (
                     <div key={i}>⚠ {w}</div>
                   ))}
@@ -350,7 +350,7 @@ export function MigrationWizardModal() {
                   format: migrationApplyResult.detectedFormat.toUpperCase(),
                 })}
               </div>
-              <div className="mt-1 font-mono text-[11px]">
+              <div className="mt-1 font-mono text-[13px]">
                 {t("mig.completeSummary", {
                   reqs: migrationApplyResult.requestsWritten,
                   envs: migrationApplyResult.environmentsWritten,

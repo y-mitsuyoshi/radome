@@ -254,9 +254,9 @@ export function CommandPalette() {
               >
                 <div className="min-w-0">
                   <div className="truncate font-medium">{cmd.label}</div>
-                  <div className="truncate font-mono text-[10px] text-slate-400">{cmd.detail}</div>
+                  <div className="truncate font-mono text-[12px] text-slate-400">{cmd.detail}</div>
                 </div>
-                <span className="shrink-0 whitespace-nowrap rounded border border-[#1F2B42] bg-[#0B1120] px-1.5 py-0.5 text-[10px] text-slate-300">
+                <span className="shrink-0 whitespace-nowrap rounded border border-[#1F2B42] bg-[#0B1120] px-1.5 py-0.5 text-[12px] text-slate-300">
                   {cmd.category}
                 </span>
               </button>

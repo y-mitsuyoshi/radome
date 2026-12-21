@@ -250,7 +250,7 @@ export function App() {
           <button
             type="button"
             onClick={() => setCommandPaletteOpen(true)}
-            className="whitespace-nowrap rounded border border-[#1F2B42] bg-[#0B1120] px-2 py-1 font-mono text-[11px] text-slate-400 hover:bg-[#141E33] hover:text-slate-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#22D3EE]/50"
+            className="whitespace-nowrap rounded border border-[#1F2B42] bg-[#0B1120] px-2 py-1 font-mono text-[13px] text-slate-400 hover:bg-[#141E33] hover:text-slate-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#22D3EE]/50"
             title={t("header.commandPaletteTitle")}
           >
             ⌘K
@@ -277,7 +277,7 @@ export function App() {
           className="flex items-center justify-between gap-2 border-b border-rose-700/70 bg-rose-950/75 px-3 py-1.5 text-xs text-rose-100"
         >
           <div className="flex items-center gap-2">
-            <span className="rounded bg-rose-600 px-1.5 py-0.5 font-mono text-[10px] font-bold uppercase text-white">
+            <span className="rounded bg-rose-600 px-1.5 py-0.5 font-mono text-[12px] font-bold uppercase text-white">
               {t("prod.badge")}
             </span>
             <span>
@@ -288,7 +288,7 @@ export function App() {
           <button
             type="button"
             onClick={() => setActiveEnv(safeFallbackEnv)}
-            className="shrink-0 whitespace-nowrap rounded border border-rose-500/60 bg-rose-900/60 px-2 py-0.5 text-[11px] text-rose-100 hover:bg-rose-800/80"
+            className="shrink-0 whitespace-nowrap rounded border border-rose-500/60 bg-rose-900/60 px-2 py-0.5 text-[13px] text-rose-100 hover:bg-rose-800/80"
           >
             {t("prod.switchEnv", { env: safeFallbackEnv })}
           </button>
@@ -337,7 +337,7 @@ export function App() {
                     onClick={() => switchTab(tab.id)}
                     className="flex min-w-0 items-center gap-1.5 text-left"
                   >
-                    <span className="font-mono text-[10px] font-bold text-[#22D3EE]">
+                    <span className="font-mono text-[12px] font-bold text-[#22D3EE]">
                       {tabMethod.slice(0, 4)}
                     </span>
                     <span className="truncate">{displayTitle}</span>
@@ -353,7 +353,7 @@ export function App() {
                     type="button"
                     aria-label={t("header.closeTab", { title: displayTitle })}
                     onClick={() => closeTab(tab.id)}
-                    className="ml-1 rounded px-1 text-[10px] text-slate-500 hover:bg-[#1F2B42] hover:text-slate-200"
+                    className="ml-1 rounded px-1 text-[12px] text-slate-500 hover:bg-[#1F2B42] hover:text-slate-200"
                   >
                     ×
                   </button>
@@ -376,7 +376,7 @@ export function App() {
             <button
               type="button"
               onClick={() => void handleSaveActiveRequest()}
-              className="ml-auto shrink-0 whitespace-nowrap rounded border border-[#1F2B42] bg-[#141E33] px-2 py-0.5 text-[11px] text-slate-200 hover:border-[#22D3EE]/50 hover:text-[#22D3EE]"
+              className="ml-auto shrink-0 whitespace-nowrap rounded border border-[#1F2B42] bg-[#141E33] px-2 py-0.5 text-[13px] text-slate-200 hover:border-[#22D3EE]/50 hover:text-[#22D3EE]"
               title={t("header.saveTitle")}
             >
               {t("header.saveShortcut")}

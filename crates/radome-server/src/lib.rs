@@ -14,6 +14,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
+use std::io::Write as _;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
@@ -112,6 +113,9 @@ pub struct ServerConfig {
     pub spill_dir: PathBuf,
     pub demo_workspace: Option<PathBuf>,
     pub seed_demo_secret: bool,
+    /// Optional persistent workspace registry path. When set, the last active workspace is
+    /// restored on startup before falling back to the demo workspace.
+    pub workspace_registry: Option<PathBuf>,
 }
 
 /// Shared runtime state for `radome-server`.
@@ -130,15 +134,32 @@ impl ServerState {
         let http_engine = HttpEngine::new(config.spill_dir.clone())
             .map_err(|err| format!("failed to initialize payload spill directory: {err}"))?;
         let core = AppCoreState::new(http_engine);
+        let _ = core.set_workspace_registry_path(config.workspace_registry.clone());
 
-        if let Some(ws_dir) = &config.demo_workspace
-            && ws_dir.exists()
+        let restored = config.workspace_registry.is_some()
+            && matches!(core.restore_last_workspace(), Ok(Some(_)));
+
+        let demo_workspace_present = config
+            .demo_workspace
+            .as_ref()
+            .is_some_and(|ws_dir| ws_dir.exists());
+
+        if !restored
+            && let Some(ws_dir) = &config.demo_workspace
+            && demo_workspace_present
+            && let Err(err) = core.open_or_init_workspace(ws_dir, "Radome Docker Demo")
         {
-            core.open_or_init_workspace(ws_dir, "Radome Docker Demo")?;
-            if config.seed_demo_secret {
-                let _ =
-                    core.seed_vault_secret_if_empty(DEMO_SEED_SECRET_NAME, DEMO_SEED_SECRET_VALUE)?;
-            }
+            let mut stderr = std::io::stderr();
+            let _ = writeln!(
+                stderr,
+                "radome-server: failed to open demo workspace {}: {err}",
+                ws_dir.display()
+            );
+        }
+
+        if config.seed_demo_secret && demo_workspace_present {
+            let _ =
+                core.seed_vault_secret_if_empty(DEMO_SEED_SECRET_NAME, DEMO_SEED_SECRET_VALUE)?;
         }
 
         let dist_root = std::fs::canonicalize(&config.dist_dir).ok();
@@ -1106,6 +1127,18 @@ mod tests {
 
     use super::*;
 
+    async fn spawn_server_from_config(cfg: &ServerConfig) -> (std::net::SocketAddr, String) {
+        let state = Arc::new(ServerState::from_config(cfg).unwrap());
+        let token = state.bridge_token().to_owned();
+        let router = build_router(state);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        (addr, token)
+    }
+
     async fn spawn_test_server(
         dist_dir: PathBuf,
         demo_ws: Option<PathBuf>,
@@ -1116,16 +1149,35 @@ mod tests {
             spill_dir: spill.path().to_path_buf(),
             demo_workspace: demo_ws,
             seed_demo_secret: true,
+            workspace_registry: None,
         };
-        let state = Arc::new(ServerState::from_config(&cfg).unwrap());
-        let token = state.bridge_token().to_owned();
-        let router = build_router(state);
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            let _ = axum::serve(listener, router).await;
-        });
+        let (addr, token) = spawn_server_from_config(&cfg).await;
         (addr, token, spill)
+    }
+
+    async fn post_ipc(
+        client: &reqwest::Client,
+        addr: std::net::SocketAddr,
+        token: &str,
+        cmd: &str,
+        body: Value,
+    ) -> reqwest::Response {
+        client
+            .post(format!("http://{addr}/__radome_ipc/{cmd}"))
+            .header("X-Radome-Bridge-Token", token)
+            .json(&body)
+            .send()
+            .await
+            .unwrap()
+    }
+
+    fn workspace_field(list: &Value, field: &str) -> Vec<String> {
+        list["workspaces"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| entry.get(field).and_then(Value::as_str).unwrap().to_owned())
+            .collect()
     }
 
     #[tokio::test]
@@ -1657,5 +1709,279 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(evil_origin.status(), 403);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn workspace_registry_persists_switches_rejects_overwrite_and_restores_over_http_bridge()
+    {
+        let dist = tempfile::tempdir().unwrap();
+        std::fs::write(dist.path().join("index.html"), "<html><head></head></html>").unwrap();
+        let spill = tempfile::tempdir().unwrap();
+        let demo_ws = tempfile::tempdir().unwrap();
+        let workspace_base = tempfile::tempdir().unwrap();
+        let config_base = tempfile::tempdir().unwrap();
+
+        let registry_path = config_base.path().join("radome").join("workspaces.json");
+        let beta = workspace_base.path().join("beta");
+        let beta_str = std::path::absolute(&beta)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let demo_str = std::path::absolute(demo_ws.path())
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+
+        let config = ServerConfig {
+            dist_dir: dist.path().to_path_buf(),
+            spill_dir: spill.path().to_path_buf(),
+            demo_workspace: Some(demo_ws.path().to_path_buf()),
+            seed_demo_secret: true,
+            workspace_registry: Some(registry_path.clone()),
+        };
+        let (addr, token) = spawn_server_from_config(&config).await;
+        let client = reqwest::Client::new();
+
+        // 1) init_radome_workspace creates beta and returns its serialized DTO.
+        let init_resp = post_ipc(
+            &client,
+            addr,
+            &token,
+            "init_radome_workspace",
+            serde_json::json!({ "path": beta_str, "name": "Beta" }),
+        )
+        .await;
+        assert_eq!(init_resp.status(), 200);
+        let init_body: String = init_resp.json().await.unwrap();
+        let init_dto: Value = serde_json::from_str(&init_body).unwrap();
+        assert_eq!(init_dto["name"], "Beta");
+        assert_eq!(init_dto["path"], beta_str);
+
+        // 2) list_workspaces puts beta active + first, demo second.
+        let list: Value = post_ipc(
+            &client,
+            addr,
+            &token,
+            "list_workspaces",
+            serde_json::json!({}),
+        )
+        .await
+        .json()
+        .await
+        .unwrap();
+        assert_eq!(list["activePath"], beta_str);
+        assert_eq!(list["current"]["name"], "Beta");
+        assert_eq!(
+            workspace_field(&list, "name"),
+            vec!["Beta".to_owned(), "Radome Docker Demo".to_owned()]
+        );
+        assert_eq!(
+            workspace_field(&list, "path"),
+            vec![beta_str.clone(), demo_str.clone()]
+        );
+
+        // 3) Switching to the demo workspace succeeds and reorders recency.
+        let open_demo = post_ipc(
+            &client,
+            addr,
+            &token,
+            "open_radome_workspace",
+            serde_json::json!({ "path": demo_str }),
+        )
+        .await;
+        assert_eq!(open_demo.status(), 200);
+        let demo_dto: Value = open_demo.json().await.unwrap();
+        assert_eq!(demo_dto["name"], "Radome Docker Demo");
+        let list: Value = post_ipc(
+            &client,
+            addr,
+            &token,
+            "list_workspaces",
+            serde_json::json!({}),
+        )
+        .await
+        .json()
+        .await
+        .unwrap();
+        assert_eq!(list["activePath"], demo_str);
+        assert_eq!(list["current"]["name"], "Radome Docker Demo");
+        assert_eq!(
+            workspace_field(&list, "name"),
+            vec!["Radome Docker Demo".to_owned(), "Beta".to_owned()]
+        );
+        assert_eq!(
+            workspace_field(&list, "path"),
+            vec![demo_str.clone(), beta_str.clone()]
+        );
+
+        // 4) Re-initializing an existing workspace is rejected without modifying anything.
+        let beta_yaml = beta
+            .join(radome_core::WORKSPACE_META_DIR)
+            .join("workspace.yaml");
+        let yaml_before = std::fs::read_to_string(&beta_yaml).unwrap();
+        let registry_before = std::fs::read_to_string(&registry_path).unwrap();
+        assert!(yaml_before.contains("name: Beta"));
+
+        let rejected = post_ipc(
+            &client,
+            addr,
+            &token,
+            "init_radome_workspace",
+            serde_json::json!({ "path": beta_str, "name": "Beta Replacement" }),
+        )
+        .await;
+        assert_eq!(rejected.status(), 400);
+        let rejected_body = rejected.text().await.unwrap();
+        assert!(
+            rejected_body.contains("already exists"),
+            "unexpected error body: {rejected_body}"
+        );
+        assert_eq!(std::fs::read_to_string(&beta_yaml).unwrap(), yaml_before);
+        assert_eq!(
+            std::fs::read_to_string(&registry_path).unwrap(),
+            registry_before
+        );
+
+        // 5) Switch back to beta and simulate a restart with the same config.
+        let open_beta = post_ipc(
+            &client,
+            addr,
+            &token,
+            "open_radome_workspace",
+            serde_json::json!({ "path": beta_str }),
+        )
+        .await;
+        assert_eq!(open_beta.status(), 200);
+        let beta_dto: Value = open_beta.json().await.unwrap();
+        assert_eq!(beta_dto["name"], "Beta");
+        let list: Value = post_ipc(
+            &client,
+            addr,
+            &token,
+            "list_workspaces",
+            serde_json::json!({}),
+        )
+        .await
+        .json()
+        .await
+        .unwrap();
+        assert_eq!(list["activePath"], beta_str);
+        assert_eq!(
+            workspace_field(&list, "name"),
+            vec!["Beta".to_owned(), "Radome Docker Demo".to_owned()]
+        );
+
+        let restarted = ServerState::from_config(&config).unwrap();
+        assert!(restarted.core().has_workspace());
+        let restored = restarted.core().list_workspaces().unwrap();
+        assert_eq!(restored.active_path.as_deref(), Some(beta_str.as_str()));
+        assert_eq!(restored.current.as_ref().unwrap().name, "Beta");
+        assert_eq!(
+            restored
+                .workspaces
+                .iter()
+                .map(|entry| entry.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["Beta", "Radome Docker Demo"]
+        );
+        assert_eq!(
+            restored
+                .workspaces
+                .iter()
+                .map(|entry| entry.path.as_str())
+                .collect::<Vec<_>>(),
+            vec![beta_str.as_str(), demo_str.as_str()]
+        );
+        let seeded_secrets = restarted.core().list_vault_secrets().unwrap();
+        assert!(
+            seeded_secrets
+                .iter()
+                .any(|s| s.name == DEMO_SEED_SECRET_NAME),
+            "demo secret should be seeded even when a non-demo workspace is restored"
+        );
+    }
+
+    #[tokio::test]
+    async fn stale_registry_active_path_falls_back_to_demo_workspace_and_seeds_secret() {
+        let dist = tempfile::tempdir().unwrap();
+        let spill = tempfile::tempdir().unwrap();
+        let demo_ws = tempfile::tempdir().unwrap();
+        let config_base = tempfile::tempdir().unwrap();
+
+        let registry_path = config_base.path().join("radome").join("workspaces.json");
+        std::fs::create_dir_all(registry_path.parent().unwrap()).unwrap();
+        let stale = config_base
+            .path()
+            .join("gone")
+            .to_string_lossy()
+            .into_owned();
+        let registry = serde_json::json!({
+            "schema_version": 1,
+            "active_path": stale.clone(),
+            "workspaces": [{ "path": stale.clone(), "name": "Gone" }],
+        });
+        std::fs::write(&registry_path, serde_json::to_vec(&registry).unwrap()).unwrap();
+
+        let config = ServerConfig {
+            dist_dir: dist.path().to_path_buf(),
+            spill_dir: spill.path().to_path_buf(),
+            demo_workspace: Some(demo_ws.path().to_path_buf()),
+            seed_demo_secret: true,
+            workspace_registry: Some(registry_path),
+        };
+        let booted = ServerState::from_config(&config).unwrap();
+        assert!(booted.core().has_workspace());
+
+        let demo_abs = std::path::absolute(demo_ws.path())
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let list = booted.core().list_workspaces().unwrap();
+        assert_eq!(list.current.as_ref().unwrap().name, "Radome Docker Demo");
+        assert_eq!(list.workspaces[0].name, "Radome Docker Demo");
+        assert_eq!(list.active_path.as_deref(), Some(demo_abs.as_str()));
+
+        // Listing twice keeps the active demo workspace first.
+        let again = booted.core().list_workspaces().unwrap();
+        assert_eq!(again.current.as_ref().unwrap().name, "Radome Docker Demo");
+        assert_eq!(again.workspaces[0].name, "Radome Docker Demo");
+        assert_eq!(again.active_path.as_deref(), Some(demo_abs.as_str()));
+
+        let seeded_secrets = booted.core().list_vault_secrets().unwrap();
+        assert!(
+            seeded_secrets
+                .iter()
+                .any(|s| s.name == DEMO_SEED_SECRET_NAME),
+            "demo secret should be seeded on fallback to the demo workspace"
+        );
+    }
+
+    #[tokio::test]
+    async fn corrupt_demo_workspace_does_not_prevent_server_startup() {
+        let dist = tempfile::tempdir().unwrap();
+        std::fs::write(dist.path().join("index.html"), "<html><head></head></html>").unwrap();
+        let spill = tempfile::tempdir().unwrap();
+        let demo_ws = tempfile::tempdir().unwrap();
+        let meta = demo_ws.path().join(radome_core::WORKSPACE_META_DIR);
+        std::fs::create_dir_all(&meta).unwrap();
+        std::fs::write(meta.join("workspace.yaml"), "name: [broken").unwrap();
+
+        let cfg = ServerConfig {
+            dist_dir: dist.path().to_path_buf(),
+            spill_dir: spill.path().to_path_buf(),
+            demo_workspace: Some(demo_ws.path().to_path_buf()),
+            seed_demo_secret: true,
+            workspace_registry: None,
+        };
+        let state = ServerState::from_config(&cfg).unwrap();
+        assert!(!state.core().has_workspace());
+        let list = state.core().list_workspaces().unwrap();
+        assert!(list.current.is_none());
+        let secrets = state.core().list_vault_secrets().unwrap();
+        assert!(
+            secrets.iter().any(|s| s.name == DEMO_SEED_SECRET_NAME),
+            "demo secret should still be seeded when the demo workspace is corrupt"
+        );
     }
 }

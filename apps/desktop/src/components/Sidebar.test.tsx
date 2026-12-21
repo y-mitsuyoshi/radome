@@ -30,6 +30,31 @@ async function flushAsync(): Promise<void> {
   });
 }
 
+function setInputValue(input: HTMLInputElement, value: string): void {
+  const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
+  act(() => {
+    setter?.call(input, value);
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    input.dispatchEvent(new Event("change", { bubbles: true }));
+  });
+}
+
+function pathInput(container: HTMLElement): HTMLInputElement {
+  const input = container.querySelector('[aria-label="Workspace path"]');
+  if (!input) {
+    throw new Error("Workspace path input not found");
+  }
+  return input as HTMLInputElement;
+}
+
+function nameInput(container: HTMLElement): HTMLInputElement {
+  const input = container.querySelector('[aria-label="Workspace name"]');
+  if (!input) {
+    throw new Error("Workspace name input not found");
+  }
+  return input as HTMLInputElement;
+}
+
 const refreshSpy = vi.fn(async () => {});
 const switchSpy = vi.fn(async (_path: string) => {});
 const removeSpy = vi.fn(async (_path: string) => {});
@@ -229,5 +254,159 @@ describe("Sidebar workspace switcher", () => {
 
     expect(browseSpy).toHaveBeenCalledTimes(1);
     expect(pathInput?.value).toBe("/picked/dir");
+  });
+
+  it("starts the new-workspace form empty, blocks blank paths, and submits trimmed values", async () => {
+    const container = mountSidebar();
+    await flushAsync();
+    openSwitcher(container);
+    await flushAsync();
+
+    act(() => {
+      byTestId<HTMLButtonElement>(container, "workspace-new").click();
+    });
+    await flushAsync();
+
+    expect(container.querySelector('[data-testid="workspace-switcher-panel"]')).toBeNull();
+    const path = pathInput(container);
+    const name = nameInput(container);
+    expect(path.value).toBe("");
+    expect(name.value).toBe("");
+    expect(byTestId(container, "workspace-init-hint").textContent).toContain(
+      "Folder path on the machine running Radome",
+    );
+    expect(byTestId<HTMLButtonElement>(container, "workspace-submit").disabled).toBe(true);
+
+    setInputValue(path, "   ");
+    setInputValue(name, "  New WS  ");
+    expect(byTestId<HTMLButtonElement>(container, "workspace-submit").disabled).toBe(true);
+
+    setInputValue(path, "  /ws/new  ");
+    expect(byTestId<HTMLButtonElement>(container, "workspace-submit").disabled).toBe(false);
+
+    act(() => {
+      byTestId<HTMLButtonElement>(container, "workspace-submit").click();
+    });
+    await flushAsync();
+
+    expect(initSpy).toHaveBeenCalledTimes(1);
+    expect(initSpy).toHaveBeenCalledWith("/ws/new", "New WS");
+    expect(container.querySelector('[data-testid="workspace-submit"]')).toBeNull();
+    expect(container.querySelector('[aria-label="Workspace path"]')).toBeNull();
+  });
+
+  it("opens the open-path form empty and calls openWorkspace with the trimmed path", async () => {
+    const container = mountSidebar();
+    await flushAsync();
+    openSwitcher(container);
+    await flushAsync();
+
+    act(() => {
+      byTestId<HTMLButtonElement>(container, "workspace-open").click();
+    });
+    await flushAsync();
+
+    expect(container.querySelector('[data-testid="workspace-init-hint"]')).toBeNull();
+    expect(container.querySelector('[aria-label="Workspace name"]')).toBeNull();
+    const path = pathInput(container);
+    expect(path.value).toBe("");
+    expect(byTestId<HTMLButtonElement>(container, "workspace-submit").disabled).toBe(true);
+
+    setInputValue(path, "  /ws/other  ");
+    act(() => {
+      byTestId<HTMLButtonElement>(container, "workspace-submit").click();
+    });
+    await flushAsync();
+
+    expect(openSpy).toHaveBeenCalledTimes(1);
+    expect(openSpy).toHaveBeenCalledWith("/ws/other");
+    expect(container.querySelector('[data-testid="workspace-submit"]')).toBeNull();
+  });
+
+  it("shows init errors in the modal alert region, keeps the modal open, and closes on cancel", async () => {
+    initSpy.mockRejectedValueOnce(
+      new Error("a Radome workspace already exists at /ws/new; open it instead"),
+    );
+    const container = mountSidebar();
+    await flushAsync();
+    openSwitcher(container);
+    await flushAsync();
+
+    act(() => {
+      byTestId<HTMLButtonElement>(container, "workspace-new").click();
+    });
+    await flushAsync();
+
+    setInputValue(pathInput(container), "/ws/new");
+    act(() => {
+      byTestId<HTMLButtonElement>(container, "workspace-submit").click();
+    });
+    await flushAsync();
+
+    expect(initSpy).toHaveBeenCalledWith("/ws/new", "");
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain("already exists");
+    expect(byTestId(container, "workspace-submit")).not.toBeNull();
+
+    act(() => {
+      byTestId<HTMLButtonElement>(container, "workspace-cancel").click();
+    });
+    await flushAsync();
+
+    expect(container.querySelector('[data-testid="workspace-submit"]')).toBeNull();
+    expect(container.querySelector('[role="alert"]')).toBeNull();
+  });
+
+  it("shows workspaceListError in the panel alert region", async () => {
+    useWorkspaceStore.setState({ workspaceListError: "workspace list offline" });
+    const container = mountSidebar();
+    await flushAsync();
+    openSwitcher(container);
+    await flushAsync();
+
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain(
+      "workspace list offline",
+    );
+  });
+
+  it("does not show stale workspaceListError in the new/open workspace modal", async () => {
+    useWorkspaceStore.setState({ workspaceListError: "workspace list offline" });
+    const container = mountSidebar();
+    await flushAsync();
+    openSwitcher(container);
+    await flushAsync();
+
+    act(() => {
+      byTestId<HTMLButtonElement>(container, "workspace-new").click();
+    });
+    await flushAsync();
+
+    expect(container.querySelector('[role="alert"]')).toBeNull();
+    expect(container.querySelector('[aria-label="Workspace path"]')).not.toBeNull();
+
+    act(() => {
+      byTestId<HTMLButtonElement>(container, "workspace-cancel").click();
+    });
+    await flushAsync();
+    openSwitcher(container);
+    await flushAsync();
+
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain(
+      "workspace list offline",
+    );
+  });
+
+  it("treats trailing-separator variants as the same active workspace path", async () => {
+    useWorkspaceStore.setState({
+      workspace: { ...sampleWorkspace, path: "/ws/a/" },
+    });
+    const container = mountSidebar();
+    await flushAsync();
+    openSwitcher(container);
+    await flushAsync();
+
+    const activeItem = byTestId<HTMLButtonElement>(container, "workspace-item-0");
+    expect(activeItem.disabled).toBe(true);
+    expect(activeItem.getAttribute("aria-current")).toBe("page");
+    expect(byTestId<HTMLButtonElement>(container, "workspace-remove-0").disabled).toBe(true);
   });
 });

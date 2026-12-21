@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 
+use radome_app_core::default_workspace_registry_path;
 use radome_server::{ServerConfig, ServerState, build_router};
 use tokio::net::TcpListener;
 
@@ -39,6 +40,7 @@ async fn run() -> Result<(), String> {
         spill_dir,
         demo_workspace,
         seed_demo_secret: true,
+        workspace_registry: default_workspace_registry_path(),
     };
 
     let state = Arc::new(ServerState::from_config(&config)?);

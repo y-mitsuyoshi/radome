@@ -340,40 +340,77 @@ export function createMockIpc(): IpcBackend {
     path: "./workspace",
   };
 
+  const normalizeWorkspaceKey = (path: string): string => {
+    const trimmed = path.trim();
+    const stripped = trimmed.replace(/[\\/]+$/, "");
+    return stripped === "" ? trimmed : stripped;
+  };
+
+  const findWorkspaceEntry = (path: string): WorkspaceEntryDto | undefined => {
+    const exact = workspaceEntries.get(path);
+    if (exact) {
+      return exact;
+    }
+    const key = normalizeWorkspaceKey(path);
+    for (const [entryPath, entry] of workspaceEntries.entries()) {
+      if (normalizeWorkspaceKey(entryPath) === key) {
+        return entry;
+      }
+    }
+    return undefined;
+  };
+
   const upsertWorkspaceEntry = (entry: WorkspaceEntryDto): void => {
     // Keep the registry most-recent-first: move an existing entry to the front.
     workspaceEntries.delete(entry.path);
+    const key = normalizeWorkspaceKey(entry.path);
+    for (const entryPath of Array.from(workspaceEntries.keys())) {
+      if (normalizeWorkspaceKey(entryPath) === key) {
+        workspaceEntries.delete(entryPath);
+      }
+    }
     workspaceEntries.set(entry.path, entry);
   };
 
   const initWorkspace = async (path: string, name: string): Promise<WorkspaceConfigDto> => {
+    const cleanPath = path.trim();
+    if (!cleanPath) {
+      throw new Error("workspace path cannot be empty");
+    }
+    if (findWorkspaceEntry(cleanPath)) {
+      throw new Error(`a Radome workspace already exists at ${cleanPath}; open it instead`);
+    }
     const cleanName = name.trim() || "Radome Workspace";
     const cfg: WorkspaceConfigDto = {
       schema_version: 1,
-      id: `ws_${mockDigestHex(`${path}:${name}`).slice(0, 12)}`,
+      id: `ws_${mockDigestHex(`${cleanPath}:${name}`).slice(0, 12)}`,
       name: cleanName,
       ai_policy: "disabled",
-      path,
+      path: cleanPath,
     };
-    upsertWorkspaceEntry({ path, name: cleanName, available: true });
-    activeWorkspacePath = path;
+    upsertWorkspaceEntry({ path: cleanPath, name: cleanName, available: true });
+    activeWorkspacePath = cleanPath;
     activeWorkspaceConfig = cfg;
     return cfg;
   };
 
   const openWorkspace = async (path: string): Promise<WorkspaceConfigDto> => {
-    const existing = workspaceEntries.get(path);
+    const cleanPath = path.trim();
+    if (!cleanPath) {
+      throw new Error("workspace path cannot be empty");
+    }
+    const existing = findWorkspaceEntry(cleanPath);
     const name =
-      existing?.name ?? path.split(/[\\/]/).filter(Boolean).pop() ?? "Radome Workspace";
+      existing?.name ?? cleanPath.split(/[\\/]/).filter(Boolean).pop() ?? "Radome Workspace";
     const cfg: WorkspaceConfigDto = {
       schema_version: 1,
-      id: `ws_${mockDigestHex(path).slice(0, 12)}`,
+      id: `ws_${mockDigestHex(cleanPath).slice(0, 12)}`,
       name,
       ai_policy: "local_only",
-      path,
+      path: cleanPath,
     };
-    upsertWorkspaceEntry({ path, name, available: true });
-    activeWorkspacePath = path;
+    upsertWorkspaceEntry({ path: cleanPath, name, available: true });
+    activeWorkspacePath = cleanPath;
     activeWorkspaceConfig = cfg;
     return cfg;
   };
@@ -387,10 +424,20 @@ export function createMockIpc(): IpcBackend {
   });
 
   const removeWorkspaceEntry = async (path: string): Promise<WorkspaceListDto> => {
-    if (path === activeWorkspacePath) {
+    const cleanPath = path.trim();
+    if (
+      activeWorkspacePath !== null &&
+      normalizeWorkspaceKey(cleanPath) === normalizeWorkspaceKey(activeWorkspacePath)
+    ) {
       throw new Error("cannot remove the active workspace from the list");
     }
-    workspaceEntries.delete(path);
+    const key = normalizeWorkspaceKey(cleanPath);
+    workspaceEntries.delete(cleanPath);
+    for (const entryPath of Array.from(workspaceEntries.keys())) {
+      if (normalizeWorkspaceKey(entryPath) === key) {
+        workspaceEntries.delete(entryPath);
+      }
+    }
     return listWorkspaces();
   };
 

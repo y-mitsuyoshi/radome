@@ -72,7 +72,7 @@ export function GraphQlConsole() {
   return (
     <div className="flex min-h-0 flex-1 flex-col gap-2">
       <div className="flex items-center gap-2">
-        <span className="rounded bg-[#141E33] px-2 py-1 font-mono text-[11px] font-semibold text-pink-300">
+        <span className="rounded bg-[#141E33] px-2 py-1 font-mono text-[13px] font-semibold text-pink-300">
           GraphQL
         </span>
         <input
@@ -112,7 +112,7 @@ export function GraphQlConsole() {
 
       <div className="grid min-h-0 flex-1 grid-cols-1 gap-2 md:grid-cols-2">
         <div className="flex min-h-0 flex-col">
-          <label className="mb-1 text-[11px] font-medium text-slate-400">
+          <label className="mb-1 text-[13px] font-medium text-slate-400">
             {t("proto.gql.queryLabel")}
           </label>
           <textarea
@@ -124,7 +124,7 @@ export function GraphQlConsole() {
         </div>
         <div className="flex min-h-0 flex-col gap-2">
           <div className="flex min-h-0 flex-1 flex-col">
-            <label className="mb-1 text-[11px] font-medium text-slate-400">
+            <label className="mb-1 text-[13px] font-medium text-slate-400">
               {t("proto.gql.varsLabel")}
             </label>
             <textarea
@@ -135,7 +135,7 @@ export function GraphQlConsole() {
             />
           </div>
           {schema && (
-            <div className="rounded border border-[#1F2B42] bg-[#0F1626] p-2 text-[11px]">
+            <div className="rounded border border-[#1F2B42] bg-[#0F1626] p-2 text-[13px]">
               <div className="font-semibold text-pink-300">
                 {t("proto.gql.schemaHeading", { count: schema.typeCount })}
               </div>
@@ -228,7 +228,7 @@ export function GrpcConsole() {
   return (
     <div className="flex min-h-0 flex-1 flex-col gap-2 text-xs">
       <div className="flex items-center gap-2">
-        <span className="rounded bg-[#141E33] px-2 py-1 font-mono text-[11px] font-semibold text-[#22D3EE]">
+        <span className="rounded bg-[#141E33] px-2 py-1 font-mono text-[13px] font-semibold text-[#22D3EE]">
           gRPC
         </span>
         <input
@@ -308,7 +308,7 @@ export function GrpcConsole() {
                   | "bidi_streaming",
               )
             }
-            className="radome-input rounded border border-[#1F2B42] bg-[#0F1626] px-2 py-1 text-[11px]"
+            className="radome-input rounded border border-[#1F2B42] bg-[#0F1626] px-2 py-1 text-[13px]"
           >
             <option value="unary">{t("proto.grpc.unary")}</option>
             <option value="server_streaming">{t("proto.grpc.serverStream")}</option>
@@ -319,7 +319,7 @@ export function GrpcConsole() {
       </div>
 
       <div className="flex items-center gap-2">
-        <span className="shrink-0 text-[11px] text-slate-400">{t("proto.grpc.metadata")}</span>
+        <span className="shrink-0 text-[13px] text-slate-400">{t("proto.grpc.metadata")}</span>
         <input
           type="text"
           aria-label="gRPC Metadata Key"
@@ -350,7 +350,7 @@ export function GrpcConsole() {
       />
 
       {result && (
-        <div className="rounded border border-[#1F2B42] bg-[#0F1626] p-2 font-mono text-[11px]">
+        <div className="rounded border border-[#1F2B42] bg-[#0F1626] p-2 font-mono text-[13px]">
           <div className="mb-1 flex items-center justify-between text-emerald-400">
             <span>
               gRPC {result.statusCode} ({result.statusName})
@@ -414,7 +414,7 @@ export function WebSocketConsole() {
   return (
     <div className="flex min-h-0 flex-1 flex-col gap-2 text-xs">
       <div className="flex items-center gap-2">
-        <span className="rounded bg-[#141E33] px-2 py-1 font-mono text-[11px] font-semibold text-amber-300">
+        <span className="rounded bg-[#141E33] px-2 py-1 font-mono text-[13px] font-semibold text-amber-300">
           WS
         </span>
         <input
@@ -470,7 +470,7 @@ export function WebSocketConsole() {
         </button>
       </div>
 
-      <div className="min-h-0 flex-1 overflow-auto rounded border border-[#1F2B42] bg-[#0F1626] p-2 font-mono text-[11px]">
+      <div className="min-h-0 flex-1 overflow-auto rounded border border-[#1F2B42] bg-[#0F1626] p-2 font-mono text-[13px]">
         {messages.length === 0 ? (
           <div className="py-6 text-center text-slate-500">{t("proto.ws.empty")}</div>
         ) : (
@@ -478,7 +478,7 @@ export function WebSocketConsole() {
             {messages.map((m) => (
               <div key={m.id} className="flex gap-2 border-b border-[#1F2B42] pb-1">
                 <span
-                  className={`w-12 shrink-0 font-semibold ${
+                  className={`w-14 shrink-0 font-semibold ${
                     m.direction === "out"
                       ? "text-[#22D3EE]"
                       : m.direction === "in"
@@ -526,7 +526,7 @@ export function SseConsole() {
   return (
     <div className="flex min-h-0 flex-1 flex-col gap-2 text-xs">
       <div className="flex items-center gap-2">
-        <span className="rounded bg-[#141E33] px-2 py-1 font-mono text-[11px] font-semibold text-emerald-300">
+        <span className="rounded bg-[#141E33] px-2 py-1 font-mono text-[13px] font-semibold text-emerald-300">
           SSE
         </span>
         <input
@@ -537,7 +537,7 @@ export function SseConsole() {
           placeholder="https://api.example.invalid/v1/events"
           className="radome-input min-w-0 flex-1 rounded border border-[#1F2B42] bg-[#0F1626] px-2.5 py-1.5 font-mono text-xs"
         />
-        <label className="flex shrink-0 items-center gap-1.5 whitespace-nowrap text-[11px] text-slate-300">
+        <label className="flex shrink-0 items-center gap-1.5 whitespace-nowrap text-[13px] text-slate-300">
           <input
             type="checkbox"
             checked={combineLlm}
@@ -564,20 +564,20 @@ export function SseConsole() {
 
       {combineLlm && events.length > 0 && (
         <div className="rounded border border-emerald-900/50 bg-emerald-950/20 p-2.5 text-xs text-emerald-100">
-          <div className="mb-1 text-[10px] font-semibold uppercase tracking-wide text-emerald-400">
+          <div className="mb-1 text-[12px] font-semibold uppercase tracking-wide text-emerald-400">
             {t("proto.sse.combinedHeading")}
           </div>
           <div className="whitespace-pre-wrap font-mono">{combinedText}</div>
         </div>
       )}
 
-      <div className="min-h-0 flex-1 overflow-auto rounded border border-[#1F2B42] bg-[#0F1626] p-2 font-mono text-[11px]">
+      <div className="min-h-0 flex-1 overflow-auto rounded border border-[#1F2B42] bg-[#0F1626] p-2 font-mono text-[13px]">
         {events.length === 0 ? (
           <div className="py-6 text-center text-slate-500">{t("proto.sse.empty")}</div>
         ) : (
           events.map((ev) => (
             <div key={ev.id} className="flex gap-2 border-b border-[#1F2B42] py-1">
-              <span className="w-16 shrink-0 text-emerald-400">{ev.eventType}</span>
+              <span className="w-20 shrink-0 text-emerald-400">{ev.eventType}</span>
               <span className="break-all text-slate-200">{ev.data}</span>
             </div>
           ))
@@ -673,7 +673,7 @@ export function McpConsole() {
   return (
     <div className="flex min-h-0 flex-1 flex-col gap-2 text-xs">
       <div className="flex flex-wrap items-center gap-2">
-        <span className="rounded bg-[#141E33] px-2 py-1 font-mono text-[11px] font-semibold text-indigo-300">
+        <span className="rounded bg-[#141E33] px-2 py-1 font-mono text-[13px] font-semibold text-indigo-300">
           MCP
         </span>
         <select
@@ -737,10 +737,10 @@ export function McpConsole() {
       </div>
 
       {transport === "stdio" && (
-        <div className="flex items-center justify-between rounded border border-amber-900/60 bg-amber-950/25 px-2.5 py-1.5 text-[11px] text-amber-200">
+        <div className="flex items-center justify-between rounded border border-amber-900/60 bg-amber-950/25 px-2.5 py-1.5 text-[13px] text-amber-200">
           <span>{t("proto.mcp.stdioNote")}</span>
           {trustStatus?.trusted && (
-            <span className="shrink-0 rounded bg-emerald-900/70 px-1.5 py-0.5 font-mono text-[10px] text-emerald-200">
+            <span className="shrink-0 rounded bg-emerald-900/70 px-1.5 py-0.5 font-mono text-[12px] text-emerald-200">
               {t("proto.mcp.trusted", { hash: trustStatus.commandSha256?.slice(0, 10) ?? "" })}
             </span>
           )}
@@ -755,7 +755,7 @@ export function McpConsole() {
 
       <div className="grid min-h-0 flex-1 grid-cols-1 gap-2 md:grid-cols-2">
         <div className="flex min-h-0 flex-col rounded border border-[#1F2B42] bg-[#0F1626] p-2">
-          <div className="mb-1.5 text-[11px] font-semibold text-slate-400">
+          <div className="mb-1.5 text-[13px] font-semibold text-slate-400">
             {t("proto.mcp.toolsHeading", { count: tools.length })}
           </div>
           <div className="min-h-0 flex-1 space-y-1 overflow-auto">
@@ -771,14 +771,14 @@ export function McpConsole() {
                 }`}
               >
                 <div className="font-mono font-semibold text-slate-100">{tool.name}</div>
-                <div className="text-[11px] text-slate-400">{tool.description}</div>
+                <div className="text-[13px] text-slate-400">{tool.description}</div>
               </button>
             ))}
           </div>
         </div>
 
         <div className="flex min-h-0 flex-col gap-2">
-          <label className="text-[11px] font-semibold text-slate-400">
+          <label className="text-[13px] font-semibold text-slate-400">
             {t("proto.mcp.argsHeading", { tool: selectedTool || t("proto.mcp.selectTool") })}
           </label>
           <textarea
@@ -796,7 +796,7 @@ export function McpConsole() {
             {t("proto.mcp.invoke")}
           </button>
           {callResult && (
-            <pre className="max-h-28 overflow-auto rounded border border-[#1F2B42] bg-[#0F1626] p-2 font-mono text-[11px] text-emerald-200">
+            <pre className="max-h-28 overflow-auto rounded border border-[#1F2B42] bg-[#0F1626] p-2 font-mono text-[13px] text-emerald-200">
               {callResult.contentText}
             </pre>
           )}
@@ -813,7 +813,7 @@ export function McpConsole() {
           <div className="w-full max-w-lg rounded-lg border border-amber-700/70 bg-[#0F1626] p-4 shadow-xl">
             <h3 className="text-sm font-semibold text-amber-300">{t("proto.mcp.trustTitle")}</h3>
             <p className="mt-1.5 text-xs text-slate-300">{t("proto.mcp.trustDesc")}</p>
-            <div className="mt-3 space-y-1.5 rounded border border-[#1F2B42] bg-[#0B1120] p-2.5 font-mono text-[11px]">
+            <div className="mt-3 space-y-1.5 rounded border border-[#1F2B42] bg-[#0B1120] p-2.5 font-mono text-[13px]">
               <div>
                 <span className="text-slate-500">{t("proto.mcp.commandLabel")}</span>
                 <span className="text-slate-100">{trustStatus.commandPreview}</span>

@@ -234,7 +234,7 @@ export function VirtualizedResponseViewer({
                     <button
                       type="button"
                       onClick={() => retryPage(pageIndex)}
-                      className="shrink-0 rounded border border-rose-800 px-1.5 py-0.5 text-[11px] text-rose-200 hover:bg-rose-900/50"
+                      className="shrink-0 rounded border border-rose-800 px-1.5 py-0.5 text-[13px] text-rose-200 hover:bg-rose-900/50"
                     >
                       {t("common.retry")}
                     </button>
@@ -248,7 +248,7 @@ export function VirtualizedResponseViewer({
         </div>
       </div>
       {inlineLines === null && (
-        <div className="flex items-center justify-between border-t border-[#1F2B42] bg-[#0F1626] px-2.5 py-1 font-mono text-[10px] text-slate-400">
+        <div className="flex items-center justify-between border-t border-[#1F2B42] bg-[#0F1626] px-2.5 py-1 font-mono text-[12px] text-slate-400">
           <span>
             {t("viewer.rangeStatus", {
               lines: summary.totalLines.toLocaleString(),

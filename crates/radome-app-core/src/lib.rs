@@ -115,6 +115,27 @@ struct MockServerSlot {
     routes: Vec<MockRouteConfigDto>,
 }
 
+fn normalize_workspace_root(raw: &str) -> Result<PathBuf, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("workspace path cannot be empty".to_owned());
+    }
+    let absolute =
+        std::path::absolute(Path::new(trimmed)).unwrap_or_else(|_| PathBuf::from(trimmed));
+    Ok(PathBuf::from(
+        crate::workspace_registry::workspace_path_string(&absolute),
+    ))
+}
+
+fn normalized_workspace_name(name: &str) -> &str {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        "Radome Workspace"
+    } else {
+        trimmed
+    }
+}
+
 /// Shared application core state managed by Tauri or `radome-server`.
 pub struct AppCoreState {
     pub(crate) http_engine: HttpEngine,
@@ -765,22 +786,34 @@ impl AppCoreState {
         Ok(*guard)
     }
 
+    // Public workspace API keeps owned String paths from IPC callers; input is normalized before use.
+    #[allow(clippy::needless_pass_by_value)]
     pub fn init_workspace(&self, path: String, name: &str) -> Result<String, String> {
-        let root = PathBuf::from(&path);
-        let cfg = init_workspace_dir(&root, name).map_err(|err| err.to_string())?;
+        let root = normalize_workspace_root(&path)?;
+        let ws_file = root.join(WORKSPACE_META_DIR).join("workspace.yaml");
+        if ws_file.exists() {
+            return Err(format!(
+                "a Radome workspace already exists at `{}`; open it instead",
+                root.display()
+            ));
+        }
+        let cfg = init_workspace_dir(&root, normalized_workspace_name(name))
+            .map_err(|err| err.to_string())?;
         self.set_workspace_state(&root, cfg.ai_policy)?;
         let dto = WorkspaceConfigDto {
             schema_version: cfg.schema_version,
             id: cfg.id,
             name: cfg.name,
             ai_policy: cfg.ai_policy,
-            path: Some(path),
+            path: Some(crate::workspace_registry::workspace_path_string(&root)),
         };
         serde_json::to_string(&dto).map_err(|err| err.to_string())
     }
 
+    // Public workspace API keeps owned String paths from IPC callers; input is normalized before use.
+    #[allow(clippy::needless_pass_by_value)]
     pub fn open_workspace(&self, path: String) -> Result<WorkspaceConfigDto, String> {
-        let root = PathBuf::from(&path);
+        let root = normalize_workspace_root(&path)?;
         let ws_file = root.join(WORKSPACE_META_DIR).join("workspace.yaml");
         let cfg: WorkspaceConfig = read_yaml(&ws_file).map_err(|err| err.to_string())?;
         self.set_workspace_state(&root, cfg.ai_policy)?;
@@ -789,7 +822,7 @@ impl AppCoreState {
             id: cfg.id,
             name: cfg.name,
             ai_policy: cfg.ai_policy,
-            path: Some(path),
+            path: Some(crate::workspace_registry::workspace_path_string(&root)),
         })
     }
 
@@ -806,20 +839,21 @@ impl AppCoreState {
         path: impl AsRef<Path>,
         default_name: &str,
     ) -> Result<WorkspaceConfigDto, String> {
-        let root = path.as_ref();
+        let raw = path.as_ref().to_string_lossy();
+        let root = normalize_workspace_root(&raw)?;
         let ws_file = root.join(WORKSPACE_META_DIR).join("workspace.yaml");
-        let path_str = root.to_string_lossy().into_owned();
         if ws_file.is_file() {
-            self.open_workspace(path_str)
+            self.open_workspace(root.to_string_lossy().into_owned())
         } else {
-            let cfg = init_workspace_dir(root, default_name).map_err(|err| err.to_string())?;
-            self.set_workspace_state(root, cfg.ai_policy)?;
+            let cfg = init_workspace_dir(&root, normalized_workspace_name(default_name))
+                .map_err(|err| err.to_string())?;
+            self.set_workspace_state(&root, cfg.ai_policy)?;
             Ok(WorkspaceConfigDto {
                 schema_version: cfg.schema_version,
                 id: cfg.id,
                 name: cfg.name,
                 ai_policy: cfg.ai_policy,
-                path: Some(path_str),
+                path: Some(crate::workspace_registry::workspace_path_string(&root)),
             })
         }
     }

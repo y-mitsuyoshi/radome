@@ -58,7 +58,7 @@ export function SettingsModal() {
               <div className="font-medium text-[var(--radome-text)]">
                 {t("settings.section.language")}
               </div>
-              <div className="mt-0.5 text-[11px] text-[var(--radome-muted)]">
+              <div className="mt-0.5 text-[13px] text-[var(--radome-muted)]">
                 {t("settings.language.desc")}
               </div>
             </div>
@@ -102,7 +102,7 @@ export function SettingsModal() {
               <div className="font-medium text-[var(--radome-text)]">
                 {t("settings.section.appearance")}
               </div>
-              <div className="mt-0.5 text-[11px] text-[var(--radome-muted)]">
+              <div className="mt-0.5 text-[13px] text-[var(--radome-muted)]">
                 {t("settings.appearance.desc")}
               </div>
             </div>
@@ -150,7 +150,7 @@ export function SettingsModal() {
                 <div className="font-medium text-[var(--radome-text)]">
                   {t("settings.migration.title")}
                 </div>
-                <div className="mt-0.5 text-[11px] text-[var(--radome-muted)]">
+                <div className="mt-0.5 text-[13px] text-[var(--radome-muted)]">
                   {t("settings.migration.desc")}
                 </div>
               </div>
@@ -183,7 +183,7 @@ export function SettingsModal() {
               />
               <div className="text-sm font-semibold text-[var(--radome-text)]">Radome</div>
             </div>
-            <div className="grid grid-cols-2 gap-y-1.5 pt-1 text-[11px]">
+            <div className="grid grid-cols-2 gap-y-1.5 pt-1 text-[13px]">
               <span className="text-[var(--radome-muted)]">{t("settings.about.version")}</span>
               <span className="font-mono text-[var(--radome-text)]">v0.1.0</span>
               <span className="text-[var(--radome-muted)]">{t("settings.about.license")}</span>

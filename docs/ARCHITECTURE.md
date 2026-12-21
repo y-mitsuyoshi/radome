@@ -4,7 +4,7 @@
 | --- | --- |
 | ドキュメント名 | Radome Technical Architecture & Design |
 | バージョン | 1.0（Milestone 1 完了ターゲット時点） |
-| 最終更新 | 2026-12-20 |
+| 最終更新 | 2026-12-21 |
 | 関連ドキュメント | `docs/PRD.md`（製品要件）、`docs/REQUIREMENTS.md`（要件 ID・AC・M1 トレーサビリティ）、`.agent/rules/guardrails.md`（不変条件）、`docs/ANTIGRAVITY_PROMPT.md`（実装エージェント向け初期プロンプト）、`README.md` |
 
 > **実装状況の扱い**: 本書は M1 時点のリポジトリの実装と、M2 以降の計画を明確に区別して記述する。「現行」はリポジトリに存在するコード、「計画（M2+）」は未実装の設計である。テストの合否は記載しない（検証担当の記録を正とする）。
@@ -326,10 +326,12 @@ CREATE INDEX IF NOT EXISTS idx_history_req_time
 ### 4.4 マルチワークスペース管理（`workspace_registry.rs`）
 
 - `crates/radome-app-core/src/workspace_registry.rs` がローカル JSON レジストリ（`{ schema_version, active_path, workspaces: [{ path, name }] }`）を管理する。保存先は `RADOME_WORKSPACE_REGISTRY`（フルパス）優先、未設定時は Windows `%APPDATA%\Radome\workspaces.json`、macOS `$HOME/Library/Application Support/Radome/workspaces.json`、Linux `$XDG_CONFIG_HOME/radome/workspaces.json`（未設定時 `$HOME/.config/radome/workspaces.json`）。
-- 直近 20 件（`MAX_REGISTRY_ENTRIES = 20`）を新しい順で保持し、保存するのはパスと表示名のみ（シークレット・トークン・Vault パスフレーズは保存しない）。破損・未知スキーマは空として扱い、重複パスは正規化して排除、保存は一時ファイル + rename で原子的。
-- `init_workspace` / `open_workspace` 成功時に `record_workspace_opened` がレジストリを更新し、`list_workspaces` / `remove_workspace_entry` / `restore_last_workspace` を提供する。アクティブなワークスペースの一覧削除は拒否し、一覧からの削除はディスク上のファイルを削除しない。
-- Tauri `.setup()` が `set_workspace_registry_path(default_workspace_registry_path())` と `restore_last_workspace()` を実行し、前回のアクティブワークスペースを自動復元する。Tauri IPC と `radome-server` の両方に `list_workspaces` / `remove_workspace_entry` を配線（Tauri `generate_handler!` と server の IPC match はともに 53 コマンド）。`radome-server` はレジストリ未設定のままデモワークスペース（`RADOME_DEMO_WORKSPACE`）を開き、`set_workspace_registry_path` で設定した場合のみレジストリを有効化する。
-- ワークスペース切替・初期化時は `set_workspace_state` が `workspace_root` / AI ポリシーを差し替え、アンロード済みチーム Vault スロット（`unlocked_vault`）をクリアする。フロントエンドは `useWorkspaceStore` の `switchWorkspace` / `openWorkspace` でツリー・環境・Vault 状態・チームポリシー・ワークスペース一覧を再取得する。詳細は `docs/WORKSPACES.md`。
+- 直近 20 件（`MAX_REGISTRY_ENTRIES = 20`）を新しい順で保持し、保存するのはパスと表示名のみ（シークレット・トークン・Vault パスフレーズは保存しない）。破損・未知スキーマは読み込み時に空として許容し、重複パスは正規化して排除、保存は一時ファイル + rename（Windows は明示的置換フォールバック、fsync なし）。保存エラー（読み取り専用の設定ディレクトリ等）は呼び出し元へエラーとして返る。パスの正規化（絶対化、`.`/`..` の字句的畳み込み、末尾区切り除去、Windows ドライブルートは区切り保持）はレコード作成時（init/open/restore）と全パス比較で行い、既存・手編集のレジストリエントリは保存時の文字列のまま一覧する。`list_workspaces` はアクティブワークスペースのメタデータが読めない/欠落していても失敗せず、保存済み一覧と `current: null`、アクティブエントリを `available: false` として返し、その状況でも `remove_workspace_entry` は非アクティブエントリの削除に成功する。
+- `init_workspace` / `open_workspace` 成功時に `record_workspace_opened` がレジストリを更新し、`list_workspaces` / `remove_workspace_entry` / `restore_last_workspace` を提供する。アクティブなワークスペースの一覧削除は拒否し、一覧からの削除はディスク上のファイルを削除しない。既存の `.radome/workspace.yaml` があるパスへの初期化は「already exists … open it instead」エラーで拒否して既存ワークスペースを上書きせず、空パスは拒否、空の名前は `"Radome Workspace"` に既定化する。
+- Tauri `.setup()` と `radome-server` の双方が起動時にレジストリを構成して `restore_last_workspace()` を実行し、前回のアクティブワークスペースを自動復元する。Tauri は `generate_handler!`、`radome-server` は IPC match の双方で 53 コマンド（`list_workspaces` / `remove_workspace_entry` を含む）を配線する。
+- `radome-server` は `ServerConfig.workspace_registry` を `main.rs` で `default_workspace_registry_path()`（`RADOME_WORKSPACE_REGISTRY` 上書き、未設定時はプラットフォーム既定。Docker イメージでは `/home/radome/.config/radome/workspaces.json`）から設定する。`ServerState::from_config` はレジストリパス設定時に `restore_last_workspace()` を呼び、有効な保存済みアクティブワークスペースがない場合は `RADOME_DEMO_WORKSPACE` を `"Radome Docker Demo"` として open/init するフォールバックを行う。デモワークスペースの `.radome/workspace.yaml` が破損/読めない場合は stderr に警告を出してワークスペースなしで起動し（クラッシュループしない）、UI から作成/オープンできる。init/open はレジストリへ自動記録され、`list_workspaces` / `remove_workspace_entry` / `init_radome_workspace` / `open_radome_workspace` は HTTP IPC ブリッジ経由で動作するため、ブラウザ / Docker デモの Sidebar Workspaces 切り替えは Tauri アプリと同じく保存済み全ワークスペースを一覧する。
+- Docker デモでは `docker-compose.yml` が named volume `radome-workspace:/workspace` と `radome-config:/home/radome/.config/radome` をマウントし、`/workspace` 配下のワークスペースとレジストリをコンテナ再作成後も保持する（`Dockerfile` が `/home/radome/.config/radome` を `radome` 所有で作成）。`docker compose down -v` は保存データを削除する。
+- ワークスペース切替・初期化時は `set_workspace_state` が `workspace_root` / AI ポリシーを差し替え、アンロード済みチーム Vault スロット（`unlocked_vault`）をクリアする。フロントエンドは `useWorkspaceStore` の `switchWorkspace` / `openWorkspace` でツリー・環境・Vault 状態・チームポリシー・ワークスペース一覧を再取得する。New workspace… / Open path… フォームは空入力で開始し、パス未入力の間は送信を無効化する。詳細は `docs/WORKSPACES.md`。
 
 ---
 

@@ -103,7 +103,7 @@ export function ToolsDrawer() {
         <div className="flex items-center justify-between border-b border-[#1F2B42] px-4 py-3">
           <div>
             <h2 className="text-sm font-semibold text-slate-100">{t("tools.title")}</h2>
-            <p className="text-[11px] text-slate-400">{t("tools.subtitle")}</p>
+            <p className="text-[13px] text-slate-400">{t("tools.subtitle")}</p>
           </div>
           <button
             type="button"
@@ -171,7 +171,7 @@ export function ToolsDrawer() {
                 </div>
                 <pre
                   data-testid="masked-snippet-output"
-                  className="max-h-56 overflow-auto rounded border border-[#1F2B42] bg-[#0B1120] p-3 font-mono text-[11px] text-slate-200"
+                  className="max-h-56 overflow-auto rounded border border-[#1F2B42] bg-[#0B1120] p-3 font-mono text-[13px] text-slate-200"
                 >
                   {snippet}
                 </pre>
@@ -203,7 +203,7 @@ export function ToolsDrawer() {
                   value={importText}
                   onChange={(e) => setImportText(e.target.value)}
                   rows={4}
-                  className="radome-input w-full rounded border border-[#1F2B42] bg-[#0B1120] p-2 font-mono text-[11px]"
+                  className="radome-input w-full rounded border border-[#1F2B42] bg-[#0B1120] p-2 font-mono text-[13px]"
                 />
                 <div className="flex items-center justify-between">
                   <button
@@ -244,14 +244,14 @@ export function ToolsDrawer() {
                   value={openApiSpec}
                   onChange={(e) => setOpenApiSpec(e.target.value)}
                   rows={8}
-                  className="radome-input w-full rounded border border-[#1F2B42] bg-[#0B1120] p-2 font-mono text-[11px]"
+                  className="radome-input w-full rounded border border-[#1F2B42] bg-[#0B1120] p-2 font-mono text-[13px]"
                 />
                 {openApiIssues.length > 0 && (
                   <div className="space-y-1">
                     {openApiIssues.map((issue, idx) => (
                       <div
                         key={`${issue.rule}-${idx}`}
-                        className={`rounded border px-2.5 py-1.5 font-mono text-[11px] ${
+                        className={`rounded border px-2.5 py-1.5 font-mono text-[13px] ${
                           issue.severity === "error"
                             ? "border-rose-900 bg-rose-950/40 text-rose-200"
                             : issue.severity === "warning"
@@ -271,7 +271,7 @@ export function ToolsDrawer() {
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div>
                     <div className="font-semibold text-slate-200">{t("tools.mockHeading")}</div>
-                    <div className="font-mono text-[11px] text-slate-400">
+                    <div className="font-mono text-[13px] text-slate-400">
                       {mockServer.running
                         ? t("tools.mockRunning", {
                             addr: mockServer.listenAddr,
@@ -305,9 +305,9 @@ export function ToolsDrawer() {
                   {mockServer.routes.map((route) => (
                     <div
                       key={route.id}
-                      className="flex items-center gap-2 rounded border border-[#1F2B42] bg-[#141E33]/50 p-2 font-mono text-[11px]"
+                      className="flex items-center gap-2 rounded border border-[#1F2B42] bg-[#141E33]/50 p-2 font-mono text-[13px]"
                     >
-                      <span className="w-12 font-semibold text-[#22D3EE]">{route.method}</span>
+                      <span className="w-16 font-semibold text-[#22D3EE]">{route.method}</span>
                       <span className="min-w-0 flex-1 truncate text-slate-200">{route.path}</span>
                       <span className="text-emerald-400">{route.status}</span>
                       <input
@@ -351,7 +351,7 @@ export function ToolsDrawer() {
               {gitStatus?.files.map((f) => (
                 <div
                   key={f.path}
-                  className="rounded border border-[#1F2B42] bg-[#141E33]/50 p-2.5 font-mono text-[11px]"
+                  className="rounded border border-[#1F2B42] bg-[#141E33]/50 p-2.5 font-mono text-[13px]"
                 >
                   <div className="mb-1 flex items-center gap-2">
                     <span className="rounded bg-[#0B1120] px-1.5 py-0.5 text-amber-300">

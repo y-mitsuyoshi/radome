@@ -249,4 +249,60 @@ describe("createMockIpc workspace registry", () => {
     ]);
     expect(afterRemove.current?.path).toBe("/tmp/second");
   });
+
+  it("rejects blank workspace paths for init and open and trims valid paths", async () => {
+    const backend = createMockIpc();
+    await expect(backend.initWorkspace("", "Blank")).rejects.toThrow(
+      "workspace path cannot be empty",
+    );
+    await expect(backend.initWorkspace("   ", "Blank")).rejects.toThrow(
+      "workspace path cannot be empty",
+    );
+    await expect(backend.openWorkspace("  ")).rejects.toThrow("workspace path cannot be empty");
+
+    const initialized = await backend.initWorkspace("  /tmp/spaced  ", "Spaced");
+    expect(initialized.path).toBe("/tmp/spaced");
+    let list = await backend.listWorkspaces();
+    expect(list.activePath).toBe("/tmp/spaced");
+    expect(list.workspaces.map((entry) => entry.path)).toEqual(["/tmp/spaced", "./workspace"]);
+
+    const opened = await backend.openWorkspace("  /tmp/other/  ");
+    expect(opened.path).toBe("/tmp/other/");
+    expect(opened.name).toBe("other");
+    list = await backend.listWorkspaces();
+    expect(list.workspaces.map((entry) => entry.path)).toEqual([
+      "/tmp/other/",
+      "/tmp/spaced",
+      "./workspace",
+    ]);
+  });
+
+  it("rejects initWorkspace for an already-registered path and leaves the list unchanged", async () => {
+    const backend = createMockIpc();
+    const before = await backend.listWorkspaces();
+    await expect(backend.initWorkspace("./workspace", "Dup")).rejects.toThrow(
+      "a Radome workspace already exists at ./workspace; open it instead",
+    );
+    expect(await backend.listWorkspaces()).toEqual(before);
+
+    await backend.initWorkspace("/tmp/x", "X");
+    const afterInit = await backend.listWorkspaces();
+    await expect(backend.initWorkspace("/tmp/x", "X2")).rejects.toThrow(/already exists/);
+    await expect(backend.initWorkspace("  /tmp/x/  ", "X2")).rejects.toThrow(/already exists/);
+    expect(await backend.listWorkspaces()).toEqual(afterInit);
+  });
+
+  it("removes entries by trimmed or trailing-separator-equivalent path", async () => {
+    const backend = createMockIpc();
+    await backend.initWorkspace("/tmp/keep", "Keep");
+    await backend.openWorkspace("/tmp/current");
+
+    await expect(backend.removeWorkspaceEntry("  /tmp/current/  ")).rejects.toThrow(
+      "cannot remove the active workspace from the list",
+    );
+
+    const list = await backend.removeWorkspaceEntry("  /tmp/keep/  ");
+    expect(list.activePath).toBe("/tmp/current");
+    expect(list.workspaces.map((entry) => entry.path)).toEqual(["/tmp/current", "./workspace"]);
+  });
 });

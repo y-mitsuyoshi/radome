@@ -345,7 +345,7 @@ export function RequestPane() {
           <span
             role="status"
             data-testid="tls-warning-badge"
-            className="ml-auto rounded border border-rose-700 bg-rose-950/80 px-2 py-0.5 font-mono text-[10px] font-semibold text-rose-200"
+            className="ml-auto rounded border border-rose-700 bg-rose-950/80 px-2 py-0.5 font-mono text-[12px] font-semibold text-rose-200"
           >
             ⚠ {t("req.tlsWarning", { host: tls.dangerSkipVerifyForHost ?? "" })}
           </span>
@@ -418,9 +418,9 @@ export function RequestPane() {
           {localUrlPreview.hasTemplates && (
             <div
               data-testid="resolved-url-preview"
-              className="mb-2 flex flex-wrap items-center gap-2 rounded border border-[#1F2B42] bg-[#0F1626] px-2.5 py-1 font-mono text-[11px]"
+              className="mb-2 flex flex-wrap items-center gap-2 rounded border border-[#1F2B42] bg-[#0F1626] px-2.5 py-1 font-mono text-[13px]"
             >
-              <span className="shrink-0 text-[10px] text-slate-400">
+              <span className="shrink-0 text-[12px] text-slate-400">
                 {t("req.resolved", { env: activeEnv })}
               </span>
               <span className="min-w-0 flex-1 truncate text-[#22D3EE]" title={resolvedPreviewUrl}>
@@ -429,7 +429,7 @@ export function RequestPane() {
               {unresolvedPreviewVars.length > 0 && (
                 <span
                   data-testid="unresolved-vars-badge"
-                  className="shrink-0 rounded bg-amber-950/70 px-1.5 py-0.5 text-[10px] text-amber-300"
+                  className="shrink-0 rounded bg-amber-950/70 px-1.5 py-0.5 text-[12px] text-amber-300"
                 >
                   {t("req.unresolved", { vars: unresolvedPreviewVars.join(", ") })}
                 </span>
@@ -441,7 +441,7 @@ export function RequestPane() {
             <div
               role="status"
               data-testid="request-toast"
-              className="mb-2 rounded border border-[#1F2B42] bg-[#141E33] px-2.5 py-1 text-[11px] text-slate-200"
+              className="mb-2 rounded border border-[#1F2B42] bg-[#141E33] px-2.5 py-1 text-[13px] text-slate-200"
             >
               {toastMessage}
             </div>
@@ -495,7 +495,7 @@ export function RequestPane() {
                     <button
                       type="button"
                       onClick={addQueryParam}
-                      className="whitespace-nowrap rounded border border-[#1F2B42] px-2 py-0.5 text-[11px] text-slate-300 hover:bg-[#141E33]"
+                      className="whitespace-nowrap rounded border border-[#1F2B42] px-2 py-0.5 text-[13px] text-slate-300 hover:bg-[#141E33]"
                     >
                       {t("req.params.add")}
                     </button>
@@ -540,14 +540,14 @@ export function RequestPane() {
 
                 {pathParams.length > 0 && (
                   <div className="rounded border border-[#1F2B42] bg-[#0F1626] p-2">
-                    <div className="mb-1 text-[11px] font-medium text-slate-400">
+                    <div className="mb-1 text-[13px] font-medium text-slate-400">
                       {t("req.params.pathHeading")}
                     </div>
                     <div className="flex flex-wrap gap-1.5">
                       {pathParams.map((pp) => (
                         <span
                           key={pp}
-                          className="rounded bg-[#141E33] px-2 py-0.5 font-mono text-[11px] text-slate-200"
+                          className="rounded bg-[#141E33] px-2 py-0.5 font-mono text-[13px] text-slate-200"
                         >
                           :{pp}
                         </span>
@@ -561,7 +561,7 @@ export function RequestPane() {
             {reqTab === "headers" && (
               <div className="flex min-h-0 flex-1 flex-col gap-2 overflow-auto">
                 <div className="flex flex-wrap items-center justify-between gap-2 rounded border border-[#1F2B42] bg-[#0F1626] px-2.5 py-1.5 text-xs">
-                  <span className="text-[11px] text-slate-400">{t("req.headers.presets")}</span>
+                  <span className="text-[13px] text-slate-400">{t("req.headers.presets")}</span>
                   <select
                     aria-label={t("req.headers.presetAria")}
                     defaultValue=""
@@ -850,7 +850,7 @@ export function RequestPane() {
                           {oauthBusy ? t("req.auth.fetchingToken") : t("req.auth.fetchToken")}
                         </button>
                         {oauthStatus && (
-                          <span className="truncate font-mono text-[11px] text-cyan-300">
+                          <span className="truncate font-mono text-[13px] text-cyan-300">
                             {oauthStatus}
                           </span>
                         )}
@@ -966,7 +966,7 @@ export function RequestPane() {
                   </div>
 
                   <div className="rounded border border-rose-900/50 bg-rose-950/20 p-2">
-                    <label className="flex items-center gap-2 text-[11px] text-rose-200">
+                    <label className="flex items-center gap-2 text-[13px] text-rose-200">
                       <input
                         type="checkbox"
                         aria-label={t("req.tls.bypassAria")}
@@ -1045,7 +1045,7 @@ export function RequestPane() {
                     <button
                       type="button"
                       onClick={handleFormatBody}
-                      className="whitespace-nowrap rounded border border-[#1F2B42] bg-[#141E33] px-2 py-0.5 text-[11px] text-slate-200 hover:bg-[#1B2840]"
+                      className="whitespace-nowrap rounded border border-[#1F2B42] bg-[#141E33] px-2 py-0.5 text-[13px] text-slate-200 hover:bg-[#1B2840]"
                     >
                       {t("req.body.format", { mode: bodyMode.toUpperCase() })}
                     </button>
@@ -1055,21 +1055,21 @@ export function RequestPane() {
                       <button
                         type="button"
                         onClick={() => handleSetXmlContentType("application/xml")}
-                        className="rounded border border-[#1F2B42] px-1.5 py-0.5 font-mono text-[10px] text-slate-300 hover:bg-[#141E33]"
+                        className="rounded border border-[#1F2B42] px-1.5 py-0.5 font-mono text-[12px] text-slate-300 hover:bg-[#141E33]"
                       >
                         application/xml
                       </button>
                       <button
                         type="button"
                         onClick={() => handleSetXmlContentType("application/soap+xml")}
-                        className="rounded border border-[#1F2B42] px-1.5 py-0.5 font-mono text-[10px] text-slate-300 hover:bg-[#141E33]"
+                        className="rounded border border-[#1F2B42] px-1.5 py-0.5 font-mono text-[12px] text-slate-300 hover:bg-[#141E33]"
                       >
                         soap+xml
                       </button>
                     </>
                   )}
                   {bodyMode === "form" && (
-                    <span className="rounded bg-[#141E33] px-2 py-0.5 font-mono text-[10px] text-slate-400">
+                    <span className="rounded bg-[#141E33] px-2 py-0.5 font-mono text-[12px] text-slate-400">
                       {t("req.body.formAuto")}
                     </span>
                   )}
@@ -1168,7 +1168,7 @@ export function RequestPane() {
                               kind: e.target.value as "text" | "file",
                             })
                           }
-                          className="radome-input rounded border border-[#1F2B42] bg-[#141E33] px-1.5 py-1 font-mono text-[11px]"
+                          className="radome-input rounded border border-[#1F2B42] bg-[#141E33] px-1.5 py-1 font-mono text-[13px]"
                         >
                           <option value="text">{t("req.body.textOption")}</option>
                           <option value="file">{t("req.body.fileOption")}</option>
@@ -1223,7 +1223,7 @@ export function RequestPane() {
                               value={row.contentType ?? ""}
                               onChange={(e) => updateFormRow(row.id, { contentType: e.target.value })}
                               placeholder="image/png"
-                              className="radome-input w-32 rounded border border-[#1F2B42] bg-[#0B1120] px-2 py-1 font-mono text-[11px]"
+                              className="radome-input w-32 rounded border border-[#1F2B42] bg-[#0B1120] px-2 py-1 font-mono text-[13px]"
                             />
                           </>
                         )}
@@ -1250,7 +1250,7 @@ export function RequestPane() {
                               });
                             }}
                             placeholder={t("req.body.optionalFilePathPlaceholder")}
-                            className="radome-input min-w-0 flex-1 rounded border border-[#1F2B42] bg-[#0B1120] px-2 py-1 font-mono text-[11px]"
+                            className="radome-input min-w-0 flex-1 rounded border border-[#1F2B42] bg-[#0B1120] px-2 py-1 font-mono text-[13px]"
                           />
                           {row.previewDataUrl && (
                             <img
@@ -1397,14 +1397,14 @@ export function RequestPane() {
                     <button
                       type="button"
                       onClick={() => void refreshCookies()}
-                      className="whitespace-nowrap rounded border border-[#1F2B42] px-2 py-0.5 text-[11px] text-slate-300 hover:bg-[#141E33]"
+                      className="whitespace-nowrap rounded border border-[#1F2B42] px-2 py-0.5 text-[13px] text-slate-300 hover:bg-[#141E33]"
                     >
                       {t("req.cookies.sync")}
                     </button>
                     <button
                       type="button"
                       onClick={() => void clearAllCookies()}
-                      className="whitespace-nowrap rounded px-2 py-0.5 text-[11px] text-rose-300 hover:bg-rose-950/50"
+                      className="whitespace-nowrap rounded px-2 py-0.5 text-[13px] text-rose-300 hover:bg-rose-950/50"
                     >
                       {t("req.cookies.clearAll")}
                     </button>
@@ -1469,7 +1469,7 @@ export function RequestPane() {
                     <button
                       type="button"
                       onClick={addAssertion}
-                      className="whitespace-nowrap rounded border border-[#1F2B42] px-2 py-0.5 text-[11px] text-slate-200 hover:bg-[#141E33]"
+                      className="whitespace-nowrap rounded border border-[#1F2B42] px-2 py-0.5 text-[13px] text-slate-200 hover:bg-[#141E33]"
                     >
                       {t("req.assertions.add")}
                     </button>
@@ -1545,7 +1545,7 @@ export function RequestPane() {
                     <button
                       type="button"
                       onClick={addChainRule}
-                      className="whitespace-nowrap rounded border border-[#1F2B42] px-2 py-0.5 text-[11px] text-slate-200 hover:bg-[#141E33]"
+                      className="whitespace-nowrap rounded border border-[#1F2B42] px-2 py-0.5 text-[13px] text-slate-200 hover:bg-[#141E33]"
                     >
                       {t("req.chain.add")}
                     </button>
@@ -1627,14 +1627,14 @@ export function RequestPane() {
                   </button>
                 </div>
                 <div className="flex items-center gap-2">
-                  <span className="font-mono text-[10px] text-slate-400">
+                  <span className="font-mono text-[12px] text-slate-400">
                     {t("req.scripts.limits")}
                   </span>
                   <button
                     type="button"
                     disabled={scriptBusy}
                     onClick={() => void handleTestScript()}
-                    className="whitespace-nowrap rounded border border-[#1F2B42] px-2 py-0.5 text-[11px] text-slate-200 hover:bg-[#141E33] disabled:opacity-50"
+                    className="whitespace-nowrap rounded border border-[#1F2B42] px-2 py-0.5 text-[13px] text-slate-200 hover:bg-[#141E33] disabled:opacity-50"
                   >
                     {scriptBusy ? t("req.scripts.running") : t("req.scripts.testRun")}
                   </button>

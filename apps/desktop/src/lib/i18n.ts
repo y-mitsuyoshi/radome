@@ -90,6 +90,8 @@ export const en = {
   "sidebar.workspaceOpenPath": "Open path…",
   "sidebar.workspaceNew": "New workspace…",
   "sidebar.workspaceEmpty": "No saved workspaces yet.",
+  "sidebar.workspaceInitHint":
+    "Folder path on the machine running Radome (e.g. ./my-workspace or /workspace/my-workspace)",
   "sidebar.browse": "Browse…",
   "sidebar.initialize": "Initialize",
   "sidebar.filterAria": "Filter collections",
@@ -661,6 +663,8 @@ export const ja: Record<TranslationKey, string> = {
   "sidebar.workspaceOpenPath": "パスを開く…",
   "sidebar.workspaceNew": "新規ワークスペース…",
   "sidebar.workspaceEmpty": "保存済みワークスペースはまだありません。",
+  "sidebar.workspaceInitHint":
+    "Radome を実行中のマシン上のフォルダーパス（例: ./my-workspace または /workspace/my-workspace）",
   "sidebar.browse": "参照…",
   "sidebar.initialize": "作成",
   "sidebar.filterAria": "コレクションを検索",

@@ -3,7 +3,7 @@
 Fast, local-first, security-hardened cross-platform API client (Windows / macOS / Linux) built with **Rust + Tauri v2 + React + CodeMirror 6**, with privacy-preserving **BYOK AI** support.
 
 - **App Identifier**: `dev.radome.app` / **CLI**: `radome`
-- **Status**: Milestones 1–6 implemented across all 12 Rust workspace crates (including shared `radome-app-core`, headless browser bridge `radome-server`, and multi-protocol `radome-sandbox`), the Tauri v2 desktop backend (53 IPC commands, including multi-workspace switcher/recent registry), the React/TypeScript/CodeMirror 6 desktop UI (en/ja i18n, migration wizard, Collection Runner, dark/light theme, multi-workspace sidebar), Docker Compose hands-on stack, and 3-OS CI + supply-chain checks.
+- **Status**: Milestones 1–6 implemented across all 12 Rust workspace crates (including shared `radome-app-core`, headless browser bridge `radome-server` with startup workspace registry/restore and HTTP IPC workspace switching, and multi-protocol `radome-sandbox`), the Tauri v2 desktop backend (53 IPC commands, including multi-workspace switcher/recent registry), the React/TypeScript/CodeMirror 6 desktop UI (en/ja i18n, migration wizard, Collection Runner, dark/light theme, multi-workspace sidebar, raised UI/editor typography), Docker Compose hands-on stack with persistent workspace/config volumes, and 3-OS CI + supply-chain checks.
 
 ## Documentation
 
@@ -28,12 +28,12 @@ radome/
 │   ├── radome-compat/          # cURL, Insomnia v4/v5, Postman v2.1 + Env, Bruno (.bru), OpenAPI 3, HAR 1.2 migration & shell-safe secret-masked snippets (cURL/Rust/Go/TS/Python/Swift/Kotlin)
 │   ├── radome-ai/              # Workspace AI policy (disabled/local_only/cloud_allowed), 4-stage SecretScrubber, compile-time ScrubbedPromptRequest, Schema-Only mode, redirect-blocking HttpAiProvider (OpenAI/OpenRouter/Anthropic/Gemini/Ollama/OpenAI-compatible)
 │   ├── radome-app-core/        # Shared Tauri-free IPC core (`AppCoreState`, full command suite, encrypted vault, team bundles, migration wizard, cookie jar, collection runner, payload spill/URI helpers)
-│   ├── radome-server/          # Headless Axum web-bridge server serving unmodified `apps/desktop/dist` (incl. brand icons) with runtime-only `window.__TAURI_INTERNALS__` shim & CSRF/token guards
+│   ├── radome-server/          # Headless Axum web-bridge server serving unmodified `apps/desktop/dist` (incl. brand icons) with runtime-only `window.__TAURI_INTERNALS__` shim, CSRF/token guards, and startup workspace registry + last-active restore
 │   ├── radome-sandbox/         # Local multi-protocol sandbox target (HTTP/GraphQL/SSE/gRPC/WebSocket, 11 image formats, multipart/binary/XML/form, Basic/Bearer/Digest auth, Cookies)
 │   └── radome-cli/             # Headless `radome` CLI (`init`, `send`, `run` + JUnit/JSON + QuickJS/assertions, `vault`, `bundle`, `migrate`, `import`, `snippet`, `lint`, `mock`)
 ├── docker/demo-workspace/      # Pre-seeded Git-tracked demo workspace (.radome/team-policy.yaml, base/sandbox/production envs, collections, Insomnia/Postman samples, OpenAPI 3.1 spec, echo.proto)
-├── Dockerfile                  # Multi-stage Node 22 + Rust + non-root Debian runtime image
-├── docker-compose.yml          # One-command stack: Radome UI (`1420`) + OpenAPI Mock (`4010`) + Multi-protocol Sandbox (`4020-4022`)
+├── Dockerfile                  # Multi-stage Node 22 + Rust + non-root Debian runtime image (creates /home/radome/.config/radome for the workspace registry)
+├── docker-compose.yml          # One-command stack: Radome UI (`1420`) + OpenAPI Mock (`4010`) + Multi-protocol Sandbox (`4020-4022`), with named volumes radome-workspace (`/workspace`) and radome-config (`/home/radome/.config/radome`)
 ├── apps/desktop/               # Tauri v2 + Vite + React 19 + TypeScript + CodeMirror 6 + Tailwind v4
 │   ├── src/                    # Full M1–M6 IDE shell, pooled CM6, bounded-LRU virtualized viewer, multi-protocol consoles, Tools & BYOK AI scrubber preview drawers
 │   └── src-tauri/              # radome-desktop crate (53 IPC commands, radome-payload:// line-range & ?raw=1 protocol, vault-wired SecretScrubber)
@@ -93,6 +93,8 @@ Spin up the full Radome web UI backed by the **real Rust IPC core** (`radome-ser
 docker compose up -d --build
 ```
 
+> **Workspace persistence**: the `radome` service mounts named volumes `radome-workspace:/workspace` and `radome-config:/home/radome/.config/radome`, so workspaces under `/workspace` and the workspace registry (`/home/radome/.config/radome/workspaces.json`) survive `docker compose up -d --build` and container recreation. Fresh named volumes are seeded from the image (demo workspace + `/home/radome/.config/radome` owned by `radome`). To reset persisted data deliberately, run `docker compose down -v` — **warning: this deletes saved workspaces and config**.
+
 > **Windows / WSL2 Note**: If Docker Desktop WSL integration is disabled in your distro, run `docker` and `docker compose` commands from **Windows PowerShell** inside the repository directory (for example `\\wsl.localhost\Ubuntu-24.04\home\<user>\projects\radome`), rather than inside `wsl`.
 
 ### Exposed Services (Host Loopback Only)
@@ -107,7 +109,7 @@ docker compose up -d --build
 
 ### Hands-On Demo Walkthrough
 
-1. **Launch & Splash Screen**: Open **http://127.0.0.1:1420** in your browser. Radome displays the unified brand splash screen and loads `/workspace` with `.radome/team-policy.yaml`, `base`/`sandbox`/`production` environments, ready-to-click collections, and a pre-seeded vault secret (`DEMO_API_KEY`).
+1. **Launch & Splash Screen**: Open **http://127.0.0.1:1420** in your browser. Radome displays the unified brand splash screen and loads `/workspace` (or the last active workspace restored from the persisted registry) with `.radome/team-policy.yaml`, `base`/`sandbox`/`production` environments, ready-to-click collections, and a pre-seeded vault secret (`DEMO_API_KEY`).
 2. **HTTP Echo, Multi-Request Tabs & Assertions**: Click **Sandbox Live Targets -> Echo POST (JSON)** and press **Send** (`Ctrl/Cmd+Enter`). Open additional requests in tabs, switch between them, edit and save (`Ctrl/Cmd+S`), or paste any `curl ...` command directly into the URL bar to auto-import.
 3. **256 KiB Spill & Virtualized Range IPC**: Click **Large 320 KiB Spill Test** (`GET http://sandbox:4020/large`) and send. Verify the badge shows `Spilled (Range IPC)` and scroll smoothly through 3,200 lines fetched on demand via binary `read_payload_lines`.
 4. **Image Previews (11 Formats) & SVG/HTML Sandbox Isolation**:
@@ -144,6 +146,7 @@ docker compose up -d --build
    - **WebSocket**: `ws://sandbox:4022/ws` text/binary echo; **SSE**: `http://sandbox:4020/sse` 5-event LLM delta stream.
    - **AI Scrubber**: open **AI**, paste a revealed secret, and run **Step 1: Dry-Run Scrub Preview** to verify `SecretScrubber` redacts it before any send (host Ollama is reachable at `host.docker.internal:11434`).
    - **Tools**: generate secret-masked snippets (cURL, Rust, Go, TypeScript, Python, **Swift `URLSession`**, **Kotlin `OkHttp`**), lint OpenAPI specs, run collections, and inspect Git status on `/workspace`.
+10. **Multi-Workspace Switching (Browser/Docker)**: Open the sidebar **Workspaces ▾** switcher. `radome-server` configures the workspace registry at startup (`/home/radome/.config/radome/workspaces.json` in the Docker image) and restores the last active workspace; the switcher lists all saved workspaces just like the Tauri app. Choose **New workspace…** (the form starts empty and submit stays disabled until a non-blank path is entered), enter a path under `/workspace` such as `./my-workspace` (or `/workspace/my-workspace`), and click **Initialize**. Previous workspaces remain selectable in the list; **×** only forgets a non-active entry from the list (files stay on disk), and the active entry cannot be removed. Initializing a path that already contains `.radome/workspace.yaml` is rejected with an "already exists … open it instead" error; a blank name defaults to `Radome Workspace`. **Browse…** is a native Tauri dialog and is a no-op in the browser — type the path manually. Create workspaces under `/workspace` so they live on the persisted `radome-workspace` volume. See `docs/WORKSPACES.md` for full details.
 
 ### Running the Headless `radome` CLI Inside Docker
 
@@ -163,8 +166,11 @@ docker compose exec radome radome bundle export --workspace /workspace --output 
 # Lint the demo OpenAPI 3.1 specification
 docker compose exec radome radome lint /workspace/specs/openapi.yaml
 
-# Stop and remove containers
+# Stop and remove containers (named volumes and saved workspaces/config are kept)
 docker compose down
+
+# Deliberately reset saved workspaces/config (deletes the named volumes)
+# docker compose down -v
 ```
 
 ## Browser UI Verification (Dev-Only Mock IPC)
@@ -182,6 +188,7 @@ pnpm -C apps/desktop dev
 - Mock IPC is enabled **only** when `import.meta.env.DEV === true` AND no Tauri runtime is present (`window.__TAURI_INTERNALS__` and `window.__TAURI__` absent) AND `VITE_RADOME_MOCK` is not a falsy flag (`0` / `false` / `no` / `off`, trimmed, case-insensitive).
 - Inside a Tauri runtime the real backend `invoke` is **always** used; `VITE_RADOME_MOCK=1` cannot force mock mode there.
 - Production builds (`pnpm -C apps/desktop build`) use Tauri `invoke` only and contain zero mock code or fixtures (verified by `src/lib/prodBundle.test.ts`).
+- UI typography was raised overall (~1–2 px): arbitrary 9/10/11 px → 11/12/13 px; Tailwind `text-xs`/`text-sm`/`text-base` → 13/15/17 px; CodeMirror editor 13 → 14 px. The workspace switcher action buttons stack vertically to fit the larger en/ja labels.
 
 ## CI Summary (`.github/workflows/ci.yml`)
 

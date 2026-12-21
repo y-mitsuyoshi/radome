@@ -120,7 +120,7 @@ export function AiAssistantDrawer() {
         <div className="flex items-center justify-between border-b border-[#1F2B42] px-4 py-3">
           <div>
             <h2 className="text-sm font-semibold text-slate-100">{t("ai.title")}</h2>
-            <p className="text-[11px] text-slate-400">{t("ai.subtitle")}</p>
+            <p className="text-[13px] text-slate-400">{t("ai.subtitle")}</p>
           </div>
           <button
             type="button"
@@ -138,7 +138,7 @@ export function AiAssistantDrawer() {
                 <span className="font-semibold text-slate-200">{t("ai.policyLabel")}</span>
                 <span
                   data-testid="ai-policy-badge"
-                  className={`rounded px-2 py-0.5 font-mono text-[11px] font-semibold ${
+                  className={`rounded px-2 py-0.5 font-mono text-[13px] font-semibold ${
                     policy === "disabled"
                       ? "bg-rose-950 text-rose-200"
                       : policy === "local_only"
@@ -181,7 +181,7 @@ export function AiAssistantDrawer() {
 
           <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
             <label className="flex flex-col gap-1">
-              <span className="text-[11px] text-slate-400">{t("ai.provider")}</span>
+              <span className="text-[13px] text-slate-400">{t("ai.provider")}</span>
               <select
                 aria-label={t("ai.providerAria")}
                 value={aiProvider}
@@ -196,7 +196,7 @@ export function AiAssistantDrawer() {
               </select>
             </label>
             <label className="flex flex-col gap-1">
-              <span className="text-[11px] text-slate-400">{t("ai.model")}</span>
+              <span className="text-[13px] text-slate-400">{t("ai.model")}</span>
               <input
                 type="text"
                 aria-label="AI Model"
@@ -206,7 +206,7 @@ export function AiAssistantDrawer() {
               />
             </label>
             <label className="flex flex-col gap-1">
-              <span className="text-[11px] text-slate-400">{t("ai.endpoint")}</span>
+              <span className="text-[13px] text-slate-400">{t("ai.endpoint")}</span>
               <input
                 type="text"
                 aria-label="AI Endpoint URL"
@@ -228,7 +228,7 @@ export function AiAssistantDrawer() {
               />
               <span>{t("ai.schemaOnlyLabel")}</span>
             </label>
-            <span className="font-mono text-[10px] text-slate-400">
+            <span className="font-mono text-[12px] text-slate-400">
               {aiSchemaOnly ? t("ai.schemaOnlyOn") : t("ai.schemaOnlyOff")}
             </span>
           </div>
@@ -249,7 +249,7 @@ export function AiAssistantDrawer() {
                   }`}
                 >
                   <div className="font-medium">{t(wf.labelKey)}</div>
-                  <div className="text-[10px] text-slate-400">{t(wf.descKey)}</div>
+                  <div className="text-[12px] text-slate-400">{t(wf.descKey)}</div>
                 </button>
               ))}
             </div>
@@ -266,7 +266,7 @@ export function AiAssistantDrawer() {
               onChange={(e) => setAiRawPrompt(e.target.value)}
               rows={4}
               placeholder={t("ai.promptPlaceholder")}
-              className="radome-input w-full rounded border border-[#1F2B42] bg-[#0B1120] p-2 font-mono text-[11px]"
+              className="radome-input w-full rounded border border-[#1F2B42] bg-[#0B1120] p-2 font-mono text-[13px]"
             />
           </div>
 
@@ -308,24 +308,24 @@ export function AiAssistantDrawer() {
                 <span className="font-semibold text-emerald-300">
                   {t("ai.previewHeading", { count: aiScrubPreview.redactionCount })}
                 </span>
-                <span className="font-mono text-[10px] text-slate-400">
+                <span className="font-mono text-[12px] text-slate-400">
                   model={aiScrubPreview.model}
                 </span>
               </div>
               <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                 <div>
-                  <div className="mb-1 text-[10px] uppercase text-slate-500">
+                  <div className="mb-1 text-[12px] uppercase text-slate-500">
                     {t("ai.beforeScrub")}
                   </div>
-                  <pre className="max-h-36 overflow-auto rounded border border-[#1F2B42] bg-[#0B1120] p-2 font-mono text-[10px] text-slate-400">
+                  <pre className="max-h-36 overflow-auto rounded border border-[#1F2B42] bg-[#0B1120] p-2 font-mono text-[12px] text-slate-400">
                     {effectiveContextPrompt}
                   </pre>
                 </div>
                 <div>
-                  <div className="mb-1 text-[10px] uppercase text-emerald-400">
+                  <div className="mb-1 text-[12px] uppercase text-emerald-400">
                     {t("ai.afterScrub")}
                   </div>
-                  <pre className="max-h-36 overflow-auto rounded border border-emerald-900/60 bg-[#0B1120] p-2 font-mono text-[10px] text-emerald-200">
+                  <pre className="max-h-36 overflow-auto rounded border border-emerald-900/60 bg-[#0B1120] p-2 font-mono text-[12px] text-emerald-200">
                     {aiScrubPreview.scrubbedPrompt}
                   </pre>
                 </div>
@@ -354,7 +354,7 @@ export function AiAssistantDrawer() {
           {aiResult && (
             <div className="rounded border border-[#1F2B42] bg-[#141E33]/50 p-3">
               <div className="mb-1 font-semibold text-slate-200">{t("ai.responseHeading")}</div>
-              <pre className="whitespace-pre-wrap font-mono text-[11px] text-slate-200">
+              <pre className="whitespace-pre-wrap font-mono text-[13px] text-slate-200">
                 {aiResult.output}
               </pre>
             </div>

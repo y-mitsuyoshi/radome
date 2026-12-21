@@ -55,7 +55,8 @@ RUN git -C /workspace init -b main \
     && git -C /workspace config user.email "demo@radome.local" \
     && git -C /workspace add . \
     && git -C /workspace commit -m "Seed Radome Docker demo workspace" \
-    && chown -R radome:radome /workspace /opt/radome
+    && mkdir -p /home/radome/.config/radome \
+    && chown -R radome:radome /workspace /opt/radome /home/radome/.config
 
 ENV RADOME_BIND=0.0.0.0:1420 \
     RADOME_DIST_DIR=/opt/radome/dist \

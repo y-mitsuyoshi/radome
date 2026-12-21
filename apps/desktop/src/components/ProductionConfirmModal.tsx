@@ -36,7 +36,7 @@ export function ProductionConfirmModal() {
       >
         <div className="border-b border-rose-800/70 bg-rose-950/70 px-4 py-3">
           <div className="flex items-center gap-2 text-sm font-semibold text-rose-100">
-            <span className="rounded bg-rose-600 px-1.5 py-0.5 font-mono text-[10px] font-bold uppercase text-white">
+            <span className="rounded bg-rose-600 px-1.5 py-0.5 font-mono text-[12px] font-bold uppercase text-white">
               {t("prod.badge")}
             </span>
             <span>{t("prod.modalTitle")}</span>
@@ -46,7 +46,7 @@ export function ProductionConfirmModal() {
           <p className="text-[var(--radome-muted)]">
             {t("prod.modalBody", { env: pendingProdConfirm.envName })}
           </p>
-          <div className="rounded border border-[var(--radome-border)] bg-[var(--radome-canvas)] p-2.5 font-mono text-[11px]">
+          <div className="rounded border border-[var(--radome-border)] bg-[var(--radome-canvas)] p-2.5 font-mono text-[13px]">
             <span className="mr-2 font-bold text-rose-400">{pendingProdConfirm.method}</span>
             <span className="break-all text-[var(--radome-text)]">{pendingProdConfirm.url}</span>
           </div>

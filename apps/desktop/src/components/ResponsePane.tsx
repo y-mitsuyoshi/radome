@@ -221,7 +221,7 @@ export function ResponsePane() {
         </div>
 
         {response && (
-          <div className="flex flex-wrap items-center gap-2 font-mono text-[11px] text-slate-400">
+          <div className="flex flex-wrap items-center gap-2 font-mono text-[13px] text-slate-400">
             <span
               className={`rounded px-1.5 py-0.5 font-semibold ${
                 response.status < 300
@@ -284,7 +284,7 @@ export function ResponsePane() {
                   aria-label={t("res.queryModeAria")}
                   value={effectiveQueryMode}
                   onChange={(e) => setQueryMode(e.target.value as QueryMode)}
-                  className="radome-input shrink-0 rounded border border-[#1F2B42] bg-[#141E33] px-1.5 py-0.5 font-mono text-[11px] text-slate-200"
+                  className="radome-input shrink-0 rounded border border-[#1F2B42] bg-[#141E33] px-1.5 py-0.5 font-mono text-[13px] text-slate-200"
                 >
                   <option value="jsonpath">JSONPath</option>
                   <option value="xpath">XPath</option>
@@ -306,14 +306,14 @@ export function ResponsePane() {
                 type="button"
                 disabled={!activeBodyText}
                 onClick={() => void handleCopyBody()}
-                className="shrink-0 whitespace-nowrap rounded border border-[#1F2B42] bg-[#141E33] px-2 py-0.5 text-[11px] text-slate-200 hover:bg-[#1B2840] disabled:opacity-40"
+                className="shrink-0 whitespace-nowrap rounded border border-[#1F2B42] bg-[#141E33] px-2 py-0.5 text-[13px] text-slate-200 hover:bg-[#1B2840] disabled:opacity-40"
               >
                 {copiedBody ? t("common.copied") : t("res.copyBody")}
               </button>
               <button
                 type="button"
                 onClick={handleDownloadInline}
-                className="shrink-0 whitespace-nowrap rounded border border-[#1F2B42] bg-[#141E33] px-2 py-0.5 text-[11px] text-slate-200 hover:bg-[#1B2840]"
+                className="shrink-0 whitespace-nowrap rounded border border-[#1F2B42] bg-[#141E33] px-2 py-0.5 text-[13px] text-slate-200 hover:bg-[#1B2840]"
               >
                 {t("common.download")}
               </button>
@@ -321,7 +321,7 @@ export function ResponsePane() {
                 <button
                   type="button"
                   onClick={() => void handleLoadPreviewSample()}
-                  className="shrink-0 whitespace-nowrap rounded border border-[#1F2B42] px-2 py-0.5 text-[11px] text-slate-200 hover:bg-[#141E33]"
+                  className="shrink-0 whitespace-nowrap rounded border border-[#1F2B42] px-2 py-0.5 text-[13px] text-slate-200 hover:bg-[#141E33]"
                 >
                   {t("res.loadPreview")}
                 </button>
@@ -331,7 +331,7 @@ export function ResponsePane() {
             {filterResult && (
               <div
                 data-testid="response-path-result"
-                className="rounded border border-[#1F2B42] bg-[#0F1626] p-2 font-mono text-[11px]"
+                className="rounded border border-[#1F2B42] bg-[#0F1626] p-2 font-mono text-[13px]"
               >
                 {filterResult.ok ? (
                   <div>
@@ -365,7 +365,7 @@ export function ResponsePane() {
                   prettyPrint={bodyView === "pretty"}
                 />
               ) : bodyView === "hex" ? (
-                <pre className="h-full overflow-auto rounded border border-[#1F2B42] bg-[#0F1626] p-2.5 font-mono text-[11px] leading-5 text-slate-200">
+                <pre className="h-full overflow-auto rounded border border-[#1F2B42] bg-[#0F1626] p-2.5 font-mono text-[13px] leading-5 text-slate-200">
                   {hexDumpText}
                 </pre>
               ) : bodyView === "html" ? (
@@ -382,7 +382,7 @@ export function ResponsePane() {
                 >
                   {imageKind === "raster" && payloadProtoUrl ? (
                     <>
-                      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#1F2B42] pb-2 font-mono text-[11px]">
+                      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#1F2B42] pb-2 font-mono text-[13px]">
                         <div className="flex items-center gap-2">
                           <span className="rounded bg-[#141E33] px-2 py-0.5 text-slate-200">
                             {contentType.split(";")[0]}
@@ -442,7 +442,7 @@ export function ResponsePane() {
                     </>
                   ) : imageKind === "svg" ? (
                     <>
-                      <div className="flex items-center justify-between border-b border-[#1F2B42] pb-2 font-mono text-[11px]">
+                      <div className="flex items-center justify-between border-b border-[#1F2B42] pb-2 font-mono text-[13px]">
                         <div className="flex items-center gap-2">
                           <span className="rounded bg-[#141E33] px-2 py-0.5 text-slate-200">
                             {t("res.svgSandboxed")}
@@ -478,7 +478,7 @@ export function ResponsePane() {
                       <div className="max-w-md text-slate-300">
                         {t("res.unsupportedImage", { ct: contentType.split(";")[0] ?? "" })}
                       </div>
-                      <div className="rounded border border-[#1F2B42] bg-[#0B1120] px-4 py-2 font-mono text-[11px] text-slate-400">
+                      <div className="rounded border border-[#1F2B42] bg-[#0B1120] px-4 py-2 font-mono text-[13px] text-slate-400">
                         <div>{t("res.sizeBytes", { bytes: response.totalBytes.toLocaleString() })}</div>
                         <div>SHA-256: {response.sha256Hex.slice(0, 24)}…</div>
                       </div>
@@ -500,7 +500,7 @@ export function ResponsePane() {
                           {contentType || t("res.unknown")}
                         </span>
                       </div>
-                      <div className="text-[11px] text-slate-500">{t("res.imageHint")}</div>
+                      <div className="text-[13px] text-slate-500">{t("res.imageHint")}</div>
                     </div>
                   )}
                 </div>
@@ -509,7 +509,7 @@ export function ResponsePane() {
           </div>
         ) : resTab === "waterfall" ? (
           <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-auto rounded border border-[#1F2B42] bg-[#0F1626] p-3 text-xs">
-            <div className="flex items-center justify-between font-mono text-[11px] text-slate-400">
+            <div className="flex items-center justify-between font-mono text-[13px] text-slate-400">
               <span>{t("res.waterfall.total", { ms: response.timing.total_ms.toFixed(1) })}</span>
               <span>{t("res.waterfall.ttfb", { ms: response.timing.ttfb_ms.toFixed(1) })}</span>
               <span>{t("res.waterfall.redirects", { count: response.timing.redirects_followed })}</span>
@@ -527,13 +527,13 @@ export function ResponsePane() {
                       }}
                     />
                   </div>
-                  <span className="col-span-2 text-right font-mono text-[11px] text-slate-400">
+                  <span className="col-span-2 text-right font-mono text-[13px] text-slate-400">
                     {seg.ms.toFixed(1)} ms
                   </span>
                 </div>
               ))}
             </div>
-            <div className="mt-2 rounded border border-[#1F2B42] bg-[#0B1120] p-2 font-mono text-[11px] text-slate-400">
+            <div className="mt-2 rounded border border-[#1F2B42] bg-[#0B1120] p-2 font-mono text-[13px] text-slate-400">
               <div>{t("res.waterfall.finalUrl", { url: response.finalUrl })}</div>
               <div>SHA-256: {response.sha256Hex}</div>
               <div>
@@ -559,7 +559,7 @@ export function ResponsePane() {
                 )
                 .map(([k, v], idx) => (
                   <div key={`${k}-${idx}`} className="flex gap-2 border-b border-[#1F2B42] py-1">
-                    <span className="w-48 shrink-0 text-[#22D3EE]">{k}</span>
+                    <span className="w-60 shrink-0 text-[#22D3EE]">{k}</span>
                     <span className="break-all text-slate-300">{v}</span>
                   </div>
                 ))}
@@ -580,7 +580,7 @@ export function ResponsePane() {
                 assertionResults.map((res) => (
                   <div
                     key={res.ruleId}
-                    className={`rounded border px-2.5 py-1.5 font-mono text-[11px] ${
+                    className={`rounded border px-2.5 py-1.5 font-mono text-[13px] ${
                       res.passed
                         ? "border-emerald-900/70 bg-emerald-950/30 text-emerald-200"
                         : "border-rose-900/70 bg-rose-950/30 text-rose-200"
@@ -600,7 +600,7 @@ export function ResponsePane() {
                 scriptReports.map((rep, idx) => (
                   <div
                     key={`${rep.phase}-${idx}`}
-                    className="rounded border border-[#1F2B42] bg-[#0F1626] p-2 font-mono text-[11px]"
+                    className="rounded border border-[#1F2B42] bg-[#0F1626] p-2 font-mono text-[13px]"
                   >
                     <div className="flex justify-between text-slate-400">
                       <span>
@@ -638,7 +638,7 @@ export function ResponsePane() {
                 ))}
               </select>
             </div>
-            <div className="min-h-0 flex-1 overflow-auto rounded border border-[#1F2B42] bg-[#0F1626] p-2 font-mono text-[11px]">
+            <div className="min-h-0 flex-1 overflow-auto rounded border border-[#1F2B42] bg-[#0F1626] p-2 font-mono text-[13px]">
               {!baselineEntry ? (
                 <div className="py-6 text-center text-slate-500">{t("res.diff.needTwo")}</div>
               ) : diffEntries.length === 0 ? (

@@ -72,6 +72,11 @@ services:
       RADOME_SPILL_DIR: "/tmp/radome-spill"
     ports:
       - "127.0.0.1:1420:1420"
+    # Persists the demo/new workspaces and Radome config (workspace registry)
+    # across container rebuilds; `docker compose down -v` resets them (destructive).
+    volumes:
+      - radome-workspace:/workspace
+      - radome-config:/home/radome/.config/radome
     depends_on:
       sandbox:
         condition: service_healthy
@@ -91,3 +96,7 @@ services:
 networks:
   radome-net:
     driver: bridge
+
+volumes:
+  radome-workspace:
+  radome-config:
