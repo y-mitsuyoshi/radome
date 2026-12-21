@@ -923,14 +923,25 @@ mod tests {
             "..",
             r"..\secrets.yaml",
             r"collections\..\..\secret",
+        ] {
+            let err = normalize_posix_rel_path(Path::new(bad)).unwrap_err();
+            assert!(
+                matches!(err, CoreError::PathTraversal(_)),
+                "expected PathTraversal for {bad:?}, got {err:?}"
+            );
+        }
+        // Absolute paths and Windows drive/UNC prefixes are rejected with
+        // PathTraversal on Unix-like platforms, while Windows parses them as
+        // absolute/prefix paths and reports InvalidPath. Both must be errors.
+        for bad in [
             r"C:\Windows\System32",
             "D:relative.yaml",
             r"\\server\share\file.yaml",
         ] {
             let err = normalize_posix_rel_path(Path::new(bad)).unwrap_err();
             assert!(
-                matches!(err, CoreError::PathTraversal(_)),
-                "expected PathTraversal for {bad:?}, got {err:?}"
+                matches!(err, CoreError::PathTraversal(_) | CoreError::InvalidPath(_)),
+                "expected traversal/absolute-path rejection for {bad:?}, got {err:?}"
             );
         }
     }
