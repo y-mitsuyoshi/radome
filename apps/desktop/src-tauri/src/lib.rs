@@ -5,20 +5,24 @@
 //! immediately and line ranges or raw media payloads are streamed on demand via
 //! `tauri::ipc::Response` or the custom `radome-payload://` URI protocol.
 
+use std::collections::BTreeMap;
 use std::io::Write as _;
 use std::path::PathBuf;
 
 use radome_app_core::{
-    AiSendArgsDto, AiSendResultDto, AppCoreState, CollectionNodeDto, ExecuteHttpArgs,
-    ExecutionSummaryDto, GitWorkspaceStatusDto, GraphQlRequestArgsDto, GraphQlSchemaSummaryDto,
-    GrpcExecutionResultDto, GrpcReflectedServiceDto, GrpcRequestArgsDto, ImportCollectionResultDto,
-    McpServerConfigDto, McpToolCallResultDto, McpToolInfoDto, McpTrustStatusDto,
-    MockRouteConfigDto, MockServerStateDto, OpenApiLintIssueDto, PAYLOAD_SECURITY_HEADERS,
-    PayloadUriError, ScriptExecutionReportDto, ScriptRunArgsDto, ScrubPreviewDto, SseEventItemDto,
-    VaultSecretEntryDto, WorkspaceConfigDto, WsMessageItemDto, cleanup_stale_spill_files,
+    AiSendArgsDto, AiSendResultDto, AppCoreState, CollectionNodeDto, CollectionRunReportDto,
+    CookieEntryDto, EnvironmentFileDto, ExecuteHttpArgs, ExecutionSummaryDto,
+    GitWorkspaceStatusDto, GraphQlRequestArgsDto, GraphQlSchemaSummaryDto, GrpcExecutionResultDto,
+    GrpcReflectedServiceDto, GrpcRequestArgsDto, ImportCollectionResultDto, McpServerConfigDto,
+    McpToolCallResultDto, McpToolInfoDto, McpTrustStatusDto, MigrationApplyResult,
+    MigrationPreviewDto, MockRouteConfigDto, MockServerStateDto, OAuth2FetchArgs, OAuth2TokenDto,
+    OpenApiLintIssueDto, PayloadUriError, ResolvedPreviewDto, SaveWorkspaceRequestSpecDto,
+    ScriptExecutionReportDto, ScriptRunArgsDto, ScrubPreviewDto, SseEventItemDto,
+    TeamBundleExportDto, TeamBundleImportResult, TeamPolicyDto, VaultSecretEntryDto,
+    VaultStatusDto, WorkspaceConfigDto, WsMessageItemDto, cleanup_stale_spill_files,
     execute_grpc_request_standalone, import_collection_standalone, lint_openapi_spec_standalone,
-    parse_payload_uri, reflect_grpc_services_standalone, run_quickjs_script_standalone,
-    sse_connect_standalone,
+    parse_payload_uri, payload_security_headers_for_content_type, preview_migration_standalone,
+    reflect_grpc_services_standalone, run_quickjs_script_standalone,
 };
 use radome_core::WorkspaceAiPolicy;
 use radome_protocols::HttpEngine;
@@ -135,8 +139,11 @@ async fn ws_send(
 }
 
 #[tauri::command]
-async fn sse_connect(url: String) -> Result<Vec<SseEventItemDto>, String> {
-    sse_connect_standalone(url).await
+async fn sse_connect(
+    state: State<'_, AppState>,
+    url: String,
+) -> Result<Vec<SseEventItemDto>, String> {
+    state.0.sse_connect(url).await
 }
 
 #[tauri::command]
@@ -231,6 +238,202 @@ async fn send_scrubbed_ai_prompt(
     state.0.send_scrubbed_ai_prompt(args).await
 }
 
+#[tauri::command]
+fn resolve_request_preview(
+    state: State<'_, AppState>,
+    url: String,
+    headers: Option<Vec<(String, String)>>,
+    env_name: Option<String>,
+    env_overrides: Option<BTreeMap<String, String>>,
+) -> Result<ResolvedPreviewDto, String> {
+    let hdrs = headers.unwrap_or_default();
+    state
+        .0
+        .resolve_request_preview(&url, &hdrs, env_name.as_deref(), env_overrides.as_ref())
+}
+
+#[tauri::command]
+async fn oauth2_fetch_token(
+    state: State<'_, AppState>,
+    args: OAuth2FetchArgs,
+) -> Result<OAuth2TokenDto, String> {
+    state.0.oauth2_fetch_token(args).await
+}
+
+#[tauri::command]
+fn vault_status(state: State<'_, AppState>) -> Result<VaultStatusDto, String> {
+    state.0.vault_status()
+}
+
+#[tauri::command]
+fn vault_unlock_or_init(
+    state: State<'_, AppState>,
+    passphrase: String,
+) -> Result<VaultStatusDto, String> {
+    state.0.vault_unlock_or_init(passphrase)
+}
+
+#[tauri::command]
+fn vault_lock(state: State<'_, AppState>) -> Result<VaultStatusDto, String> {
+    state.0.vault_lock()
+}
+
+#[tauri::command]
+fn vault_rotate_passphrase(
+    state: State<'_, AppState>,
+    current_passphrase: String,
+    new_passphrase: String,
+) -> Result<VaultStatusDto, String> {
+    state
+        .0
+        .vault_rotate_passphrase(current_passphrase, new_passphrase)
+}
+
+#[tauri::command]
+fn get_team_policy(state: State<'_, AppState>) -> Result<TeamPolicyDto, String> {
+    state.0.get_team_policy()
+}
+
+#[tauri::command]
+fn save_team_policy(
+    state: State<'_, AppState>,
+    policy: TeamPolicyDto,
+) -> Result<TeamPolicyDto, String> {
+    state.0.save_team_policy(policy)
+}
+
+#[tauri::command]
+fn export_team_bundle(
+    state: State<'_, AppState>,
+    include_encrypted_vault: Option<bool>,
+) -> Result<TeamBundleExportDto, String> {
+    state
+        .0
+        .export_team_bundle(include_encrypted_vault.unwrap_or(false))
+}
+
+#[tauri::command]
+fn import_team_bundle(
+    state: State<'_, AppState>,
+    bundle_json: String,
+    overwrite_existing: Option<bool>,
+) -> Result<TeamBundleImportResult, String> {
+    state
+        .0
+        .import_team_bundle(&bundle_json, overwrite_existing.unwrap_or(false))
+}
+
+#[tauri::command]
+fn preview_migration(
+    format: Option<String>,
+    raw_content: String,
+) -> Result<MigrationPreviewDto, String> {
+    preview_migration_standalone(format.as_deref().unwrap_or("auto"), &raw_content)
+}
+
+#[tauri::command]
+fn apply_migration(
+    state: State<'_, AppState>,
+    format: Option<String>,
+    raw_content: String,
+    store_secrets_in_vault: Option<bool>,
+    target_folder: Option<String>,
+) -> Result<MigrationApplyResult, String> {
+    state.0.apply_migration(
+        format.as_deref().unwrap_or("auto"),
+        &raw_content,
+        store_secrets_in_vault.unwrap_or(true),
+        target_folder.as_deref(),
+    )
+}
+
+#[tauri::command]
+fn list_cookies(state: State<'_, AppState>) -> Result<Vec<CookieEntryDto>, String> {
+    state.0.list_cookies()
+}
+
+#[tauri::command]
+fn upsert_cookie(
+    state: State<'_, AppState>,
+    cookie: CookieEntryDto,
+) -> Result<CookieEntryDto, String> {
+    state.0.upsert_cookie(cookie)
+}
+
+#[tauri::command]
+fn delete_cookie(
+    state: State<'_, AppState>,
+    domain: String,
+    path: String,
+    name: String,
+) -> Result<(), String> {
+    state.0.delete_cookie(&domain, &path, &name)
+}
+
+#[tauri::command]
+fn clear_cookies(state: State<'_, AppState>) -> Result<(), String> {
+    state.0.clear_cookies()
+}
+
+#[tauri::command]
+fn list_environments(state: State<'_, AppState>) -> Result<Vec<EnvironmentFileDto>, String> {
+    state.0.list_environments()
+}
+
+#[tauri::command]
+fn save_environment(
+    state: State<'_, AppState>,
+    env: EnvironmentFileDto,
+) -> Result<EnvironmentFileDto, String> {
+    state.0.save_environment(env)
+}
+
+#[tauri::command]
+fn delete_environment(state: State<'_, AppState>, name: String) -> Result<(), String> {
+    state.0.delete_environment(&name)
+}
+
+#[tauri::command]
+fn save_workspace_request(
+    state: State<'_, AppState>,
+    relative_path: String,
+    spec: SaveWorkspaceRequestSpecDto,
+) -> Result<CollectionNodeDto, String> {
+    state.0.save_workspace_request(&relative_path, spec)
+}
+
+#[tauri::command]
+fn delete_workspace_request(
+    state: State<'_, AppState>,
+    relative_path: String,
+) -> Result<(), String> {
+    state.0.delete_workspace_request(&relative_path)
+}
+
+#[tauri::command]
+fn create_workspace_folder(
+    state: State<'_, AppState>,
+    relative_path: Option<String>,
+    name: String,
+) -> Result<CollectionNodeDto, String> {
+    state
+        .0
+        .create_workspace_folder(relative_path.as_deref().unwrap_or(""), &name)
+}
+
+#[tauri::command]
+async fn run_collection(
+    state: State<'_, AppState>,
+    folder_path: Option<String>,
+    env_name: Option<String>,
+    stop_on_error: Option<bool>,
+) -> Result<CollectionRunReportDto, String> {
+    state
+        .0
+        .run_collection(folder_path, env_name, stop_on_error.unwrap_or(false))
+        .await
+}
+
 fn handle_payload_protocol(
     app: &tauri::AppHandle,
     request: tauri::http::Request<Vec<u8>>,
@@ -269,7 +472,7 @@ fn payload_response(
     let mut builder = tauri::http::Response::builder()
         .status(status)
         .header("content-type", content_type);
-    for (name, value) in PAYLOAD_SECURITY_HEADERS {
+    for (name, value) in payload_security_headers_for_content_type(content_type) {
         builder = builder.header(name, value);
     }
     builder
@@ -337,6 +540,29 @@ pub fn run() {
             git_workspace_status,
             preview_ai_scrub,
             send_scrubbed_ai_prompt,
+            resolve_request_preview,
+            oauth2_fetch_token,
+            vault_status,
+            vault_unlock_or_init,
+            vault_lock,
+            vault_rotate_passphrase,
+            get_team_policy,
+            save_team_policy,
+            export_team_bundle,
+            import_team_bundle,
+            preview_migration,
+            apply_migration,
+            list_cookies,
+            upsert_cookie,
+            delete_cookie,
+            clear_cookies,
+            list_environments,
+            save_environment,
+            delete_environment,
+            save_workspace_request,
+            delete_workspace_request,
+            create_workspace_folder,
+            run_collection,
         ]);
 
     if let Err(err) = builder.run(tauri::generate_context!()) {

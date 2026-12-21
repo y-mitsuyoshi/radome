@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useRadomeStore } from "../store/useRadomeStore";
 import { useWorkspaceStore } from "../store/useWorkspaceStore";
-import type { CollectionNode, CollectionRequestItem, EnvironmentLayerName, ProtocolKind } from "../lib/types";
+import type { CollectionNode, CollectionRequestItem, ProtocolKind } from "../lib/types";
 
 interface PaletteCommand {
   id: string;
@@ -28,12 +28,16 @@ export function CommandPalette() {
     commandPaletteOpen,
     setCommandPaletteOpen,
     tree,
+    environments,
     setActiveEnv,
     setEnvDrawerOpen,
     setToolsDrawerOpen,
     setAiDrawerOpen,
+    setMigrationModalOpen,
+    setRunnerDrawerOpen,
+    toggleTheme,
   } = useWorkspaceStore();
-  const { setProtocol, loadFromCollectionRequest, sendRequest } = useRadomeStore();
+  const { setProtocol, loadFromCollectionRequest, openNewTab, sendRequest } = useRadomeStore();
 
   const [query, setQuery] = useState("");
   const [selectedIndex, setSelectedIndex] = useState(0);
@@ -65,13 +69,14 @@ export function CommandPalette() {
       run: () => setProtocol(p),
     }));
 
-    const envs: EnvironmentLayerName[] = ["base", "dev", "staging", "prod"];
-    const envCommands: PaletteCommand[] = envs.map((env) => ({
-      id: `env:${env}`,
-      label: `Switch environment to ${env}`,
+    const envCommands: PaletteCommand[] = environments.map((env) => ({
+      id: `env:${env.name}`,
+      label: `Switch environment to ${env.name}`,
       category: "Environment",
-      detail: `Activate ${env} variable layer`,
-      run: () => setActiveEnv(env),
+      detail: env.isProduction
+        ? `Activate ${env.name} (PRODUCTION GUARDED)`
+        : `Activate ${env.name} variable layer`,
+      run: () => setActiveEnv(env.name),
     }));
 
     const actionCommands: PaletteCommand[] = [
@@ -83,10 +88,31 @@ export function CommandPalette() {
         run: () => void sendRequest(),
       },
       {
+        id: "act:new-tab",
+        label: "Open New Request Tab",
+        category: "Action",
+        detail: "Create a clean request tab",
+        run: () => openNewTab({ title: "New Request" }),
+      },
+      {
+        id: "act:migrate",
+        label: "Launch Insomnia / Postman Migration Wizard",
+        category: "Drawer",
+        detail: "1-click import with automatic secret vaulting",
+        run: () => setMigrationModalOpen(true),
+      },
+      {
+        id: "act:runner",
+        label: "Open Collection Runner",
+        category: "Drawer",
+        detail: "Run workspace folder suites with assertions",
+        run: () => setRunnerDrawerOpen(true),
+      },
+      {
         id: "act:vault",
         label: "Open Environment & Vault Secrets",
         category: "Drawer",
-        detail: "Manage layered variables and OS keyring secrets",
+        detail: "Manage layered variables, encrypted vault & team sharing",
         run: () => setEnvDrawerOpen(true),
       },
       {
@@ -103,18 +129,30 @@ export function CommandPalette() {
         detail: "Dry-run SecretScrubber preview & AI workflows",
         run: () => setAiDrawerOpen(true),
       },
+      {
+        id: "act:theme",
+        label: "Toggle Dark / Light Theme",
+        category: "Appearance",
+        detail: "Switch in-memory color scheme",
+        run: () => toggleTheme(),
+      },
     ];
 
     return [...actionCommands, ...reqCommands, ...protoCommands, ...envCommands];
   }, [
     tree,
+    environments,
     loadFromCollectionRequest,
+    openNewTab,
     setProtocol,
     setActiveEnv,
     sendRequest,
     setEnvDrawerOpen,
     setToolsDrawerOpen,
     setAiDrawerOpen,
+    setMigrationModalOpen,
+    setRunnerDrawerOpen,
+    toggleTheme,
   ]);
 
   const filtered = useMemo(() => {
@@ -142,14 +180,14 @@ export function CommandPalette() {
       role="dialog"
       aria-modal="true"
       aria-label="Command Palette"
-      className="fixed inset-0 z-50 flex items-start justify-center bg-black/70 pt-20"
+      className="fixed inset-0 z-50 flex items-start justify-center bg-[#0B1120]/75 pt-20 backdrop-blur-xs"
       onClick={() => setCommandPaletteOpen(false)}
     >
       <div
-        className="w-full max-w-xl overflow-hidden rounded-lg border border-zinc-700 bg-zinc-900 shadow-2xl"
+        className="w-full max-w-xl overflow-hidden rounded-xl border border-[#24324E] bg-[#0F172A] shadow-2xl"
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="border-b border-zinc-800 p-3">
+        <div className="border-b border-[#24324E] p-3">
           <input
             ref={inputRef}
             type="text"
@@ -176,12 +214,12 @@ export function CommandPalette() {
               }
             }}
             placeholder="Type a request name, protocol, environment, or command..."
-            className="w-full bg-transparent text-sm text-zinc-100 placeholder:text-zinc-500 focus:outline-none"
+            className="w-full bg-transparent text-sm text-slate-100 placeholder:text-slate-500 focus:outline-none"
           />
         </div>
         <div className="max-h-80 overflow-auto p-1.5">
           {filtered.length === 0 ? (
-            <div className="px-3 py-6 text-center text-xs text-zinc-500">
+            <div className="px-3 py-6 text-center text-xs text-slate-500">
               No matching commands.
             </div>
           ) : (
@@ -190,19 +228,17 @@ export function CommandPalette() {
                 key={cmd.id}
                 type="button"
                 onClick={() => executeCommand(cmd)}
-                className={`flex w-full items-center justify-between gap-2 rounded px-3 py-2 text-left text-xs ${
+                className={`flex w-full items-center justify-between gap-2 rounded-md px-3 py-2 text-left text-xs ${
                   index === selectedIndex
-                    ? "bg-indigo-600/30 text-white"
-                    : "text-zinc-300 hover:bg-zinc-800"
+                    ? "bg-[#22D3EE]/20 text-white ring-1 ring-[#22D3EE]/40"
+                    : "text-slate-300 hover:bg-[#131D33]"
                 }`}
               >
                 <div className="min-w-0">
                   <div className="truncate font-medium">{cmd.label}</div>
-                  <div className="truncate font-mono text-[10px] text-zinc-400">
-                    {cmd.detail}
-                  </div>
+                  <div className="truncate font-mono text-[10px] text-slate-400">{cmd.detail}</div>
                 </div>
-                <span className="shrink-0 rounded bg-zinc-800 px-1.5 py-0.5 text-[10px] text-zinc-400">
+                <span className="shrink-0 rounded bg-[#131D33] px-1.5 py-0.5 text-[10px] text-cyan-300">
                   {cmd.category}
                 </span>
               </button>

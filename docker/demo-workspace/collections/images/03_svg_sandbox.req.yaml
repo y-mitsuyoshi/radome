@@ -1,0 +1,25 @@
+schema_version: 1
+id: req_01JDEMOIMG0000000000000003
+name: SVG Sandboxed Preview (XSS Guard)
+protocol: http
+sort_order: 3
+tags:
+  - images
+  - svg
+  - security
+  - sandbox
+http:
+  method: GET
+  url: http://sandbox:4020/image/svg
+  headers:
+    - name: Accept
+      value: image/svg+xml
+      enabled: true
+assertions:
+  - target: status_eq
+    expected: 200
+  - target: header_eq
+    name: content-type
+    expected: image/svg+xml
+  - target: body_contains
+    needle: "Script: BLOCKED (safe)"

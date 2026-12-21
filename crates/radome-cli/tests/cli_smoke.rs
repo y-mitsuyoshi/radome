@@ -405,3 +405,260 @@ async fn run_skips_directory_symlink_loops_without_infinite_recursion() {
     assert_eq!(report["total"], 1);
     assert_eq!(report["passed"], 1);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn run_continues_after_invalid_req_file_and_emits_reports() {
+    let server = spawn_mock_server(MockServerConfig {
+        bind_addr: "127.0.0.1:0".to_owned(),
+        artificial_latency_ms: 0,
+        routes: vec![MockRoute {
+            method: "GET".to_owned(),
+            path: "/ok".to_owned(),
+            status: 200,
+            headers: BTreeMap::new(),
+            body: "ok".to_owned(),
+        }],
+    })
+    .await
+    .unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let collections = dir.path().join("collections");
+    fs::create_dir_all(&collections).unwrap();
+    let valid_body = |id: &str, name: &str| {
+        format!(
+            "schema_version: 1\nid: {id}\nname: {name}\nprotocol: http\nhttp:\n  method: GET\n  url: http://{}/ok\n",
+            server.addr()
+        )
+    };
+    fs::write(
+        collections.join("01_ok.req.yaml"),
+        valid_body("req_01", "First Ok"),
+    )
+    .unwrap();
+    fs::write(
+        collections.join("02_bad.req.yaml"),
+        "schema_version: 1\nname: [unterminated\nprotocol: http\nhttp: {}\n",
+    )
+    .unwrap();
+    fs::write(
+        collections.join("03_after_ok.req.yaml"),
+        valid_body("req_03", "Third Ok"),
+    )
+    .unwrap();
+
+    let junit_path = dir.path().join("report.xml");
+    let output = radome_cmd()
+        .arg("run")
+        .arg(&collections)
+        .arg("--format")
+        .arg("json")
+        .arg("--junit")
+        .arg(&junit_path)
+        .output()
+        .unwrap();
+
+    assert!(!output.status.success(), "invalid file should fail the run");
+    assert_eq!(output.status.code(), Some(1));
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap_or_else(|err| {
+        panic!(
+            "stdout is not valid JSON: {err}\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        )
+    });
+    assert_eq!(report["total"], 3);
+    assert_eq!(report["passed"], 2);
+    assert_eq!(report["failed"], 1);
+    let failed_case = report["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|case| case["passed"].as_bool() == Some(false))
+        .expect("failed case missing from report");
+    assert!(
+        failed_case["failures"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|msg| msg.as_str().is_some_and(|m| !m.is_empty())),
+        "failed case should carry an error message"
+    );
+
+    let xml = fs::read_to_string(&junit_path).expect("junit report should be written");
+    assert!(xml.contains("tests=\"3\" failures=\"1\""));
+    assert!(xml.contains("First Ok"));
+    assert!(xml.contains("Third Ok"));
+
+    let captured = server.captured_requests().await;
+    assert_eq!(captured.len(), 2, "both valid requests should execute");
+    assert!(captured.iter().all(|req| req.path == "/ok"));
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn cli_vault_bundle_migrate_and_swift_kotlin_snippets_work() {
+    let ws = tempfile::tempdir().unwrap();
+    let init = radome_cmd()
+        .args(["init", "--name", "CliParity"])
+        .arg(ws.path())
+        .output()
+        .unwrap();
+    assert!(init.status.success());
+
+    // 1. Vault init -> set -> list -> rotate -> delete
+    let v_init = radome_cmd()
+        .args(["vault", "init", "--workspace"])
+        .arg(ws.path())
+        .args(["--passphrase", "pass-one"])
+        .output()
+        .unwrap();
+    assert!(
+        v_init.status.success(),
+        "vault init failed: {}",
+        String::from_utf8_lossy(&v_init.stderr)
+    );
+
+    let v_set = radome_cmd()
+        .args([
+            "vault",
+            "set",
+            "API_TOKEN",
+            "cli_secret_value_888",
+            "--workspace",
+        ])
+        .arg(ws.path())
+        .args(["--passphrase", "pass-one"])
+        .output()
+        .unwrap();
+    assert!(v_set.status.success());
+
+    let v_list = radome_cmd()
+        .args(["vault", "list", "--workspace"])
+        .arg(ws.path())
+        .args(["--passphrase", "pass-one"])
+        .output()
+        .unwrap();
+    assert!(v_list.status.success());
+    let list_stdout = String::from_utf8_lossy(&v_list.stdout);
+    assert!(list_stdout.contains("API_TOKEN"));
+    assert!(!list_stdout.contains("cli_secret_value_888"));
+
+    let v_rot = radome_cmd()
+        .args(["vault", "rotate", "--workspace"])
+        .arg(ws.path())
+        .args(["--passphrase", "pass-one", "--new-passphrase", "pass-two"])
+        .output()
+        .unwrap();
+    assert!(v_rot.status.success());
+
+    // 2. Migrate Postman JSON (dry-run + live apply)
+    let pm_file = ws.path().join("pm.json");
+    fs::write(
+        &pm_file,
+        r#"{
+          "info": { "name": "Mobile", "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json" },
+          "variable": [
+            { "key": "baseUrl", "value": "https://api.mobile.test" },
+            { "key": "apiKey", "value": "pm_raw_secret_777", "type": "secret" }
+          ],
+          "item": [
+            {
+              "name": "Users",
+              "item": [
+                {
+                  "name": "Get Me",
+                  "request": {
+                    "method": "GET",
+                    "url": "{{baseUrl}}/me",
+                    "header": [{ "key": "Authorization", "value": "Bearer {{apiKey}}" }]
+                  }
+                }
+              ]
+            }
+          ]
+        }"#,
+    )
+    .unwrap();
+
+    let mig_dry = radome_cmd()
+        .arg("migrate")
+        .arg(&pm_file)
+        .arg("--workspace")
+        .arg(ws.path())
+        .arg("--dry-run")
+        .output()
+        .unwrap();
+    assert!(mig_dry.status.success());
+
+    let mig_apply = radome_cmd()
+        .arg("migrate")
+        .arg(&pm_file)
+        .arg("--workspace")
+        .arg(ws.path())
+        .output()
+        .unwrap();
+    assert!(
+        mig_apply.status.success(),
+        "migrate failed: {}",
+        String::from_utf8_lossy(&mig_apply.stderr)
+    );
+
+    // 3. Bundle export -> verify zero plaintext secrets -> import into second workspace
+    let bundle_path = ws.path().join("team-bundle.json");
+    let b_exp = radome_cmd()
+        .args(["bundle", "export", "--workspace"])
+        .arg(ws.path())
+        .arg("--out")
+        .arg(&bundle_path)
+        .arg("--include-encrypted-vault")
+        .output()
+        .unwrap();
+    assert!(b_exp.status.success());
+    let bundle_text = fs::read_to_string(&bundle_path).unwrap();
+    assert!(!bundle_text.contains("cli_secret_value_888"));
+    assert!(!bundle_text.contains("pm_raw_secret_777"));
+
+    let ws2 = tempfile::tempdir().unwrap();
+    let b_imp = radome_cmd()
+        .args(["bundle", "import"])
+        .arg(&bundle_path)
+        .arg("--workspace")
+        .arg(ws2.path())
+        .arg("--overwrite")
+        .output()
+        .unwrap();
+    assert!(b_imp.status.success());
+    assert!(
+        ws2.path()
+            .join(".radome")
+            .join("secrets.vault.enc")
+            .is_file()
+    );
+
+    // 4. Swift & Kotlin snippets with secret masking
+    let req_file = ws
+        .path()
+        .join("collections")
+        .join("users")
+        .join("01_get_me.req.yaml");
+    let swift = radome_cmd()
+        .args(["snippet", "swift"])
+        .arg(&req_file)
+        .output()
+        .unwrap();
+    assert!(swift.status.success());
+    let swift_out = String::from_utf8_lossy(&swift.stdout);
+    assert!(swift_out.contains("URLSession"));
+    assert!(swift_out.contains("<REDACTED:AUTHORIZATION>"));
+
+    let kotlin = radome_cmd()
+        .args(["snippet", "kotlin"])
+        .arg(&req_file)
+        .output()
+        .unwrap();
+    assert!(kotlin.status.success());
+    let kotlin_out = String::from_utf8_lossy(&kotlin.stdout);
+    assert!(kotlin_out.contains("OkHttpClient"));
+    assert!(kotlin_out.contains("<REDACTED:AUTHORIZATION>"));
+}

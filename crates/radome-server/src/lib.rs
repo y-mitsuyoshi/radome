@@ -4,7 +4,7 @@
 //! runtime-only `window.__TAURI_INTERNALS__` shim on `index.html` responses that
 //! dispatches all 28 Tauri IPC commands to the real `radome-app-core` Rust backend.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
@@ -17,12 +17,13 @@ use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use radome_app_core::{
-    AiSendArgsDto, AppCoreState, DEFAULT_URI_COUNT, DEFAULT_URI_START_LINE, ExecuteHttpArgs,
-    GraphQlRequestArgsDto, GrpcRequestArgsDto, McpServerConfigDto, MockRouteConfigDto,
-    PAYLOAD_SECURITY_HEADERS, PayloadUriError, ScriptRunArgsDto, cleanup_stale_spill_files,
+    AiSendArgsDto, AppCoreState, CookieEntryDto, DEFAULT_URI_COUNT, DEFAULT_URI_START_LINE,
+    EnvironmentFileDto, ExecuteHttpArgs, GraphQlRequestArgsDto, GrpcRequestArgsDto,
+    McpServerConfigDto, MockRouteConfigDto, OAuth2FetchArgs, PayloadUriError,
+    SaveWorkspaceRequestSpecDto, ScriptRunArgsDto, TeamPolicyDto, cleanup_stale_spill_files,
     execute_grpc_request_standalone, import_collection_standalone, is_valid_execution_id,
-    lint_openapi_spec_standalone, reflect_grpc_services_standalone, run_quickjs_script_standalone,
-    sse_connect_standalone,
+    lint_openapi_spec_standalone, payload_security_headers_for_content_type,
+    preview_migration_standalone, reflect_grpc_services_standalone, run_quickjs_script_standalone,
 };
 use radome_core::WorkspaceAiPolicy;
 use radome_protocols::{HttpEngine, MAX_LINES_PER_READ};
@@ -73,10 +74,21 @@ const BRIDGE_JS: &str = r#"(() => {
       callbacks.delete(id);
     },
     convertFileSrc(filePath, protocol) {
+      const raw = String(filePath ?? "");
       if (protocol === "radome-payload") {
-        return "/__radome_payload/" + encodeURIComponent(String(filePath));
+        const cleaned = raw
+          .replace(/^radome-payload:\/\/localhost\//i, "")
+          .replace(/^https?:\/\/radome-payload\.localhost\//i, "")
+          .replace(/^\/+/, "");
+        const qIdx = cleaned.indexOf("?");
+        if (qIdx >= 0) {
+          const idPart = cleaned.slice(0, qIdx);
+          const queryPart = cleaned.slice(qIdx);
+          return "/__radome_payload/" + encodeURIComponent(idPart) + queryPart;
+        }
+        return "/__radome_payload/" + encodeURIComponent(cleaned);
       }
-      return String(filePath);
+      return raw;
     },
   };
 })();
@@ -399,7 +411,15 @@ fn mime_for_path(path: &Path) -> &'static str {
         Some("png") => "image/png",
         Some("jpg" | "jpeg") => "image/jpeg",
         Some("webp") => "image/webp",
+        Some("gif") => "image/gif",
+        Some("avif") => "image/avif",
+        Some("bmp") => "image/bmp",
         Some("ico") => "image/x-icon",
+        Some("tiff" | "tif") => "image/tiff",
+        Some("heic") => "image/heic",
+        Some("heif") => "image/heif",
+        Some("pdf") => "application/pdf",
+        Some("xml") => "application/xml; charset=utf-8",
         Some("woff2") => "font/woff2",
         Some("woff") => "font/woff",
         Some("ttf") => "font/ttf",
@@ -471,7 +491,7 @@ fn payload_bytes_response(status: StatusCode, content_type: &str, bytes: Vec<u8>
     let mut builder = Response::builder()
         .status(status)
         .header(CONTENT_TYPE, content_type);
-    for (name, value) in PAYLOAD_SECURITY_HEADERS {
+    for (name, value) in payload_security_headers_for_content_type(content_type) {
         if let (Ok(hn), Ok(hv)) = (
             HeaderName::from_bytes(name.as_bytes()),
             HeaderValue::from_str(value),
@@ -625,6 +645,125 @@ struct PreviewAiScrubArgs {
     raw_prompt: String,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ResolvePreviewArgs {
+    url: String,
+    #[serde(default)]
+    headers: Vec<(String, String)>,
+    #[serde(default)]
+    env_name: Option<String>,
+    #[serde(default)]
+    env_overrides: Option<BTreeMap<String, String>>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct VaultPassphraseArgs {
+    passphrase: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct VaultRotateArgs {
+    current_passphrase: String,
+    new_passphrase: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SaveTeamPolicyArgs {
+    policy: TeamPolicyDto,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ExportTeamBundleArgs {
+    #[serde(default)]
+    include_encrypted_vault: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ImportTeamBundleArgs {
+    bundle_json: String,
+    #[serde(default)]
+    overwrite_existing: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PreviewMigrationArgs {
+    #[serde(default)]
+    format: String,
+    raw_content: String,
+}
+
+const fn default_true_bool() -> bool {
+    true
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ApplyMigrationArgs {
+    #[serde(default)]
+    format: String,
+    raw_content: String,
+    #[serde(default = "default_true_bool")]
+    store_secrets_in_vault: bool,
+    #[serde(default)]
+    target_folder: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct UpsertCookieArgs {
+    cookie: CookieEntryDto,
+}
+
+#[derive(Deserialize)]
+struct DeleteCookieArgs {
+    domain: String,
+    path: String,
+    name: String,
+}
+
+#[derive(Deserialize)]
+struct SaveEnvironmentArgs {
+    env: EnvironmentFileDto,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SaveWorkspaceRequestArgs {
+    relative_path: String,
+    spec: SaveWorkspaceRequestSpecDto,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DeleteWorkspaceRequestArgs {
+    relative_path: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CreateWorkspaceFolderArgs {
+    #[serde(default)]
+    relative_path: String,
+    name: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RunCollectionArgs {
+    #[serde(default)]
+    folder_path: Option<String>,
+    #[serde(default)]
+    env_name: Option<String>,
+    #[serde(default)]
+    stop_on_error: bool,
+}
+
 #[allow(clippy::too_many_lines)]
 async fn ipc_handler(
     State(state): State<Arc<ServerState>>,
@@ -714,7 +853,7 @@ async fn ipc_handler(
             Err(err) => text_error_response(StatusCode::BAD_REQUEST, &err),
         },
         "sse_connect" => match parse_args::<UrlArgs>(payload) {
-            Ok(req) => map_json_result(sse_connect_standalone(req.url).await),
+            Ok(req) => map_json_result(state.core.sse_connect(req.url).await),
             Err(err) => text_error_response(StatusCode::BAD_REQUEST, &err),
         },
         "mcp_check_trust" => match parse_args::<McpConfigArgs>(payload) {
@@ -767,6 +906,111 @@ async fn ipc_handler(
         },
         "send_scrubbed_ai_prompt" => match parse_args::<WrapArgs<AiSendArgsDto>>(payload) {
             Ok(req) => map_json_result(state.core.send_scrubbed_ai_prompt(req.args).await),
+            Err(err) => text_error_response(StatusCode::BAD_REQUEST, &err),
+        },
+        "resolve_request_preview" => match parse_args::<ResolvePreviewArgs>(payload) {
+            Ok(req) => map_json_result(state.core.resolve_request_preview(
+                &req.url,
+                &req.headers,
+                req.env_name.as_deref(),
+                req.env_overrides.as_ref(),
+            )),
+            Err(err) => text_error_response(StatusCode::BAD_REQUEST, &err),
+        },
+        "oauth2_fetch_token" => match parse_args::<WrapArgs<OAuth2FetchArgs>>(payload) {
+            Ok(req) => map_json_result(state.core.oauth2_fetch_token(req.args).await),
+            Err(err) => text_error_response(StatusCode::BAD_REQUEST, &err),
+        },
+        "vault_status" => map_json_result(state.core.vault_status()),
+        "vault_unlock_or_init" => match parse_args::<VaultPassphraseArgs>(payload) {
+            Ok(req) => map_json_result(state.core.vault_unlock_or_init(req.passphrase)),
+            Err(err) => text_error_response(StatusCode::BAD_REQUEST, &err),
+        },
+        "vault_lock" => map_json_result(state.core.vault_lock()),
+        "vault_rotate_passphrase" => match parse_args::<VaultRotateArgs>(payload) {
+            Ok(req) => map_json_result(
+                state
+                    .core
+                    .vault_rotate_passphrase(req.current_passphrase, req.new_passphrase),
+            ),
+            Err(err) => text_error_response(StatusCode::BAD_REQUEST, &err),
+        },
+        "get_team_policy" => map_json_result(state.core.get_team_policy()),
+        "save_team_policy" => match parse_args::<SaveTeamPolicyArgs>(payload) {
+            Ok(req) => map_json_result(state.core.save_team_policy(req.policy)),
+            Err(err) => text_error_response(StatusCode::BAD_REQUEST, &err),
+        },
+        "export_team_bundle" => match parse_args::<ExportTeamBundleArgs>(payload) {
+            Ok(req) => map_json_result(state.core.export_team_bundle(req.include_encrypted_vault)),
+            Err(err) => text_error_response(StatusCode::BAD_REQUEST, &err),
+        },
+        "import_team_bundle" => match parse_args::<ImportTeamBundleArgs>(payload) {
+            Ok(req) => map_json_result(
+                state
+                    .core
+                    .import_team_bundle(&req.bundle_json, req.overwrite_existing),
+            ),
+            Err(err) => text_error_response(StatusCode::BAD_REQUEST, &err),
+        },
+        "preview_migration" => match parse_args::<PreviewMigrationArgs>(payload) {
+            Ok(req) => map_json_result(preview_migration_standalone(&req.format, &req.raw_content)),
+            Err(err) => text_error_response(StatusCode::BAD_REQUEST, &err),
+        },
+        "apply_migration" => match parse_args::<ApplyMigrationArgs>(payload) {
+            Ok(req) => map_json_result(state.core.apply_migration(
+                &req.format,
+                &req.raw_content,
+                req.store_secrets_in_vault,
+                req.target_folder.as_deref(),
+            )),
+            Err(err) => text_error_response(StatusCode::BAD_REQUEST, &err),
+        },
+        "list_cookies" => map_json_result(state.core.list_cookies()),
+        "upsert_cookie" => match parse_args::<UpsertCookieArgs>(payload) {
+            Ok(req) => map_json_result(state.core.upsert_cookie(req.cookie)),
+            Err(err) => text_error_response(StatusCode::BAD_REQUEST, &err),
+        },
+        "delete_cookie" => match parse_args::<DeleteCookieArgs>(payload) {
+            Ok(req) => map_json_result(state.core.delete_cookie(&req.domain, &req.path, &req.name)),
+            Err(err) => text_error_response(StatusCode::BAD_REQUEST, &err),
+        },
+        "clear_cookies" => map_json_result(state.core.clear_cookies()),
+        "list_environments" => map_json_result(state.core.list_environments()),
+        "save_environment" => match parse_args::<SaveEnvironmentArgs>(payload) {
+            Ok(req) => map_json_result(state.core.save_environment(req.env)),
+            Err(err) => text_error_response(StatusCode::BAD_REQUEST, &err),
+        },
+        "delete_environment" => match parse_args::<SecretNameArgs>(payload) {
+            Ok(req) => map_json_result(state.core.delete_environment(&req.name)),
+            Err(err) => text_error_response(StatusCode::BAD_REQUEST, &err),
+        },
+        "save_workspace_request" => match parse_args::<SaveWorkspaceRequestArgs>(payload) {
+            Ok(req) => map_json_result(
+                state
+                    .core
+                    .save_workspace_request(&req.relative_path, req.spec),
+            ),
+            Err(err) => text_error_response(StatusCode::BAD_REQUEST, &err),
+        },
+        "delete_workspace_request" => match parse_args::<DeleteWorkspaceRequestArgs>(payload) {
+            Ok(req) => map_json_result(state.core.delete_workspace_request(&req.relative_path)),
+            Err(err) => text_error_response(StatusCode::BAD_REQUEST, &err),
+        },
+        "create_workspace_folder" => match parse_args::<CreateWorkspaceFolderArgs>(payload) {
+            Ok(req) => map_json_result(
+                state
+                    .core
+                    .create_workspace_folder(&req.relative_path, &req.name),
+            ),
+            Err(err) => text_error_response(StatusCode::BAD_REQUEST, &err),
+        },
+        "run_collection" => match parse_args::<RunCollectionArgs>(payload) {
+            Ok(req) => map_json_result(
+                state
+                    .core
+                    .run_collection(req.folder_path, req.env_name, req.stop_on_error)
+                    .await,
+            ),
             Err(err) => text_error_response(StatusCode::BAD_REQUEST, &err),
         },
         other => text_error_response(
@@ -972,5 +1216,126 @@ mod tests {
                 .and_then(|v| v.to_str().ok()),
             Some("nosniff")
         );
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn new_ipc_commands_and_svg_sandbox_csp_work_over_http_bridge() {
+        let dist = tempfile::tempdir().unwrap();
+        std::fs::write(dist.path().join("index.html"), "<html><head></head></html>").unwrap();
+        let ws = tempfile::tempdir().unwrap();
+        let (addr, token, _spill) =
+            spawn_test_server(dist.path().to_path_buf(), Some(ws.path().to_path_buf())).await;
+        let client = reqwest::Client::new();
+
+        // BRIDGE_JS handles ?raw=1 in convertFileSrc cleanly.
+        let bridge_js = client
+            .get(format!("http://{addr}/__radome_bridge.js"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(bridge_js.contains("indexOf(\"?\")"));
+
+        // vault_status -> exists=false, unlocked=false
+        let st: Value = client
+            .post(format!("http://{addr}/__radome_ipc/vault_status"))
+            .header("X-Radome-Bridge-Token", &token)
+            .body("{}")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(st["exists"], false);
+        assert_eq!(st["unlocked"], false);
+
+        // save_environment + resolve_request_preview masks secret
+        let env_save = client
+            .post(format!("http://{addr}/__radome_ipc/save_environment"))
+            .header("X-Radome-Bridge-Token", &token)
+            .json(&serde_json::json!({
+                "env": {
+                    "name": "production",
+                    "isProduction": true,
+                    "variables": { "API": "https://prod.example" }
+                }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(env_save.status(), 200);
+
+        let prev: Value = client
+            .post(format!(
+                "http://{addr}/__radome_ipc/resolve_request_preview"
+            ))
+            .header("X-Radome-Bridge-Token", &token)
+            .json(&serde_json::json!({
+                "url": "{{ env.API }}/v1?k={{ secret.DEMO_API_KEY }}",
+                "headers": [],
+                "envName": "production"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(prev["isProduction"], true);
+        assert!(
+            !prev["maskedUrl"]
+                .as_str()
+                .unwrap()
+                .contains(DEMO_SEED_SECRET_VALUE)
+        );
+
+        // get_team_policy + export_team_bundle + preview_migration + list_cookies
+        for cmd in ["get_team_policy", "list_environments", "list_cookies"] {
+            let resp = client
+                .post(format!("http://{addr}/__radome_ipc/{cmd}"))
+                .header("X-Radome-Bridge-Token", &token)
+                .body("{}")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), 200, "IPC `{cmd}` failed");
+        }
+
+        let bundle_resp: Value = client
+            .post(format!("http://{addr}/__radome_ipc/export_team_bundle"))
+            .header("X-Radome-Bridge-Token", &token)
+            .json(&serde_json::json!({ "includeEncryptedVault": false }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(
+            !bundle_resp["bundleJson"]
+                .as_str()
+                .unwrap()
+                .contains(DEMO_SEED_SECRET_VALUE)
+        );
+
+        let mig_resp: Value = client
+            .post(format!("http://{addr}/__radome_ipc/preview_migration"))
+            .header("X-Radome-Bridge-Token", &token)
+            .json(&serde_json::json!({
+                "format": "auto",
+                "rawContent": "curl -H 'Authorization: Bearer sec_12345678' https://api.example/v1"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(mig_resp["detectedFormat"], "curl");
+        assert_eq!(mig_resp["detectedSecrets"].as_array().unwrap().len(), 1);
     }
 }

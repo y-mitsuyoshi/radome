@@ -1,0 +1,22 @@
+schema_version: 1
+id: req_01JDEMOIMG0000000000000002
+name: WebP Preview (Lossless VP8L)
+protocol: http
+sort_order: 2
+tags:
+  - images
+  - webp
+  - preview
+http:
+  method: GET
+  url: http://sandbox:4020/image/webp
+  headers:
+    - name: Accept
+      value: image/webp
+      enabled: true
+assertions:
+  - target: status_eq
+    expected: 200
+  - target: header_eq
+    name: content-type
+    expected: image/webp

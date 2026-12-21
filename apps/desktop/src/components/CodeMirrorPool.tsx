@@ -136,7 +136,7 @@ export function CodeMirrorPool({
       data-cm-slot={slotKey}
       data-cm-lang={language}
       aria-hidden={!visible}
-      className={`h-full w-full overflow-hidden rounded border border-zinc-800 ${
+      className={`h-full w-full overflow-hidden rounded border border-[#24324E] ${
         visible ? "block" : "hidden"
       }`}
     />

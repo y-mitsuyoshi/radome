@@ -1,0 +1,24 @@
+schema_version: 1
+id: req_01JDEMOAUTH000000000000001
+name: Basic Auth (demo / secret)
+protocol: http
+sort_order: 1
+tags:
+  - auth
+  - basic
+http:
+  method: GET
+  url: http://sandbox:4020/auth/basic
+  headers:
+    - name: Authorization
+      value: Basic ZGVtbzpzZWNyZXQ=
+      enabled: true
+assertions:
+  - target: status_eq
+    expected: 200
+  - target: json_path_eq
+    path: $.authenticated
+    expected: true
+  - target: json_path_eq
+    path: $.username
+    expected: demo

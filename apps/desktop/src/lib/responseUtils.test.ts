@@ -3,9 +3,11 @@ import {
   applyQueryParamsToUrl,
   buildPayloadProtocolUrl,
   buildQuickJsScriptContextJson,
+  classifyImageContentType,
   combineSseLlmChunks,
   computeStructuralDiff,
   computeWaterfallSegments,
+  detectMimeFromFileName,
   evaluateAssertions,
   evaluateJsonPath,
   extractPathParams,
@@ -14,9 +16,14 @@ import {
   getPayloadTransferBadgeLabel,
   getPayloadTransferMode,
   isLoopbackEndpointUrl,
+  isProductionEnvName,
   isTlsBypassActiveForUrl,
+  parseCurlCommand,
+  previewResolvedUrlLocally,
+  shouldDownloadViaPayloadProtocol,
   syncQueryParamsFromUrl,
   toSchemaOnlyJsonText,
+  tryPrettyXml,
 } from "./responseUtils";
 import type { AssertionRule, ExecutionSummary } from "./types";
 
@@ -83,6 +90,35 @@ describe("responseUtils", () => {
     expect(isLoopbackEndpointUrl("ftp://127.0.0.1/file")).toBe(false);
   });
 
+  it("accepts only strict loopback hosts and rejects lookalike, trailing-dot, and userinfo URLs", () => {
+    expect(isLoopbackEndpointUrl("http://127.0.0.1/")).toBe(true);
+    expect(isLoopbackEndpointUrl("http://127.0.0.2:8080/health")).toBe(true);
+    // WHATWG URL normalization turns shorthand loopback forms into 127.0.0.1.
+    expect(isLoopbackEndpointUrl("http://127.1/")).toBe(true);
+    expect(isLoopbackEndpointUrl("https://[::1]:8443/")).toBe(true);
+
+    expect(isLoopbackEndpointUrl("http://127.evil.example/")).toBe(false);
+    expect(isLoopbackEndpointUrl("http://127.0.0.1.evil.example/")).toBe(false);
+    expect(isLoopbackEndpointUrl("http://localhost.evil.example/")).toBe(false);
+    expect(isLoopbackEndpointUrl("http://localhost./")).toBe(false);
+    expect(isLoopbackEndpointUrl("http://evil.example@127.0.0.1/")).toBe(false);
+    expect(isLoopbackEndpointUrl("http://127.0.0.1@evil.example/")).toBe(false);
+    expect(isLoopbackEndpointUrl("http://127.0.0.1:80@evil.example/")).toBe(false);
+    expect(isLoopbackEndpointUrl("http://192.168.1.10/")).toBe(false);
+    expect(isLoopbackEndpointUrl("http://0.0.0.0/")).toBe(false);
+    expect(isLoopbackEndpointUrl("http://[::2]/")).toBe(false);
+    expect(isLoopbackEndpointUrl("not a url")).toBe(false);
+  });
+
+  it("generates unique query param ids across repeated URL syncs", () => {
+    const first = syncQueryParamsFromUrl("https://api.example.invalid/items?page=1&sort=asc");
+    const second = syncQueryParamsFromUrl("https://api.example.invalid/items?page=2&sort=desc");
+    const ids = [...first, ...second].map((row) => row.id);
+    expect(ids).toHaveLength(4);
+    expect(new Set(ids).size).toBe(4);
+    expect(ids.every((id) => id.length > 0)).toBe(true);
+  });
+
   it("evaluates JSONPath, structural diffs, hex dump, and declarative assertions", () => {
     const json = '{"ok":true,"items":[{"name":"alpha"},{"name":"beta"}]}';
     expect(evaluateJsonPath(json, "$.ok")).toEqual({ ok: true, matches: [true] });
@@ -119,6 +155,125 @@ describe("responseUtils", () => {
     expect(results.map((r) => r.passed)).toEqual([true, true, true, false]);
   });
 
+  it("does not resolve inherited prototype properties in JSONPath", () => {
+    expect(evaluateJsonPath("{}", "$.toString")).toEqual({ ok: true, matches: [] });
+    expect(evaluateJsonPath("{}", "$.constructor")).toEqual({ ok: true, matches: [] });
+    expect(evaluateJsonPath("{}", "$['__proto__']")).toEqual({ ok: true, matches: [] });
+    expect(evaluateJsonPath("{}", "$.__proto__")).toEqual({ ok: true, matches: [] });
+    expect(evaluateJsonPath('{"toString":"own"}', "$.toString")).toEqual({
+      ok: true,
+      matches: ["own"],
+    });
+  });
+
+  it("fails JSONPath comparisons when the path is invalid or missing", () => {
+    const makeRule = (
+      id: string,
+      expression: string,
+      operator: AssertionRule["operator"],
+      expected: string,
+    ): AssertionRule => ({
+      id,
+      target: "jsonpath",
+      expression,
+      operator,
+      expected,
+      enabled: true,
+    });
+
+    const invalidJsonRules: AssertionRule[] = [
+      makeRule("a", "$.ok", "neq", "x"),
+      makeRule("b", "$.ok", "lt", "10"),
+      makeRule("c", "$.ok", "gt", "-10"),
+      makeRule("d", "$.ok", "eq", ""),
+      makeRule("e", "$.ok", "exists", ""),
+    ];
+    expect(
+      evaluateAssertions(invalidJsonRules, makeSummary(), "not-json").map((r) => r.passed),
+    ).toEqual([false, false, false, false, false]);
+
+    const missingPathRules: AssertionRule[] = [
+      makeRule("m1", "$.missing", "neq", "x"),
+      makeRule("m2", "$.missing", "lt", "10"),
+      makeRule("m3", "$.missing", "gt", "-10"),
+      makeRule("m4", "$.missing", "eq", ""),
+      makeRule("m5", "$.missing", "exists", ""),
+    ];
+    expect(
+      evaluateAssertions(missingPathRules, makeSummary(), '{"ok":true}').map((r) => r.passed),
+    ).toEqual([false, false, false, false, false]);
+
+    expect(
+      evaluateAssertions(
+        [makeRule("ok", "$.ok", "eq", "true")],
+        makeSummary(),
+        '{"ok":true}',
+      )[0]?.passed,
+    ).toBe(true);
+  });
+
+  it("requires existing headers for empty contains and compares full bodies for body_contains eq", () => {
+    const longBody = `${"a".repeat(150)}-END`;
+    const rules: AssertionRule[] = [
+      {
+        id: "h-empty-missing",
+        target: "header",
+        expression: "x-missing",
+        operator: "contains",
+        expected: "",
+        enabled: true,
+      },
+      {
+        id: "h-empty-present",
+        target: "header",
+        expression: "x-request-id",
+        operator: "contains",
+        expected: "",
+        enabled: true,
+      },
+      {
+        id: "h-missing",
+        target: "header",
+        expression: "x-missing",
+        operator: "contains",
+        expected: "req-",
+        enabled: true,
+      },
+      {
+        id: "body-eq-full",
+        target: "body_contains",
+        expression: "",
+        operator: "eq",
+        expected: longBody,
+        enabled: true,
+      },
+      {
+        id: "body-neq-full",
+        target: "body_contains",
+        expression: "",
+        operator: "neq",
+        expected: longBody,
+        enabled: true,
+      },
+      {
+        id: "body-contains",
+        target: "body_contains",
+        expression: "",
+        operator: "contains",
+        expected: "-END",
+        enabled: true,
+      },
+    ];
+    expect(evaluateAssertions(rules, makeSummary(), longBody).map((r) => r.passed)).toEqual([
+      false,
+      true,
+      false,
+      true,
+      false,
+      true,
+    ]);
+  });
+
   it("masks sensitive headers and query params and escapes all languages safely", () => {
     const req = {
       method: "POST",
@@ -148,7 +303,7 @@ describe("responseUtils", () => {
     expect(curl).toContain("'\\''quoted'\\''");
     expect(curl).toContain("it'\\''s");
 
-    for (const lang of ["rust", "go", "typescript", "python"] as const) {
+    for (const lang of ["rust", "go", "typescript", "python", "swift", "kotlin"] as const) {
       const code = generateMaskedSnippet(lang, req);
       expect(code).not.toContain("super-secret-jwt");
       expect(code).not.toContain("auth-tok-xyz");
@@ -188,6 +343,43 @@ describe("responseUtils", () => {
       "http://radome-payload.localhost/exec_01ABC?raw=1",
     );
     expect(buildPayloadProtocolUrl("../evil")).toBeNull();
+  });
+
+  it("preserves raw whitespace in non-JSON SSE LLM chunks", () => {
+    const combined = combineSseLlmChunks([
+      { data: "  leading " },
+      { data: ' {"choices":[{"delta":{"content":"json"}}]} ' },
+      { data: "\n\ttabbed\n" },
+      { data: " [DONE] " },
+      { data: "   " },
+    ]);
+    expect(combined).toBe("  leading json\n\ttabbed\n");
+  });
+
+  it("treats HTTP methods case-insensitively when deciding snippet body inclusion", () => {
+    const getSnippet = generateMaskedSnippet("curl", {
+      method: "get",
+      url: "https://api.example.invalid/v1/items",
+      headers: [],
+      body: '{"x":1}',
+    });
+    expect(getSnippet).not.toContain("-d ");
+
+    const headSnippet = generateMaskedSnippet("typescript", {
+      method: " head ",
+      url: "https://api.example.invalid/v1/items",
+      headers: [],
+      body: '{"x":1}',
+    });
+    expect(headSnippet).not.toContain("body:");
+
+    const postSnippet = generateMaskedSnippet("curl", {
+      method: "post",
+      url: "https://api.example.invalid/v1/items",
+      headers: [],
+      body: '{"x":1}',
+    });
+    expect(postSnippet).toContain("-d ");
   });
 
   it("serializes QuickJS ScriptContext JSON matching radome_script::ScriptContext", () => {
@@ -234,5 +426,62 @@ describe("responseUtils", () => {
       }),
     ) as { response: unknown };
     expect(withoutResponse.response).toBeNull();
+  });
+
+  it("detects image/file MIME types, classifies image viewers, formats XML, parses cURL, and previews resolved URLs", () => {
+    expect(detectMimeFromFileName("avatar.webp")).toBe("image/webp");
+    expect(detectMimeFromFileName("photo.heic")).toBe("image/heic");
+    expect(detectMimeFromFileName("vector.svg")).toBe("image/svg+xml");
+    expect(detectMimeFromFileName("scan.tiff")).toBe("image/tiff");
+    expect(detectMimeFromFileName("doc.pdf")).toBe("application/pdf");
+    expect(detectMimeFromFileName("unknown")).toBe("application/octet-stream");
+
+    expect(classifyImageContentType("image/png")).toBe("raster");
+    expect(classifyImageContentType("image/avif; charset=binary")).toBe("raster");
+    expect(classifyImageContentType("image/svg+xml")).toBe("svg");
+    expect(classifyImageContentType("image/heic")).toBe("unsupported_raster");
+    expect(classifyImageContentType("image/tiff")).toBe("unsupported_raster");
+    expect(classifyImageContentType("application/json")).toBe("none");
+
+    const prettyXml = tryPrettyXml("<root><item><name>Radome</name></item></root>");
+    expect(prettyXml).toContain("  <item>\n    <name>Radome</name>");
+
+    const parsedCurl = parseCurlCommand(
+      `curl -X POST 'https://api.example.invalid/v1/orders' -H 'Content-Type: application/json' -H 'X-Platform: ios' -d '{"qty":2}'`,
+    );
+    expect(parsedCurl).toEqual({
+      method: "POST",
+      url: "https://api.example.invalid/v1/orders",
+      headers: [
+        ["Content-Type", "application/json"],
+        ["X-Platform", "ios"],
+      ],
+      body: '{"qty":2}',
+      bodyMode: "json",
+    });
+
+    const preview = previewResolvedUrlLocally(
+      "{{ env.BASE_URL }}/v1/{{ env.MISSING }}?key={{ secret.API_TOKEN }}",
+      { BASE_URL: "https://api.example.invalid" },
+      new Set(["API_TOKEN"]),
+    );
+    expect(preview.maskedUrl).toBe("https://api.example.invalid/v1/{{ env.MISSING }}?key=••••••••");
+    expect(preview.unresolvedVars).toEqual(["env.MISSING"]);
+
+    expect(isProductionEnvName("production")).toBe(true);
+    expect(isProductionEnvName("prod")).toBe(true);
+    expect(isProductionEnvName("sandbox")).toBe(false);
+
+    expect(shouldDownloadViaPayloadProtocol({ previewText: "PNG\uFFFD" }, "image/png")).toBe(true);
+    expect(shouldDownloadViaPayloadProtocol({ previewText: "RAW" }, "application/pdf")).toBe(true);
+    expect(
+      shouldDownloadViaPayloadProtocol({ previewText: "RAW" }, "application/octet-stream"),
+    ).toBe(true);
+    expect(shouldDownloadViaPayloadProtocol({ previewText: "RAW" }, "audio/mpeg")).toBe(true);
+    expect(shouldDownloadViaPayloadProtocol({ previewText: "RAW" }, "video/mp4")).toBe(true);
+    expect(shouldDownloadViaPayloadProtocol({ previewText: null }, "application/json")).toBe(true);
+    expect(shouldDownloadViaPayloadProtocol({ previewText: '{"ok":true}' }, "application/json")).toBe(
+      false,
+    );
   });
 });

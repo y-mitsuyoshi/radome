@@ -496,7 +496,14 @@ mod tests {
     #[tokio::test]
     async fn execute_graphql_cleans_up_spilled_files_on_success_and_error() {
         let dir = tempfile::tempdir().unwrap();
-        let engine = HttpEngine::with_threshold(dir.path().to_path_buf(), 16).unwrap();
+        let spill_dir = dir.path().join("spill");
+        std::fs::create_dir(&spill_dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&spill_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let engine = HttpEngine::with_threshold(spill_dir.clone(), 16).unwrap();
 
         // 1) Spilled valid GraphQL response cleans up its spill file.
         let ok_payload = serde_json::json!({
@@ -515,7 +522,7 @@ mod tests {
         .await
         .unwrap();
         assert!(res.data.is_some());
-        let leftover_ok: Vec<_> = std::fs::read_dir(dir.path()).unwrap().collect();
+        let leftover_ok: Vec<_> = std::fs::read_dir(&spill_dir).unwrap().collect();
         assert!(
             leftover_ok.is_empty(),
             "spilled GraphQL file must be removed after success"
@@ -535,7 +542,7 @@ mod tests {
         .await
         .unwrap_err();
         assert!(matches!(err, ProtocolError::Graphql(_)));
-        let leftover_err: Vec<_> = std::fs::read_dir(dir.path()).unwrap().collect();
+        let leftover_err: Vec<_> = std::fs::read_dir(&spill_dir).unwrap().collect();
         assert!(
             leftover_err.is_empty(),
             "spilled GraphQL file must be removed even on parse error"

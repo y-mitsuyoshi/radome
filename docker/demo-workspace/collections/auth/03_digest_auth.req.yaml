@@ -1,0 +1,26 @@
+schema_version: 1
+id: req_01JDEMOAUTH000000000000003
+name: Digest Auth RFC 7616 SHA-256 (demo / secret)
+protocol: http
+sort_order: 3
+tags:
+  - auth
+  - digest
+  - rfc7616
+http:
+  method: GET
+  url: http://sandbox:4020/auth/digest
+  headers:
+    - name: Accept
+      value: application/json
+      enabled: true
+assertions:
+  - target: duration_lt_ms
+    max_ms: 5000
+post_script: |
+  const data = radome.response.json();
+  radome.test("Digest endpoint responded with challenge (401) or verified session (200)", () => {
+    const okStatus = radome.response.status === 200 || radome.response.status === 401;
+    radome.expect(okStatus).toBe(true);
+    radome.expect(data.scheme).toBe("digest");
+  });

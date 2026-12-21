@@ -1,0 +1,14 @@
+schema_version: 1
+name: sandbox
+variables:
+  API_VERSION: v1
+  APP_VERSION: "2.1.0"
+  BASE_URL: http://sandbox:4020
+  DEMO_BEARER_TOKEN: "$secret:DEMO_API_KEY"
+  DEVICE_ID: radome-sandbox-ios-01
+  ENV_LABEL: sandbox
+  GRAPHQL_URL: http://sandbox:4020/graphql
+  GRPC_URL: http://sandbox:4021
+  MOCK_URL: http://mock:4010
+  SSE_URL: http://sandbox:4020/sse
+  WS_URL: ws://sandbox:4022

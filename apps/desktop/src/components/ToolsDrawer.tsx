@@ -6,10 +6,21 @@ import type { ImportFormat, SnippetLanguage } from "../lib/types";
 
 type ToolsTab = "snippets" | "openapi" | "git";
 
+const SNIPPET_LANGUAGES: SnippetLanguage[] = [
+  "curl",
+  "swift",
+  "kotlin",
+  "typescript",
+  "python",
+  "rust",
+  "go",
+];
+
 export function ToolsDrawer() {
   const {
     toolsDrawerOpen,
     setToolsDrawerOpen,
+    setMigrationModalOpen,
     lastImportResult,
     runImportCollection,
     openApiSpec,
@@ -57,7 +68,7 @@ export function ToolsDrawer() {
         headers: headers
           .filter((h) => h.enabled && h.name.trim())
           .map((h) => [h.name.trim(), h.value]),
-        body: method === "GET" || method === "HEAD" ? null : body,
+        body: ["GET", "HEAD"].includes(method.trim().toUpperCase()) ? null : body,
       }),
     [snippetLang, method, url, headers, body],
   );
@@ -81,33 +92,33 @@ export function ToolsDrawer() {
       role="dialog"
       aria-modal="true"
       aria-label="Developer Tools Drawer"
-      className="fixed inset-0 z-40 flex justify-end bg-black/60"
+      className="fixed inset-0 z-40 flex justify-end bg-[#0B1120]/70 backdrop-blur-xs"
       onClick={() => setToolsDrawerOpen(false)}
     >
       <div
-        className="flex h-full w-full max-w-2xl flex-col border-l border-zinc-800 bg-zinc-950 shadow-2xl"
+        className="flex h-full w-full max-w-2xl flex-col border-l border-[#24324E] bg-[#0F172A] text-slate-100 shadow-2xl"
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="flex items-center justify-between border-b border-zinc-800 px-4 py-3">
+        <div className="flex items-center justify-between border-b border-[#24324E] bg-[#131D33] px-4 py-3">
           <div>
-            <h2 className="text-sm font-semibold text-zinc-100">Radome Developer Tools</h2>
-            <p className="text-[11px] text-zinc-400">
-              Import/Export, Masked Snippets, OpenAPI 3.1 Linter, Embedded Mock Server & Git Diff
+            <h2 className="text-sm font-semibold text-slate-100">Radome Developer Tools</h2>
+            <p className="text-[11px] text-slate-400">
+              Masked Snippets (incl. Swift/Kotlin), Insomnia/Postman Migration, OpenAPI 3.1 Linter, Mock Server &amp; Git
             </p>
           </div>
           <button
             type="button"
             onClick={() => setToolsDrawerOpen(false)}
-            className="rounded px-2 py-1 text-xs text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100"
+            className="rounded border border-[#24324E] px-2.5 py-1 text-xs text-slate-300 hover:bg-[#1E293B]"
           >
             Close
           </button>
         </div>
 
-        <div className="flex gap-2 border-b border-zinc-800 px-4 py-2 text-xs">
+        <div className="flex gap-2 border-b border-[#24324E] px-4 py-2 text-xs">
           {(
             [
-              ["snippets", "Import & Masked Snippets"],
+              ["snippets", "Snippets & Migration"],
               ["openapi", "OpenAPI & Mock Server"],
               ["git", "In-App Git Status"],
             ] as Array<[ToolsTab, string]>
@@ -117,8 +128,10 @@ export function ToolsDrawer() {
               type="button"
               aria-pressed={tab === id}
               onClick={() => setTab(id)}
-              className={`rounded px-2.5 py-1 ${
-                tab === id ? "bg-zinc-800 text-white" : "text-zinc-400 hover:text-zinc-200"
+              className={`rounded px-2.5 py-1 font-medium ${
+                tab === id
+                  ? "bg-[#22D3EE]/20 text-[#22D3EE] ring-1 ring-[#22D3EE]/50"
+                  : "text-slate-400 hover:text-slate-200"
               }`}
             >
               {label}
@@ -131,51 +144,77 @@ export function ToolsDrawer() {
             <div className="space-y-5">
               <div className="space-y-2">
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <span className="font-semibold text-zinc-200">
+                  <span className="font-semibold text-slate-200">
                     Masked Code Snippet (Secrets Redacted)
                   </span>
-                  <div className="flex items-center gap-1">
-                    {(["curl", "rust", "go", "typescript", "python"] as SnippetLanguage[]).map(
-                      (lang) => (
-                        <button
-                          key={lang}
-                          type="button"
-                          aria-pressed={snippetLang === lang}
-                          onClick={() => setSnippetLang(lang)}
-                          className={`rounded px-2 py-0.5 uppercase ${
-                            snippetLang === lang
-                              ? "bg-indigo-600 text-white"
-                              : "bg-zinc-900 text-zinc-400 hover:text-zinc-200"
-                          }`}
-                        >
-                          {lang}
-                        </button>
-                      ),
-                    )}
+                  <div className="flex flex-wrap items-center gap-1">
+                    {SNIPPET_LANGUAGES.map((lang) => (
+                      <button
+                        key={lang}
+                        type="button"
+                        aria-pressed={snippetLang === lang}
+                        onClick={() => setSnippetLang(lang)}
+                        className={`rounded px-2 py-0.5 uppercase ${
+                          snippetLang === lang
+                            ? "bg-[#22D3EE] font-semibold text-[#0B1120]"
+                            : "bg-[#131D33] text-slate-400 hover:text-slate-200"
+                        }`}
+                      >
+                        {lang}
+                      </button>
+                    ))}
                     <button
                       type="button"
                       onClick={() => void handleCopySnippet()}
-                      className="ml-1 rounded border border-zinc-700 px-2 py-0.5 text-zinc-200 hover:bg-zinc-800"
+                      className="ml-1 rounded border border-[#24324E] px-2 py-0.5 text-slate-200 hover:bg-[#1E293B]"
                     >
                       {copied ? "Copied" : "Copy"}
                     </button>
                   </div>
                 </div>
-                <pre className="max-h-52 overflow-auto rounded border border-zinc-800 bg-zinc-900 p-3 font-mono text-[11px] text-zinc-200">
+                <pre
+                  data-testid="masked-snippet-output"
+                  className="max-h-56 overflow-auto rounded border border-[#24324E] bg-[#0B1120] p-3 font-mono text-[11px] text-slate-200"
+                >
                   {snippet}
                 </pre>
               </div>
 
-              <div className="space-y-2 border-t border-zinc-800 pt-4">
+              <div className="rounded-lg border border-[#6366F1]/50 bg-[#6366F1]/10 p-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <div className="font-semibold text-indigo-200">
+                      1-Click Insomnia &amp; Postman Migration Wizard
+                    </div>
+                    <div className="text-[11px] text-slate-400">
+                      Auto-detect format, translate templates, preserve environments, and vault secrets safely.
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setToolsDrawerOpen(false);
+                      setMigrationModalOpen(true);
+                    }}
+                    className="rounded bg-[#22D3EE] px-3 py-1.5 font-semibold text-[#0B1120] hover:bg-cyan-300"
+                  >
+                    Launch Migration Wizard
+                  </button>
+                </div>
+              </div>
+
+              <div className="space-y-2 border-t border-[#24324E] pt-4">
                 <div className="flex items-center justify-between gap-2">
-                  <span className="font-semibold text-zinc-200">Import Collection / Spec</span>
+                  <span className="font-semibold text-slate-200">Quick Collection / Spec Import</span>
                   <select
                     aria-label="Import format"
                     value={importFormat}
                     onChange={(e) => setImportFormat(e.target.value as ImportFormat)}
-                    className="rounded border border-zinc-700 bg-zinc-900 px-2 py-1"
+                    className="rounded border border-[#24324E] bg-[#0B1120] px-2 py-1"
                   >
+                    <option value="auto">Auto-Detect</option>
                     <option value="postman">Postman v2.1</option>
+                    <option value="postman_environment">Postman Environment</option>
                     <option value="insomnia">Insomnia</option>
                     <option value="bruno">Bruno</option>
                     <option value="openapi">OpenAPI 3.0/3.1</option>
@@ -187,14 +226,14 @@ export function ToolsDrawer() {
                   aria-label="Import payload"
                   value={importText}
                   onChange={(e) => setImportText(e.target.value)}
-                  rows={5}
-                  className="w-full rounded border border-zinc-800 bg-zinc-900 p-2 font-mono text-[11px]"
+                  rows={4}
+                  className="w-full rounded border border-[#24324E] bg-[#0B1120] p-2 font-mono text-[11px]"
                 />
                 <div className="flex items-center justify-between">
                   <button
                     type="button"
                     onClick={() => void runImportCollection(importFormat, importText)}
-                    className="rounded bg-indigo-600 px-3 py-1.5 font-medium text-white hover:bg-indigo-500"
+                    className="rounded bg-[#6366F1] px-3 py-1.5 font-medium text-white hover:bg-indigo-500"
                   >
                     Import into Workspace
                   </button>
@@ -213,11 +252,11 @@ export function ToolsDrawer() {
             <div className="space-y-5">
               <div className="space-y-2">
                 <div className="flex items-center justify-between">
-                  <span className="font-semibold text-zinc-200">OpenAPI 3.0/3.1 Linter</span>
+                  <span className="font-semibold text-slate-200">OpenAPI 3.0/3.1 Linter</span>
                   <button
                     type="button"
                     onClick={() => void runOpenApiLint()}
-                    className="rounded bg-indigo-600 px-3 py-1 font-medium text-white hover:bg-indigo-500"
+                    className="rounded bg-[#22D3EE] px-3 py-1 font-semibold text-[#0B1120] hover:bg-cyan-300"
                   >
                     Lint Spec
                   </button>
@@ -227,7 +266,7 @@ export function ToolsDrawer() {
                   value={openApiSpec}
                   onChange={(e) => setOpenApiSpec(e.target.value)}
                   rows={8}
-                  className="w-full rounded border border-zinc-800 bg-zinc-900 p-2 font-mono text-[11px]"
+                  className="w-full rounded border border-[#24324E] bg-[#0B1120] p-2 font-mono text-[11px]"
                 />
                 {openApiIssues.length > 0 && (
                   <div className="space-y-1">
@@ -250,13 +289,11 @@ export function ToolsDrawer() {
                 )}
               </div>
 
-              <div className="space-y-2 border-t border-zinc-800 pt-4">
+              <div className="space-y-2 border-t border-[#24324E] pt-4">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div>
-                    <div className="font-semibold text-zinc-200">
-                      Embedded Axum Mock Server
-                    </div>
-                    <div className="font-mono text-[11px] text-zinc-400">
+                    <div className="font-semibold text-slate-200">Embedded Axum Mock Server</div>
+                    <div className="font-mono text-[11px] text-slate-400">
                       Status: {mockServer.running ? `RUNNING at ${mockServer.listenAddr}` : "STOPPED"}{" "}
                       | Hits: {mockServer.hitCount}
                     </div>
@@ -267,7 +304,7 @@ export function ToolsDrawer() {
                       aria-label="Mock server port"
                       value={mockPort}
                       onChange={(e) => setMockPort(Number(e.target.value) || 4010)}
-                      className="w-20 rounded border border-zinc-700 bg-zinc-900 px-2 py-1 font-mono"
+                      className="w-20 rounded border border-[#24324E] bg-[#0B1120] px-2 py-1 font-mono"
                     />
                     <button
                       type="button"
@@ -286,10 +323,10 @@ export function ToolsDrawer() {
                   {mockServer.routes.map((route) => (
                     <div
                       key={route.id}
-                      className="flex items-center gap-2 rounded border border-zinc-800 bg-zinc-900/60 p-2 font-mono text-[11px]"
+                      className="flex items-center gap-2 rounded border border-[#24324E] bg-[#131D33]/60 p-2 font-mono text-[11px]"
                     >
-                      <span className="w-12 font-semibold text-indigo-300">{route.method}</span>
-                      <span className="min-w-0 flex-1 truncate text-zinc-200">{route.path}</span>
+                      <span className="w-12 font-semibold text-[#22D3EE]">{route.method}</span>
+                      <span className="min-w-0 flex-1 truncate text-slate-200">{route.path}</span>
                       <span className="text-emerald-400">{route.status}</span>
                       <input
                         type="number"
@@ -304,9 +341,9 @@ export function ToolsDrawer() {
                             ),
                           )
                         }
-                        className="w-16 rounded border border-zinc-800 bg-zinc-950 px-1.5 py-0.5 text-right"
+                        className="w-16 rounded border border-[#24324E] bg-[#0B1120] px-1.5 py-0.5 text-right"
                       />
-                      <span className="text-zinc-500">ms</span>
+                      <span className="text-slate-500">ms</span>
                     </div>
                   ))}
                 </div>
@@ -317,13 +354,13 @@ export function ToolsDrawer() {
           {tab === "git" && (
             <div className="space-y-3">
               <div className="flex items-center justify-between">
-                <div className="font-mono text-zinc-200">
-                  Branch: <span className="text-indigo-400">{gitStatus?.branch ?? "..."}</span>
+                <div className="font-mono text-slate-200">
+                  Branch: <span className="text-[#22D3EE]">{gitStatus?.branch ?? "..."}</span>
                 </div>
                 <button
                   type="button"
                   onClick={() => void refreshGitStatus()}
-                  className="rounded border border-zinc-700 px-2.5 py-1 text-zinc-200 hover:bg-zinc-800"
+                  className="rounded border border-[#24324E] px-2.5 py-1 text-slate-200 hover:bg-[#1E293B]"
                 >
                   Refresh Status
                 </button>
@@ -331,15 +368,15 @@ export function ToolsDrawer() {
               {gitStatus?.files.map((f) => (
                 <div
                   key={f.path}
-                  className="rounded border border-zinc-800 bg-zinc-900/60 p-2.5 font-mono text-[11px]"
+                  className="rounded border border-[#24324E] bg-[#131D33]/60 p-2.5 font-mono text-[11px]"
                 >
                   <div className="mb-1 flex items-center gap-2">
-                    <span className="rounded bg-zinc-800 px-1.5 py-0.5 text-amber-300">
+                    <span className="rounded bg-[#0B1120] px-1.5 py-0.5 text-amber-300">
                       {f.status}
                     </span>
-                    <span className="text-zinc-100">{f.path}</span>
+                    <span className="text-slate-100">{f.path}</span>
                   </div>
-                  <pre className="overflow-auto rounded bg-zinc-950 p-2 text-zinc-300">
+                  <pre className="overflow-auto rounded bg-[#0B1120] p-2 text-slate-300">
                     {f.diffPreview}
                   </pre>
                 </div>

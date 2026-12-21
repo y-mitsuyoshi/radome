@@ -12,9 +12,15 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use clap::{Parser, Subcommand, ValueEnum};
-use radome_compat::{ImportFormat, SnippetLanguage, generate_snippet, import_collection};
+use radome_compat::{
+    ImportFormat, SnippetLanguage, generate_snippet, import_collection, looks_like_secret_key,
+    parse_migration_bundle,
+};
 use radome_core::{
-    EnvironmentFile, EnvironmentStack, RequestSpec, init_workspace_dir, read_yaml, write_yaml_lf,
+    EncryptedVault, EnvironmentFile, EnvironmentStack, KdfParams, RequestSpec, SecretString,
+    TEAM_POLICY_FILENAME, TeamPolicy, VAULT_FILENAME, WORKSPACE_META_DIR, WorkspaceConfig,
+    init_workspace_dir, normalize_posix_rel_path, read_yaml, resolve_workspace_rel_path,
+    write_yaml_lf,
 };
 use radome_mock::{
     LintSeverity, MockServerConfig, lint_openapi, routes_from_openapi, spawn_mock_server,
@@ -44,10 +50,12 @@ struct Cli {
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum CliImportFormat {
+    Auto,
     Curl,
     Insomnia,
     InsomniaV5,
     Postman,
+    PostmanEnv,
     Bruno,
     Openapi,
     Har,
@@ -60,6 +68,73 @@ enum CliSnippetLang {
     Go,
     Ts,
     Python,
+    Swift,
+    Kotlin,
+}
+
+#[derive(Debug, Subcommand)]
+enum VaultSubcommand {
+    /// Initialize a new encrypted `.radome/secrets.vault.enc` vault.
+    Init {
+        #[arg(long, default_value = ".")]
+        workspace: PathBuf,
+        #[arg(long)]
+        passphrase: Option<String>,
+    },
+    /// Encrypt and store a secret key in `.radome/secrets.vault.enc`.
+    Set {
+        key: String,
+        value: String,
+        #[arg(long, default_value = ".")]
+        workspace: PathBuf,
+        #[arg(long)]
+        passphrase: Option<String>,
+    },
+    /// List secret key names stored in `.radome/secrets.vault.enc` (never prints values).
+    List {
+        #[arg(long, default_value = ".")]
+        workspace: PathBuf,
+        #[arg(long)]
+        passphrase: Option<String>,
+    },
+    /// Delete a secret key from `.radome/secrets.vault.enc`.
+    Delete {
+        key: String,
+        #[arg(long, default_value = ".")]
+        workspace: PathBuf,
+        #[arg(long)]
+        passphrase: Option<String>,
+    },
+    /// Rotate the vault passphrase with a fresh Argon2id salt and DEK.
+    Rotate {
+        #[arg(long, default_value = ".")]
+        workspace: PathBuf,
+        #[arg(long)]
+        passphrase: Option<String>,
+        #[arg(long)]
+        new_passphrase: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum BundleSubcommand {
+    /// Export a shareable team bundle JSON (strictly zero plaintext secrets).
+    Export {
+        #[arg(long, default_value = ".")]
+        workspace: PathBuf,
+        #[arg(short, long)]
+        out: PathBuf,
+        #[arg(long, default_value_t = false)]
+        include_encrypted_vault: bool,
+    },
+    /// Import a shareable team bundle JSON into a workspace directory.
+    Import {
+        bundle_file: PathBuf,
+        #[arg(long, default_value = ".")]
+        workspace: PathBuf,
+        #[arg(long, default_value_t = false)]
+        overwrite: bool,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -147,6 +222,28 @@ enum Commands {
         /// Artificial response latency injected in milliseconds.
         #[arg(long, default_value_t = 0)]
         latency_ms: u64,
+    },
+    /// Manage the workspace encrypted vault (`.radome/secrets.vault.enc`).
+    Vault {
+        #[command(subcommand)]
+        action: VaultSubcommand,
+    },
+    /// Export or import a zero-plaintext-secret Team Bundle.
+    Bundle {
+        #[command(subcommand)]
+        action: BundleSubcommand,
+    },
+    /// 1-click migration from Insomnia v4/v5, Postman v2.1/Env, Bruno, `OpenAPI`, HAR, or cURL.
+    Migrate {
+        file: PathBuf,
+        #[arg(long, default_value = ".")]
+        workspace: PathBuf,
+        #[arg(long, value_enum, default_value_t = CliImportFormat::Auto)]
+        format: CliImportFormat,
+        #[arg(long)]
+        target_folder: Option<String>,
+        #[arg(long, default_value_t = false)]
+        dry_run: bool,
     },
 }
 
@@ -456,6 +553,15 @@ async fn run(cli: Cli) -> Result<(), String> {
             host,
             latency_ms,
         } => run_mock(&spec, &host, port, latency_ms).await,
+        Commands::Vault { action } => run_vault(action),
+        Commands::Bundle { action } => run_bundle(action),
+        Commands::Migrate {
+            file,
+            workspace,
+            format,
+            target_folder,
+            dry_run,
+        } => run_migrate(&file, &workspace, format, target_folder.as_deref(), dry_run),
     }
 }
 
@@ -557,11 +663,27 @@ async fn run_collection(
     let mut cases: Vec<CaseReport> = Vec::with_capacity(req_files.len());
 
     for path in &req_files {
-        let parsed = load_request_file(path)?;
+        let file_label = path.display().to_string();
+        let parsed = match load_request_file(path) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                if format == CliOutputFormat::Text {
+                    println!("FAIL [ERR] {file_label}: {err}");
+                }
+                cases.push(CaseReport {
+                    name: file_label.clone(),
+                    file: file_label,
+                    passed: false,
+                    status: None,
+                    duration_ms: 0.0,
+                    failures: vec![err],
+                });
+                continue;
+            }
+        };
         let Some(http) = &parsed.spec.http else {
             continue;
         };
-        let file_label = path.display().to_string();
 
         let expanded_url = match env_stack.render_template(&http.url) {
             Ok(u) => u,
@@ -819,6 +941,14 @@ fn render_junit_xml(cases: &[CaseReport], failed: usize) -> String {
 
 fn run_import(format: CliImportFormat, input: &str, out_dir: &Path) -> Result<(), String> {
     let (compat_fmt, payload) = match format {
+        CliImportFormat::Auto => (
+            ImportFormat::Auto,
+            if Path::new(input).is_file() {
+                fs::read_to_string(input).map_err(|e| e.to_string())?
+            } else {
+                input.to_owned()
+            },
+        ),
         CliImportFormat::Curl => (ImportFormat::Curl, input.to_owned()),
         CliImportFormat::Insomnia => (
             ImportFormat::InsomniaV4,
@@ -830,6 +960,10 @@ fn run_import(format: CliImportFormat, input: &str, out_dir: &Path) -> Result<()
         ),
         CliImportFormat::Postman => (
             ImportFormat::PostmanV21,
+            fs::read_to_string(input).map_err(|e| e.to_string())?,
+        ),
+        CliImportFormat::PostmanEnv => (
+            ImportFormat::PostmanEnvironment,
             fs::read_to_string(input).map_err(|e| e.to_string())?,
         ),
         CliImportFormat::Bruno => (
@@ -880,6 +1014,8 @@ fn run_snippet(lang: CliSnippetLang, req_file: &Path, include_secrets: bool) -> 
         CliSnippetLang::Go => SnippetLanguage::GoNetHttp,
         CliSnippetLang::Ts => SnippetLanguage::TypeScriptFetch,
         CliSnippetLang::Python => SnippetLanguage::PythonHttpx,
+        CliSnippetLang::Swift => SnippetLanguage::Swift,
+        CliSnippetLang::Kotlin => SnippetLanguage::Kotlin,
     };
     let snippet = generate_snippet(&spec, target, !include_secrets).map_err(|e| e.to_string())?;
     println!("{snippet}");
@@ -927,12 +1063,478 @@ async fn run_mock(spec_file: &Path, host: &str, port: u16, latency_ms: u64) -> R
     Ok(())
 }
 
+fn resolve_cli_passphrase(flag: Option<String>) -> Result<SecretString, String> {
+    let raw = flag
+        .or_else(|| std::env::var("RADOME_VAULT_PASSPHRASE").ok())
+        .ok_or_else(|| {
+            "passphrase required (pass --passphrase or set RADOME_VAULT_PASSPHRASE)".to_owned()
+        })?;
+    if raw.trim().is_empty() {
+        return Err("passphrase must not be empty".to_owned());
+    }
+    Ok(SecretString::new(raw))
+}
+
+fn run_vault(action: VaultSubcommand) -> Result<(), String> {
+    match action {
+        VaultSubcommand::Init {
+            workspace,
+            passphrase,
+        } => {
+            let pass = resolve_cli_passphrase(passphrase)?;
+            let vault_path = workspace.join(WORKSPACE_META_DIR).join(VAULT_FILENAME);
+            if vault_path.is_file() {
+                return Err(format!("vault already exists at {}", vault_path.display()));
+            }
+            let vault =
+                EncryptedVault::create(&pass, KdfParams::PRODUCTION).map_err(|e| e.to_string())?;
+            vault.save(&vault_path).map_err(|e| e.to_string())?;
+            println!("Initialized encrypted vault at {}", vault_path.display());
+            Ok(())
+        }
+        VaultSubcommand::Set {
+            key,
+            value,
+            workspace,
+            passphrase,
+        } => {
+            let pass = resolve_cli_passphrase(passphrase)?;
+            let vault_path = workspace.join(WORKSPACE_META_DIR).join(VAULT_FILENAME);
+            let mut vault = if vault_path.is_file() {
+                EncryptedVault::open(&vault_path, &pass).map_err(|e| e.to_string())?
+            } else {
+                EncryptedVault::create(&pass, KdfParams::PRODUCTION).map_err(|e| e.to_string())?
+            };
+            let secret_val = SecretString::new(value);
+            vault
+                .set(key.trim(), &secret_val)
+                .map_err(|e| e.to_string())?;
+            vault.save(&vault_path).map_err(|e| e.to_string())?;
+            println!("Stored secret `{}` in {}", key.trim(), vault_path.display());
+            Ok(())
+        }
+        VaultSubcommand::List {
+            workspace,
+            passphrase,
+        } => {
+            let pass = resolve_cli_passphrase(passphrase)?;
+            let vault_path = workspace.join(WORKSPACE_META_DIR).join(VAULT_FILENAME);
+            let vault = EncryptedVault::open(&vault_path, &pass).map_err(|e| e.to_string())?;
+            let keys = vault.keys();
+            if keys.is_empty() {
+                println!("(vault is empty)");
+            } else {
+                for key in keys {
+                    println!("{key}");
+                }
+            }
+            Ok(())
+        }
+        VaultSubcommand::Delete {
+            key,
+            workspace,
+            passphrase,
+        } => {
+            let pass = resolve_cli_passphrase(passphrase)?;
+            let vault_path = workspace.join(WORKSPACE_META_DIR).join(VAULT_FILENAME);
+            let mut vault = EncryptedVault::open(&vault_path, &pass).map_err(|e| e.to_string())?;
+            if vault.remove(key.trim()) {
+                vault.save(&vault_path).map_err(|e| e.to_string())?;
+                println!("Deleted secret `{}`", key.trim());
+            } else {
+                println!("Secret `{}` was not present", key.trim());
+            }
+            Ok(())
+        }
+        VaultSubcommand::Rotate {
+            workspace,
+            passphrase,
+            new_passphrase,
+        } => {
+            let old_pass = resolve_cli_passphrase(passphrase)?;
+            let new_pass = SecretString::new(new_passphrase);
+            if new_pass.trim().is_empty() {
+                return Err("new passphrase must not be empty".to_owned());
+            }
+            let vault_path = workspace.join(WORKSPACE_META_DIR).join(VAULT_FILENAME);
+            let old_vault =
+                EncryptedVault::open(&vault_path, &old_pass).map_err(|e| e.to_string())?;
+            let mut new_vault = EncryptedVault::create(&new_pass, KdfParams::PRODUCTION)
+                .map_err(|e| e.to_string())?;
+            for key in old_vault.keys() {
+                if let Some(val) = old_vault.get(&key).map_err(|e| e.to_string())? {
+                    new_vault.set(&key, &val).map_err(|e| e.to_string())?;
+                }
+            }
+            new_vault.save(&vault_path).map_err(|e| e.to_string())?;
+            println!(
+                "Rotated vault passphrase ({} secret(s) re-encrypted)",
+                new_vault.keys().len()
+            );
+            Ok(())
+        }
+    }
+}
+
+fn collect_bundle_dir(
+    base: &Path,
+    dir: &Path,
+    out: &mut std::collections::BTreeMap<String, String>,
+) -> Result<(), String> {
+    if !dir.is_dir() {
+        return Ok(());
+    }
+    for entry in fs::read_dir(dir).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let ft = entry.file_type().map_err(|e| e.to_string())?;
+        if ft.is_symlink() {
+            continue;
+        }
+        let path = entry.path();
+        if ft.is_dir() {
+            collect_bundle_dir(base, &path, out)?;
+        } else if ft.is_file()
+            && let Ok(text) = fs::read_to_string(&path)
+        {
+            let rel = path.strip_prefix(base).map_err(|e| e.to_string())?;
+            let posix = normalize_posix_rel_path(rel).map_err(|e| e.to_string())?;
+            out.insert(posix, text);
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_lines)]
+fn run_bundle(action: BundleSubcommand) -> Result<(), String> {
+    match action {
+        BundleSubcommand::Export {
+            workspace,
+            out,
+            include_encrypted_vault,
+        } => {
+            let ws_file = workspace.join(WORKSPACE_META_DIR).join("workspace.yaml");
+            let ws_cfg: WorkspaceConfig = if ws_file.is_file() {
+                read_yaml(&ws_file).map_err(|e| e.to_string())?
+            } else {
+                WorkspaceConfig::new("Radome Workspace")
+            };
+            let policy_path = workspace
+                .join(WORKSPACE_META_DIR)
+                .join(TEAM_POLICY_FILENAME);
+            let team_policy: Option<TeamPolicy> = if policy_path.is_file() {
+                Some(read_yaml(&policy_path).map_err(|e| e.to_string())?)
+            } else {
+                None
+            };
+
+            let mut environments = std::collections::BTreeMap::new();
+            let envs_dir = workspace.join("environments");
+            if envs_dir.is_dir() {
+                for entry in fs::read_dir(&envs_dir).map_err(|e| e.to_string())? {
+                    let entry = entry.map_err(|e| e.to_string())?;
+                    let path = entry.path();
+                    if entry.file_type().is_ok_and(|ft| ft.is_file())
+                        && path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+                            e.eq_ignore_ascii_case("yaml") || e.eq_ignore_ascii_case("yml")
+                        })
+                    {
+                        let mut env_file: EnvironmentFile =
+                            read_yaml(&path).map_err(|e| e.to_string())?;
+                        for (k, v) in &mut env_file.variables {
+                            let safe = v.trim().is_empty()
+                                || v.trim().starts_with("$secret:")
+                                || (v.contains("{{") && v.contains("}}"));
+                            if !safe && looks_like_secret_key(k) {
+                                *v = format!("$secret:{}", k.to_ascii_uppercase());
+                            }
+                        }
+                        if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                            environments.insert(name.to_owned(), env_file);
+                        }
+                    }
+                }
+            }
+
+            let mut collections = std::collections::BTreeMap::new();
+            collect_bundle_dir(
+                &workspace.join("collections"),
+                &workspace.join("collections"),
+                &mut collections,
+            )?;
+            let mut specs = std::collections::BTreeMap::new();
+            collect_bundle_dir(
+                &workspace.join("specs"),
+                &workspace.join("specs"),
+                &mut specs,
+            )?;
+
+            let encrypted_vault_json = if include_encrypted_vault {
+                let vp = workspace.join(WORKSPACE_META_DIR).join(VAULT_FILENAME);
+                if vp.is_file() {
+                    Some(fs::read_to_string(&vp).map_err(|e| e.to_string())?)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            let payload = serde_json::json!({
+                "bundleVersion": 1,
+                "exportedAt": "cli-export",
+                "workspaceName": ws_cfg.name,
+                "aiPolicy": ws_cfg.ai_policy,
+                "teamPolicy": team_policy,
+                "environments": environments,
+                "collections": collections,
+                "specs": specs,
+                "encryptedVaultJson": encrypted_vault_json,
+            });
+            let pretty = serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?;
+            fs::write(&out, format!("{pretty}\n")).map_err(|e| e.to_string())?;
+            println!(
+                "Exported team bundle ({} collection file(s), {} environment(s)) to {}",
+                collections.len(),
+                environments.len(),
+                out.display()
+            );
+            Ok(())
+        }
+        BundleSubcommand::Import {
+            bundle_file,
+            workspace,
+            overwrite,
+        } => {
+            let raw = fs::read_to_string(&bundle_file).map_err(|e| e.to_string())?;
+            let val: serde_json::Value = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+            if val.get("bundleVersion").and_then(serde_json::Value::as_u64) != Some(1) {
+                return Err("unsupported bundleVersion".to_owned());
+            }
+            if !workspace
+                .join(WORKSPACE_META_DIR)
+                .join("workspace.yaml")
+                .is_file()
+            {
+                let name = val
+                    .get("workspaceName")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("Imported Workspace");
+                init_workspace_dir(&workspace, name).map_err(|e| e.to_string())?;
+            }
+            let mut imported = 0usize;
+            if let Some(policy_val) = val.get("teamPolicy").filter(|v| !v.is_null()) {
+                let policy: TeamPolicy =
+                    serde_json::from_value(policy_val.clone()).map_err(|e| e.to_string())?;
+                let p = workspace
+                    .join(WORKSPACE_META_DIR)
+                    .join(TEAM_POLICY_FILENAME);
+                if overwrite || !p.exists() {
+                    write_yaml_lf(&p, &policy).map_err(|e| e.to_string())?;
+                }
+            }
+            if let Some(envs) = val
+                .get("environments")
+                .and_then(serde_json::Value::as_object)
+            {
+                for (name, ev) in envs {
+                    let safe =
+                        normalize_posix_rel_path(Path::new(name)).map_err(|e| e.to_string())?;
+                    let target =
+                        resolve_workspace_rel_path(&workspace, &format!("environments/{safe}"))
+                            .map_err(|e| e.to_string())?;
+                    if overwrite || !target.exists() {
+                        let env_file: EnvironmentFile =
+                            serde_json::from_value(ev.clone()).map_err(|e| e.to_string())?;
+                        write_yaml_lf(&target, &env_file).map_err(|e| e.to_string())?;
+                        imported += 1;
+                    }
+                }
+            }
+            for (section, dir_prefix) in [("collections", "collections"), ("specs", "specs")] {
+                if let Some(map) = val.get(section).and_then(serde_json::Value::as_object) {
+                    for (rel, content) in map {
+                        let Some(text) = content.as_str() else {
+                            continue;
+                        };
+                        let safe =
+                            normalize_posix_rel_path(Path::new(rel)).map_err(|e| e.to_string())?;
+                        let target =
+                            resolve_workspace_rel_path(&workspace, &format!("{dir_prefix}/{safe}"))
+                                .map_err(|e| e.to_string())?;
+                        if overwrite || !target.exists() {
+                            if let Some(parent) = target.parent() {
+                                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                            }
+                            fs::write(&target, text).map_err(|e| e.to_string())?;
+                            imported += 1;
+                        }
+                    }
+                }
+            }
+            if let Some(vault_json) = val
+                .get("encryptedVaultJson")
+                .and_then(serde_json::Value::as_str)
+            {
+                let vp = workspace.join(WORKSPACE_META_DIR).join(VAULT_FILENAME);
+                if overwrite || !vp.exists() {
+                    fs::write(&vp, vault_json).map_err(|e| e.to_string())?;
+                }
+            }
+            println!(
+                "Imported team bundle ({imported} file(s)) into {}",
+                workspace.display()
+            );
+            Ok(())
+        }
+    }
+}
+
+fn slugify_cli_segment(raw: &str) -> String {
+    let mut out = String::new();
+    let mut prev_sep = false;
+    for ch in raw.trim().chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            prev_sep = false;
+        } else if !prev_sep && !out.is_empty() {
+            out.push('_');
+            prev_sep = true;
+        }
+        if out.len() >= 40 {
+            break;
+        }
+    }
+    while out.ends_with('_') {
+        out.pop();
+    }
+    if out.is_empty() {
+        "item".to_owned()
+    } else {
+        out
+    }
+}
+
+fn run_migrate(
+    file: &Path,
+    workspace: &Path,
+    format: CliImportFormat,
+    target_folder: Option<&str>,
+    dry_run: bool,
+) -> Result<(), String> {
+    let raw = fs::read_to_string(file).map_err(|e| format!("{}: {e}", file.display()))?;
+    let compat_fmt = match format {
+        CliImportFormat::Auto => ImportFormat::Auto,
+        CliImportFormat::Curl => ImportFormat::Curl,
+        CliImportFormat::Insomnia => ImportFormat::InsomniaV4,
+        CliImportFormat::InsomniaV5 => ImportFormat::InsomniaV5,
+        CliImportFormat::Postman => ImportFormat::PostmanV21,
+        CliImportFormat::PostmanEnv => ImportFormat::PostmanEnvironment,
+        CliImportFormat::Bruno => ImportFormat::Bruno,
+        CliImportFormat::Openapi => ImportFormat::OpenApi3,
+        CliImportFormat::Har => ImportFormat::Har12,
+    };
+    let bundle = parse_migration_bundle(compat_fmt, &raw).map_err(|e| e.to_string())?;
+
+    println!(
+        "Detected format: {:?} ({} request(s), {} environment(s), {} detected secret(s))",
+        bundle.detected_format,
+        bundle.requests.len(),
+        bundle.environments.len(),
+        bundle.detected_secrets.len()
+    );
+    if !bundle.detected_secrets.is_empty() {
+        let names: Vec<&str> = bundle
+            .detected_secrets
+            .iter()
+            .map(|s| s.key.as_str())
+            .collect();
+        println!(
+            "Detected secret keys (replaced with placeholders): {}",
+            names.join(", ")
+        );
+    }
+    if dry_run {
+        println!("Dry-run complete (no files written).");
+        return Ok(());
+    }
+
+    if !workspace
+        .join(WORKSPACE_META_DIR)
+        .join("workspace.yaml")
+        .is_file()
+    {
+        init_workspace_dir(
+            workspace,
+            bundle
+                .source_name
+                .as_deref()
+                .unwrap_or("Migrated Workspace"),
+        )
+        .map_err(|e| e.to_string())?;
+    }
+
+    for (idx, migrated) in bundle.requests.iter().enumerate() {
+        let mut parts = vec!["collections".to_owned()];
+        if let Some(tf) = target_folder.map(str::trim).filter(|s| !s.is_empty()) {
+            let clean = normalize_posix_rel_path(Path::new(tf)).map_err(|e| e.to_string())?;
+            for seg in clean.split('/').filter(|s| !s.is_empty()) {
+                parts.push(slugify_cli_segment(seg));
+            }
+        }
+        for folder in &migrated.folder_path {
+            parts.push(slugify_cli_segment(folder));
+        }
+        parts.push(format!(
+            "{:02}_{}.req.yaml",
+            idx + 1,
+            slugify_cli_segment(&migrated.spec.name)
+        ));
+        let rel = parts.join("/");
+        let target = resolve_workspace_rel_path(workspace, &rel).map_err(|e| e.to_string())?;
+        write_yaml_lf(&target, &migrated.spec).map_err(|e| e.to_string())?;
+    }
+
+    for env in &bundle.environments {
+        let rel = format!("environments/{}.yaml", slugify_cli_segment(&env.name));
+        let target = resolve_workspace_rel_path(workspace, &rel).map_err(|e| e.to_string())?;
+        write_yaml_lf(&target, env).map_err(|e| e.to_string())?;
+    }
+
+    println!(
+        "Migrated {} request(s) and {} environment(s) into {}",
+        bundle.requests.len(),
+        bundle.environments.len(),
+        workspace.display()
+    );
+    Ok(())
+}
+
 fn xml_escape(input: &str) -> String {
-    input
-        .replace('&', "&amp;")
-        .replace('"', "&quot;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        // XML 1.0 forbids most C0 control characters as well as U+FFFE/U+FFFF;
+        // tab, LF and CR remain valid and are preserved.
+        if matches!(
+            ch,
+            '\u{0}'..='\u{8}'
+                | '\u{B}'
+                | '\u{C}'
+                | '\u{E}'..='\u{1F}'
+                | '\u{FFFE}'
+                | '\u{FFFF}'
+        ) {
+            out.push('\u{FFFD}');
+            continue;
+        }
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '"' => out.push_str("&quot;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            _ => out.push(ch),
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -965,5 +1567,44 @@ mod tests {
         drop(dir_b);
         assert!(!path_a.exists());
         assert!(!path_b.exists());
+    }
+
+    #[test]
+    fn junit_xml_filters_xml_1_0_invalid_control_characters() {
+        let escaped = xml_escape("ok\t\n\r &<>\" \u{0000}\u{0001}\u{001F}\u{FFFE}\u{FFFF} tail");
+        assert!(escaped.contains("ok\t\n\r &amp;&lt;&gt;&quot;"));
+        for invalid in ['\u{0000}', '\u{0001}', '\u{001F}', '\u{FFFE}', '\u{FFFF}'] {
+            assert!(
+                !escaped.contains(invalid),
+                "raw invalid XML char leaked: {invalid:?}"
+            );
+        }
+        assert_eq!(escaped.matches('\u{FFFD}').count(), 5);
+        assert!(escaped.ends_with(" tail"));
+
+        let cases = vec![
+            CaseReport {
+                name: "bad\u{0001}name".to_owned(),
+                file: "01_bad.req.yaml".to_owned(),
+                passed: true,
+                status: Some(200),
+                duration_ms: 12.0,
+                failures: Vec::new(),
+            },
+            CaseReport {
+                name: "nul\u{0000}fail".to_owned(),
+                file: "02_fail.req.yaml".to_owned(),
+                passed: false,
+                status: None,
+                duration_ms: 0.0,
+                failures: vec!["boom\u{0001}\u{0000}".to_owned()],
+            },
+        ];
+        let xml = render_junit_xml(&cases, 1);
+        assert!(!xml.contains('\u{0000}'));
+        assert!(!xml.contains('\u{0001}'));
+        assert!(xml.contains('\u{FFFD}'));
+        assert!(xml.contains("tests=\"2\" failures=\"1\""));
+        assert!(xml.contains("bad\u{FFFD}name"));
     }
 }

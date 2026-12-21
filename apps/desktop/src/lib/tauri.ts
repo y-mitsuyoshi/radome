@@ -4,6 +4,9 @@ import type {
   AiSendArgs,
   AiSendResult,
   CollectionNode,
+  CollectionRunReportDto,
+  CookieEntry,
+  EnvironmentFileDto,
   ExecuteHttpArgs,
   ExecutionSummary,
   GitWorkspaceStatus,
@@ -17,16 +20,27 @@ import type {
   McpToolCallResult,
   McpToolInfo,
   McpTrustStatus,
+  MigrationApplyResult,
+  MigrationPreviewDto,
   MockRouteConfig,
   MockServerState,
+  OAuth2FetchArgs,
+  OAuth2TokenDto,
   OpenApiLintIssue,
+  ResolvedPreviewArgs,
+  ResolvedPreviewDto,
+  SaveWorkspaceRequestSpec,
   ScriptExecutionReport,
   ScriptRunArgs,
   ScrubPreviewArgs,
   ScrubPreviewDto,
   SseEventItem,
+  TeamBundleExportDto,
+  TeamBundleImportResult,
+  TeamPolicyDto,
   TimingBreakdown,
   VaultSecretEntry,
+  VaultStatusDto,
   WorkspaceConfigDto,
   WsMessageItem,
 } from "./types";
@@ -35,6 +49,9 @@ export type {
   AiSendArgs,
   AiSendResult,
   CollectionNode,
+  CollectionRunReportDto,
+  CookieEntry,
+  EnvironmentFileDto,
   ExecuteHttpArgs,
   ExecutionSummary,
   GitWorkspaceStatus,
@@ -48,16 +65,27 @@ export type {
   McpToolCallResult,
   McpToolInfo,
   McpTrustStatus,
+  MigrationApplyResult,
+  MigrationPreviewDto,
   MockRouteConfig,
   MockServerState,
+  OAuth2FetchArgs,
+  OAuth2TokenDto,
   OpenApiLintIssue,
+  ResolvedPreviewArgs,
+  ResolvedPreviewDto,
+  SaveWorkspaceRequestSpec,
   ScriptExecutionReport,
   ScriptRunArgs,
   ScrubPreviewArgs,
   ScrubPreviewDto,
   SseEventItem,
+  TeamBundleExportDto,
+  TeamBundleImportResult,
+  TeamPolicyDto,
   TimingBreakdown,
   VaultSecretEntry,
+  VaultStatusDto,
   WorkspaceConfigDto,
   WsMessageItem,
 };
@@ -384,4 +412,217 @@ export async function sendScrubbedAiPrompt(args: AiSendArgs): Promise<AiSendResu
     return getMockBackend().sendScrubbedAiPrompt(args);
   }
   return invoke<AiSendResult>("send_scrubbed_ai_prompt", { args });
+}
+
+export async function resolveRequestPreview(
+  args: ResolvedPreviewArgs,
+): Promise<ResolvedPreviewDto> {
+  if (import.meta.env.DEV && isDevMockActive()) {
+    return getMockBackend().resolveRequestPreview(args);
+  }
+  return invoke<ResolvedPreviewDto>("resolve_request_preview", {
+    url: args.url,
+    headers: args.headers,
+    envName: args.envName,
+    envOverrides: args.envOverrides,
+  });
+}
+
+export async function oauth2FetchToken(args: OAuth2FetchArgs): Promise<OAuth2TokenDto> {
+  if (import.meta.env.DEV && isDevMockActive()) {
+    return getMockBackend().oauth2FetchToken(args);
+  }
+  return invoke<OAuth2TokenDto>("oauth2_fetch_token", { args });
+}
+
+export async function getVaultStatus(): Promise<VaultStatusDto> {
+  if (import.meta.env.DEV && isDevMockActive()) {
+    return getMockBackend().vaultStatus();
+  }
+  return invoke<VaultStatusDto>("vault_status");
+}
+
+export async function vaultUnlockOrInit(passphrase: string): Promise<VaultStatusDto> {
+  if (import.meta.env.DEV && isDevMockActive()) {
+    return getMockBackend().vaultUnlockOrInit(passphrase);
+  }
+  return invoke<VaultStatusDto>("vault_unlock_or_init", { passphrase });
+}
+
+export async function vaultLock(): Promise<VaultStatusDto> {
+  if (import.meta.env.DEV && isDevMockActive()) {
+    return getMockBackend().vaultLock();
+  }
+  return invoke<VaultStatusDto>("vault_lock");
+}
+
+export async function vaultRotatePassphrase(
+  currentPassphrase: string,
+  newPassphrase: string,
+): Promise<VaultStatusDto> {
+  if (import.meta.env.DEV && isDevMockActive()) {
+    return getMockBackend().vaultRotatePassphrase(currentPassphrase, newPassphrase);
+  }
+  return invoke<VaultStatusDto>("vault_rotate_passphrase", {
+    currentPassphrase,
+    newPassphrase,
+  });
+}
+
+export async function getTeamPolicy(): Promise<TeamPolicyDto> {
+  if (import.meta.env.DEV && isDevMockActive()) {
+    return getMockBackend().getTeamPolicy();
+  }
+  return invoke<TeamPolicyDto>("get_team_policy");
+}
+
+export async function saveTeamPolicy(policy: TeamPolicyDto): Promise<TeamPolicyDto> {
+  if (import.meta.env.DEV && isDevMockActive()) {
+    return getMockBackend().saveTeamPolicy(policy);
+  }
+  return invoke<TeamPolicyDto>("save_team_policy", { policy });
+}
+
+export async function exportTeamBundle(
+  includeEncryptedVault: boolean,
+): Promise<TeamBundleExportDto> {
+  if (import.meta.env.DEV && isDevMockActive()) {
+    return getMockBackend().exportTeamBundle(includeEncryptedVault);
+  }
+  return invoke<TeamBundleExportDto>("export_team_bundle", { includeEncryptedVault });
+}
+
+export async function importTeamBundle(
+  bundleJson: string,
+  overwriteExisting: boolean,
+): Promise<TeamBundleImportResult> {
+  if (import.meta.env.DEV && isDevMockActive()) {
+    return getMockBackend().importTeamBundle(bundleJson, overwriteExisting);
+  }
+  return invoke<TeamBundleImportResult>("import_team_bundle", {
+    bundleJson,
+    overwriteExisting,
+  });
+}
+
+export async function previewMigration(
+  format: ImportFormat,
+  rawContent: string,
+): Promise<MigrationPreviewDto> {
+  if (import.meta.env.DEV && isDevMockActive()) {
+    return getMockBackend().previewMigration(format, rawContent);
+  }
+  return invoke<MigrationPreviewDto>("preview_migration", { format, rawContent });
+}
+
+export async function applyMigration(
+  format: ImportFormat,
+  rawContent: string,
+  storeSecretsInVault: boolean,
+  targetFolder?: string,
+): Promise<MigrationApplyResult> {
+  if (import.meta.env.DEV && isDevMockActive()) {
+    return getMockBackend().applyMigration(format, rawContent, storeSecretsInVault, targetFolder);
+  }
+  return invoke<MigrationApplyResult>("apply_migration", {
+    format,
+    rawContent,
+    storeSecretsInVault,
+    targetFolder: targetFolder ?? null,
+  });
+}
+
+export async function listCookies(): Promise<CookieEntry[]> {
+  if (import.meta.env.DEV && isDevMockActive()) {
+    return getMockBackend().listCookies();
+  }
+  return invoke<CookieEntry[]>("list_cookies");
+}
+
+export async function upsertCookie(cookie: CookieEntry): Promise<CookieEntry> {
+  if (import.meta.env.DEV && isDevMockActive()) {
+    return getMockBackend().upsertCookie(cookie);
+  }
+  return invoke<CookieEntry>("upsert_cookie", { cookie });
+}
+
+export async function deleteCookie(cookie: Pick<CookieEntry, "id" | "domain" | "path" | "name">): Promise<void> {
+  if (import.meta.env.DEV && isDevMockActive()) {
+    return getMockBackend().deleteCookie(cookie);
+  }
+  return invoke<void>("delete_cookie", {
+    domain: cookie.domain,
+    path: cookie.path,
+    name: cookie.name,
+  });
+}
+
+export async function clearCookies(): Promise<void> {
+  if (import.meta.env.DEV && isDevMockActive()) {
+    return getMockBackend().clearCookies();
+  }
+  return invoke<void>("clear_cookies");
+}
+
+export async function listEnvironments(): Promise<EnvironmentFileDto[]> {
+  if (import.meta.env.DEV && isDevMockActive()) {
+    return getMockBackend().listEnvironments();
+  }
+  return invoke<EnvironmentFileDto[]>("list_environments");
+}
+
+export async function saveEnvironment(env: EnvironmentFileDto): Promise<EnvironmentFileDto> {
+  if (import.meta.env.DEV && isDevMockActive()) {
+    return getMockBackend().saveEnvironment(env);
+  }
+  return invoke<EnvironmentFileDto>("save_environment", { env });
+}
+
+export async function deleteEnvironment(name: string): Promise<void> {
+  if (import.meta.env.DEV && isDevMockActive()) {
+    return getMockBackend().deleteEnvironment(name);
+  }
+  return invoke<void>("delete_environment", { name });
+}
+
+export async function saveWorkspaceRequest(
+  relativePath: string,
+  spec: SaveWorkspaceRequestSpec,
+): Promise<CollectionNode> {
+  if (import.meta.env.DEV && isDevMockActive()) {
+    return getMockBackend().saveWorkspaceRequest(relativePath, spec);
+  }
+  return invoke<CollectionNode>("save_workspace_request", { relativePath, spec });
+}
+
+export async function deleteWorkspaceRequest(relativePath: string): Promise<void> {
+  if (import.meta.env.DEV && isDevMockActive()) {
+    return getMockBackend().deleteWorkspaceRequest(relativePath);
+  }
+  return invoke<void>("delete_workspace_request", { relativePath });
+}
+
+export async function createWorkspaceFolder(
+  relativePath: string,
+  name: string,
+): Promise<CollectionNode> {
+  if (import.meta.env.DEV && isDevMockActive()) {
+    return getMockBackend().createWorkspaceFolder(relativePath, name);
+  }
+  return invoke<CollectionNode>("create_workspace_folder", { relativePath, name });
+}
+
+export async function runCollection(
+  folderPath: string,
+  envName: string,
+  stopOnError = false,
+): Promise<CollectionRunReportDto> {
+  if (import.meta.env.DEV && isDevMockActive()) {
+    return getMockBackend().runCollection(folderPath, envName, stopOnError);
+  }
+  return invoke<CollectionRunReportDto>("run_collection", {
+    folderPath,
+    envName,
+    stopOnError,
+  });
 }

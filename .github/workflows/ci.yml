@@ -52,6 +52,8 @@ jobs:
           cache-dependency-path: apps/desktop/pnpm-lock.yaml
       - name: Install dependencies
         run: pnpm -C apps/desktop install --frozen-lockfile
+      - name: Commercial license audit (npm)
+        run: node scripts/check-licenses.mjs
       - name: Typecheck, test, and build
         run: pnpm -C apps/desktop check
 

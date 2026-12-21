@@ -2,7 +2,10 @@ schema_version: 1
 name: base
 variables:
   API_VERSION: v1
+  APP_VERSION: "2.1.0"
   BASE_URL: http://127.0.0.1:4020
+  DEMO_BEARER_TOKEN: "$secret:DEMO_API_KEY"
+  DEVICE_ID: radome-dev-01
   GRAPHQL_URL: http://127.0.0.1:4020/graphql
   GRPC_URL: http://127.0.0.1:4021
   MOCK_URL: http://127.0.0.1:4010

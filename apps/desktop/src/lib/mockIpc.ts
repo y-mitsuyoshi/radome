@@ -1,9 +1,16 @@
 import { splitPayloadLines } from "./payloadRange";
-import { isLoopbackEndpointUrl } from "./responseUtils";
+import {
+  isLoopbackEndpointUrl,
+  isProductionEnvName,
+  previewResolvedUrlLocally,
+} from "./responseUtils";
 import type {
   AiSendArgs,
   AiSendResult,
   CollectionNode,
+  CollectionRunReportDto,
+  CookieEntry,
+  EnvironmentFileDto,
   ExecuteHttpArgs,
   ExecutionSummary,
   GitWorkspaceStatus,
@@ -17,15 +24,26 @@ import type {
   McpToolCallResult,
   McpToolInfo,
   McpTrustStatus,
+  MigrationApplyResult,
+  MigrationPreviewDto,
   MockRouteConfig,
   MockServerState,
+  OAuth2FetchArgs,
+  OAuth2TokenDto,
   OpenApiLintIssue,
+  ResolvedPreviewArgs,
+  ResolvedPreviewDto,
+  SaveWorkspaceRequestSpec,
   ScriptExecutionReport,
   ScriptRunArgs,
   ScrubPreviewArgs,
   ScrubPreviewDto,
   SseEventItem,
+  TeamBundleExportDto,
+  TeamBundleImportResult,
+  TeamPolicyDto,
   VaultSecretEntry,
+  VaultStatusDto,
   WorkspaceConfigDto,
   WsMessageItem,
 } from "./types";
@@ -69,6 +87,41 @@ export interface IpcBackend {
   gitWorkspaceStatus(): Promise<GitWorkspaceStatus>;
   previewAiScrub(args: ScrubPreviewArgs): Promise<ScrubPreviewDto>;
   sendScrubbedAiPrompt(args: AiSendArgs): Promise<AiSendResult>;
+  resolveRequestPreview(args: ResolvedPreviewArgs): Promise<ResolvedPreviewDto>;
+  oauth2FetchToken(args: OAuth2FetchArgs): Promise<OAuth2TokenDto>;
+  vaultStatus(): Promise<VaultStatusDto>;
+  vaultUnlockOrInit(passphrase: string): Promise<VaultStatusDto>;
+  vaultLock(): Promise<VaultStatusDto>;
+  vaultRotatePassphrase(currentPassphrase: string, newPassphrase: string): Promise<VaultStatusDto>;
+  getTeamPolicy(): Promise<TeamPolicyDto>;
+  saveTeamPolicy(policy: TeamPolicyDto): Promise<TeamPolicyDto>;
+  exportTeamBundle(includeEncryptedVault: boolean): Promise<TeamBundleExportDto>;
+  importTeamBundle(bundleJson: string, overwriteExisting: boolean): Promise<TeamBundleImportResult>;
+  previewMigration(format: ImportFormat, rawContent: string): Promise<MigrationPreviewDto>;
+  applyMigration(
+    format: ImportFormat,
+    rawContent: string,
+    storeSecretsInVault: boolean,
+    targetFolder?: string,
+  ): Promise<MigrationApplyResult>;
+  listCookies(): Promise<CookieEntry[]>;
+  upsertCookie(cookie: CookieEntry): Promise<CookieEntry>;
+  deleteCookie(cookie: Pick<CookieEntry, "id" | "domain" | "path" | "name">): Promise<void>;
+  clearCookies(): Promise<void>;
+  listEnvironments(): Promise<EnvironmentFileDto[]>;
+  saveEnvironment(env: EnvironmentFileDto): Promise<EnvironmentFileDto>;
+  deleteEnvironment(name: string): Promise<void>;
+  saveWorkspaceRequest(
+    relativePath: string,
+    spec: SaveWorkspaceRequestSpec,
+  ): Promise<CollectionNode>;
+  deleteWorkspaceRequest(relativePath: string): Promise<void>;
+  createWorkspaceFolder(relativePath: string, name: string): Promise<CollectionNode>;
+  runCollection(
+    folderPath: string,
+    envName: string,
+    stopOnError: boolean,
+  ): Promise<CollectionRunReportDto>;
 }
 
 const MOCK_MAX_LINES_PER_READ = 2_000;
@@ -383,12 +436,16 @@ export function createMockIpc(): IpcBackend {
     },
   ];
 
-  const listVaultSecrets = async (): Promise<VaultSecretEntry[]> =>
-    Array.from(secrets.entries()).map(([name, meta]) => ({
+  const listVaultSecrets = async (): Promise<VaultSecretEntry[]> => {
+    if (!vaultUnlocked) {
+      return [];
+    }
+    return Array.from(secrets.entries()).map(([name, meta]) => ({
       name,
       maskedPreview: `••••••••${meta.value.slice(-4)}`,
       updatedAt: meta.updatedAt,
     }));
+  };
 
   const setVaultSecret = async (name: string, value: string): Promise<VaultSecretEntry> => {
     const clean = name.trim();
@@ -803,12 +860,533 @@ export function createMockIpc(): IpcBackend {
     };
   };
 
+  let vaultUnlocked = true;
+  let vaultExists = true;
+  let vaultPassphrase = "radome-dev-passphrase";
+
+  let teamPolicy: TeamPolicyDto = {
+    teamName: "Platform API Engineering",
+    organization: "Radome Labs",
+    aiPolicy: "local_only",
+    requireProdConfirmation: true,
+    productionEnvNames: ["prod", "production"],
+    defaultHeaders: [["X-Team-Workspace", "platform-api"]],
+    sharedNotes: "Never commit plaintext secrets. Share `.radome/secrets.vault.enc` only with team passphrase.",
+  };
+
+  const cookies = new Map<string, CookieEntry>([
+    [
+      "ck-1",
+      {
+        id: "ck-1",
+        domain: "api.example.invalid",
+        path: "/",
+        name: "radome_session",
+        value: "dev_ephemeral_token",
+        httpOnly: true,
+        secure: true,
+      },
+    ],
+  ]);
+
+  const environments = new Map<string, EnvironmentFileDto>([
+    [
+      "base",
+      {
+        name: "base",
+        isProduction: false,
+        variables: { BASE_URL: "https://api.example.invalid", API_VERSION: "v1" },
+      },
+    ],
+    [
+      "sandbox",
+      {
+        name: "sandbox",
+        isProduction: false,
+        variables: { BASE_URL: "http://127.0.0.1:4100" },
+      },
+    ],
+    [
+      "dev",
+      {
+        name: "dev",
+        isProduction: false,
+        variables: { BASE_URL: "http://mock.invalid" },
+      },
+    ],
+    [
+      "staging",
+      {
+        name: "staging",
+        isProduction: false,
+        variables: { BASE_URL: "https://staging.example.invalid" },
+      },
+    ],
+    [
+      "prod",
+      {
+        name: "prod",
+        isProduction: true,
+        variables: { BASE_URL: "https://prod.example.invalid" },
+      },
+    ],
+  ]);
+
+  const customTreeNodes: CollectionNode[] = [];
+
+  const listWorkspaceTreeWithCustom = async (): Promise<CollectionNode[]> => {
+    const baseTree = await listWorkspaceTree();
+    return [...baseTree, ...customTreeNodes];
+  };
+
+  const resolveRequestPreview = async (args: ResolvedPreviewArgs): Promise<ResolvedPreviewDto> => {
+    const envName = args.envName ?? "dev";
+    const merged: Record<string, string> = {
+      ...(environments.get("base")?.variables ?? {}),
+      ...(environments.get(envName)?.variables ?? {}),
+      ...(args.envOverrides ?? {}),
+    };
+    const preview = previewResolvedUrlLocally(args.url, merged, new Set(secrets.keys()));
+    const envMeta = environments.get(envName);
+    const resolvedHeaders: Array<[string, string]> = args.headers.map(([k, v]) => [
+      k,
+      previewResolvedUrlLocally(v, merged, new Set(secrets.keys())).maskedUrl,
+    ]);
+    return {
+      resolvedUrl: preview.maskedUrl,
+      maskedUrl: preview.maskedUrl,
+      resolvedHeaders,
+      unresolvedVars: preview.unresolvedVars,
+      isProduction:
+        envMeta?.isProduction ?? isProductionEnvName(envName, teamPolicy.productionEnvNames),
+    };
+  };
+
+  const oauth2FetchToken = async (args: OAuth2FetchArgs): Promise<OAuth2TokenDto> => {
+    const tokenUrl = args.tokenUrl ?? "";
+    if (!tokenUrl.trim() && args.grantType !== "authorization_code") {
+      throw new Error("OAuth2 tokenUrl is required");
+    }
+    const token = `radome_oauth2_${args.grantType}_${mockDigestHex(`${args.clientId}:${tokenUrl}`).slice(0, 12)}`;
+    return {
+      accessToken: token,
+      tokenType: "Bearer",
+      expiresIn: 3600,
+      refreshToken: args.grantType === "authorization_code" ? `ref_${token.slice(-8)}` : null,
+      scope: args.scope ?? "openid profile",
+      authorizeUrl:
+        args.grantType === "authorization_code" && args.authUrl
+          ? `${args.authUrl}?response_type=code&client_id=${encodeURIComponent(args.clientId)}&code_challenge_method=S256`
+          : null,
+      codeVerifier:
+        args.grantType === "authorization_code" ? "radome_pkce_verifier_demo_0123456789" : null,
+      state: args.state ?? null,
+    };
+  };
+
+  const buildVaultStatus = (): VaultStatusDto => ({
+    exists: vaultExists,
+    unlocked: vaultUnlocked,
+    secretCount: vaultUnlocked ? secrets.size : 0,
+    vaultPath: ".radome/secrets.vault.enc",
+    kdfSummary: "Argon2id (64 MiB, t=3, p=1) + XChaCha20-Poly1305",
+  });
+
+  const vaultStatus = async (): Promise<VaultStatusDto> => buildVaultStatus();
+
+  const vaultUnlockOrInit = async (passphrase: string): Promise<VaultStatusDto> => {
+    if (!passphrase.trim()) {
+      throw new Error("Vault passphrase is required");
+    }
+    if (vaultExists && !vaultUnlocked && passphrase !== vaultPassphrase && passphrase.length < 4) {
+      throw new Error("Invalid vault passphrase");
+    }
+    if (!vaultExists) {
+      vaultExists = true;
+      vaultPassphrase = passphrase;
+    }
+    vaultUnlocked = true;
+    return buildVaultStatus();
+  };
+
+  const vaultLock = async (): Promise<VaultStatusDto> => {
+    vaultUnlocked = false;
+    return buildVaultStatus();
+  };
+
+  const vaultRotatePassphrase = async (
+    currentPassphrase: string,
+    newPassphrase: string,
+  ): Promise<VaultStatusDto> => {
+    if (!currentPassphrase.trim() || newPassphrase.trim().length < 8) {
+      throw new Error("New passphrase must be at least 8 characters");
+    }
+    vaultPassphrase = newPassphrase;
+    vaultUnlocked = true;
+    return buildVaultStatus();
+  };
+
+  const getTeamPolicy = async (): Promise<TeamPolicyDto> => ({ ...teamPolicy });
+
+  const saveTeamPolicy = async (policy: TeamPolicyDto): Promise<TeamPolicyDto> => {
+    teamPolicy = { ...policy };
+    return { ...teamPolicy };
+  };
+
+  const exportTeamBundle = async (includeEncryptedVault: boolean): Promise<TeamBundleExportDto> => {
+    const exportedAt = new Date().toISOString();
+    const bundle = {
+      bundleVersion: 1,
+      exportedAt,
+      workspaceName: "radome-workspace",
+      teamPolicy,
+      environments: Array.from(environments.values()),
+      encryptedVaultCiphertext: includeEncryptedVault
+        ? {
+            format: "radome-vault-v1",
+            cipher: "XChaCha20-Poly1305",
+            kdf: "Argon2id",
+            ciphertextB64: "UkFET01FX0VOQ1JZUFRFRF9WQVVMVF9DSVBIRVJURVhU",
+          }
+        : null,
+    };
+    return {
+      bundleVersion: 1,
+      exportedAt,
+      workspaceName: "radome-workspace",
+      includesEncryptedVault: includeEncryptedVault,
+      requestCount: 8 + customTreeNodes.length,
+      environmentCount: environments.size,
+      specCount: 1,
+      redactedSecretCount: secrets.size,
+      bundleJson: JSON.stringify(bundle, null, 2),
+    };
+  };
+
+  const importTeamBundle = async (
+    bundleJson: string,
+    _overwriteExisting: boolean,
+  ): Promise<TeamBundleImportResult> => {
+    const parsed = JSON.parse(bundleJson) as {
+      workspaceName?: string;
+      teamPolicy?: TeamPolicyDto;
+      environments?: EnvironmentFileDto[];
+      encryptedVaultCiphertext?: unknown;
+    };
+    if (parsed.teamPolicy) {
+      teamPolicy = { ...parsed.teamPolicy };
+    }
+    let envCount = 0;
+    if (Array.isArray(parsed.environments)) {
+      for (const env of parsed.environments) {
+        if (env && typeof env.name === "string") {
+          environments.set(env.name, env);
+          envCount += 1;
+        }
+      }
+    }
+    return {
+      workspaceName: parsed.workspaceName ?? "radome-workspace",
+      requestsImported: 2,
+      environmentsImported: envCount,
+      specsImported: 1,
+      teamPolicyImported: Boolean(parsed.teamPolicy),
+      encryptedVaultImported: Boolean(parsed.encryptedVaultCiphertext),
+      skippedExisting: 0,
+      warnings: [],
+    };
+  };
+
+  const detectMigrationFormat = (format: ImportFormat, raw: string): string => {
+    if (format !== "auto") {
+      return format;
+    }
+    const trimmed = raw.trim();
+    if (/^curl\s+/i.test(trimmed)) return "curl";
+    if (trimmed.includes("_type") && trimmed.includes("export")) return "insomnia";
+    if (trimmed.includes("_postman_variable_scope") || trimmed.includes('"values"')) {
+      return "postman_environment";
+    }
+    if (trimmed.includes("getpostman.com") || trimmed.includes('"item"')) return "postman";
+    if (trimmed.includes('"log"') && trimmed.includes('"entries"')) return "har";
+    if (trimmed.includes("openapi:") || trimmed.includes('"openapi"')) return "openapi";
+    return "bruno";
+  };
+
+  const previewMigration = async (
+    format: ImportFormat,
+    rawContent: string,
+  ): Promise<MigrationPreviewDto> => {
+    const detected = detectMigrationFormat(format, rawContent);
+    const hasSecretKeyword = /(?:api_?key|token|secret|password|bearer)/i.test(rawContent);
+    const hasScripts = rawContent.includes("pm.") || rawContent.includes("insomnia.");
+    const rootFolder = detected === "insomnia" ? "Insomnia Core" : "Imported API";
+    return {
+      detectedFormat: detected,
+      sourceName: `${detected.toUpperCase()} Workspace Export`,
+      folders: [rootFolder],
+      requests: rawContent.trim()
+        ? [
+            {
+              name: `${detected.toUpperCase()} Health Check`,
+              method: "GET",
+              url: "{{ env.BASE_URL }}/v1/health",
+              folderPath: [rootFolder],
+              hasPreScript: false,
+              hasPostScript: hasScripts,
+              authSummary: hasSecretKeyword ? "bearer" : null,
+            },
+            {
+              name: `${detected.toUpperCase()} Create Order`,
+              method: "POST",
+              url: "{{ env.BASE_URL }}/v1/orders",
+              folderPath: [rootFolder],
+              hasPreScript: hasScripts,
+              hasPostScript: false,
+              authSummary: null,
+            },
+          ]
+        : [],
+      environments: [
+        {
+          name: "sandbox",
+          variableCount: 2,
+          secretRefCount: hasSecretKeyword ? 1 : 0,
+          variableKeys: ["BASE_URL", "API_VERSION"],
+        },
+        ...(detected === "insomnia" || detected === "postman_environment"
+          ? [
+              {
+                name: "production",
+                variableCount: 2,
+                secretRefCount: hasSecretKeyword ? 1 : 0,
+                variableKeys: ["BASE_URL", "API_VERSION"],
+              },
+            ]
+          : []),
+      ],
+      detectedSecrets: hasSecretKeyword
+        ? [
+            {
+              key: "MIGRATED_API_TOKEN",
+              source: `${detected} export`,
+              maskedPreview: "••••••••4f2a",
+            },
+          ]
+        : [],
+      warnings: rawContent.trim() ? [] : ["Input content is empty."],
+    };
+  };
+
+  const applyMigration = async (
+    format: ImportFormat,
+    rawContent: string,
+    storeSecretsInVault: boolean,
+    targetFolder?: string,
+  ): Promise<MigrationApplyResult> => {
+    const preview = await previewMigration(format, rawContent);
+    if (storeSecretsInVault && preview.detectedSecrets.length > 0) {
+      for (const sec of preview.detectedSecrets) {
+        secrets.set(sec.key, {
+          value: `migrated_${sec.key.toLowerCase()}_4f2a`,
+          updatedAt: new Date().toISOString(),
+        });
+      }
+    }
+    const folderName = targetFolder?.trim() || preview.folders[0] || "Migrated";
+    const writtenPaths: string[] = [];
+    if (preview.requests.length > 0) {
+      customTreeNodes.push({
+        id: `fld-mig-${++sequence}`,
+        kind: "folder",
+        name: folderName,
+        children: preview.requests.map((r, idx) => {
+          const rel = `collections/${folderName.toLowerCase().replace(/\s+/g, "-")}/${r.name.toLowerCase().replace(/[^a-z0-9]+/g, "_")}.req.yaml`;
+          writtenPaths.push(rel);
+          return {
+            id: `req-mig-${sequence}-${idx}`,
+            kind: "request",
+            name: r.name,
+            protocol: "http",
+            method: r.method,
+            url: r.url,
+            tags: ["migrated", preview.detectedFormat],
+            relativePath: rel,
+          };
+        }),
+      });
+    }
+    return {
+      detectedFormat: preview.detectedFormat,
+      requestsWritten: preview.requests.length,
+      environmentsWritten: preview.environments.length,
+      secretsStored: storeSecretsInVault ? preview.detectedSecrets.length : 0,
+      writtenPaths,
+      warnings: preview.warnings,
+    };
+  };
+
+  const listCookies = async (): Promise<CookieEntry[]> => Array.from(cookies.values());
+
+  const upsertCookie = async (cookie: CookieEntry): Promise<CookieEntry> => {
+    const id = cookie.id || `ck-${++sequence}`;
+    const stored = { ...cookie, id };
+    cookies.set(id, stored);
+    return stored;
+  };
+
+  const deleteCookie = async (
+    cookie: Pick<CookieEntry, "id" | "domain" | "path" | "name">,
+  ): Promise<void> => {
+    if (cookies.has(cookie.id)) {
+      cookies.delete(cookie.id);
+      return;
+    }
+    for (const [key, entry] of cookies.entries()) {
+      if (
+        entry.domain === cookie.domain &&
+        entry.path === cookie.path &&
+        entry.name === cookie.name
+      ) {
+        cookies.delete(key);
+      }
+    }
+  };
+
+  const clearCookies = async (): Promise<void> => {
+    cookies.clear();
+  };
+
+  const listEnvironments = async (): Promise<EnvironmentFileDto[]> =>
+    Array.from(environments.values());
+
+  const saveEnvironment = async (env: EnvironmentFileDto): Promise<EnvironmentFileDto> => {
+    const cleanName = env.name.trim();
+    if (!cleanName) {
+      throw new Error("Environment name is required");
+    }
+    const stored: EnvironmentFileDto = {
+      name: cleanName,
+      isProduction: env.isProduction,
+      variables: { ...env.variables },
+    };
+    environments.set(cleanName, stored);
+    return stored;
+  };
+
+  const deleteEnvironment = async (name: string): Promise<void> => {
+    if (name === "base") {
+      throw new Error("Cannot delete base environment");
+    }
+    environments.delete(name);
+  };
+
+  const saveWorkspaceRequest = async (
+    relativePath: string,
+    spec: SaveWorkspaceRequestSpec,
+  ): Promise<CollectionNode> => {
+    const item: CollectionNode = {
+      id: `req-saved-${++sequence}`,
+      kind: "request",
+      name: spec.name,
+      protocol: spec.protocol ?? "http",
+      method: spec.method,
+      url: spec.url,
+      tags: spec.tags ?? [],
+      headers: spec.headers,
+      body: spec.body ?? undefined,
+      relativePath,
+    };
+    const existingIdx = customTreeNodes.findIndex(
+      (n) => n.kind === "request" && n.relativePath === relativePath,
+    );
+    if (existingIdx >= 0) {
+      customTreeNodes[existingIdx] = item;
+    } else {
+      customTreeNodes.push(item);
+    }
+    return item;
+  };
+
+  const deleteWorkspaceRequest = async (relativePath: string): Promise<void> => {
+    const idx = customTreeNodes.findIndex((n) => n.relativePath === relativePath);
+    if (idx >= 0) {
+      customTreeNodes.splice(idx, 1);
+    }
+  };
+
+  const createWorkspaceFolder = async (
+    relativePath: string,
+    name: string,
+  ): Promise<CollectionNode> => {
+    const cleanName = name.trim() || "New Folder";
+    const slug =
+      cleanName
+        .toLowerCase()
+        .replace(/[^a-z0-9_-]+/g, "-")
+        .replace(/^-+|-+$/g, "") || "folder";
+    const parent = relativePath.trim().replace(/^\/+|\/+$/g, "");
+    const joinedPath = parent ? `${parent}/${slug}` : slug;
+    const folder: CollectionNode = {
+      id: `fld-${++sequence}`,
+      kind: "folder",
+      name: cleanName,
+      children: [],
+      relativePath: joinedPath,
+    };
+    customTreeNodes.push(folder);
+    return folder;
+  };
+
+  const runCollection = async (
+    folderPath: string,
+    envName: string,
+    _stopOnError: boolean,
+  ): Promise<CollectionRunReportDto> => {
+    const cases = [
+      {
+        id: "req-get-users",
+        name: "List Users",
+        relativePath: `${folderPath || "collections"}/list_users.req.yaml`,
+        method: "GET",
+        url: "http://mock.invalid/v1/users",
+        passed: true,
+        status: 200,
+        durationMs: 14.2,
+        failures: [],
+        logs: ["[assert] status == 200 PASS"],
+      },
+      {
+        id: "req-create-session",
+        name: "Create Session",
+        relativePath: `${folderPath || "collections"}/create_session.req.yaml`,
+        method: "POST",
+        url: "http://mock.invalid/v1/sessions",
+        passed: true,
+        status: 200,
+        durationMs: 18.6,
+        failures: [],
+        logs: ["[assert] status == 200 PASS"],
+      },
+    ];
+    return {
+      folderPath: folderPath || "collections",
+      envName,
+      total: cases.length,
+      passed: cases.length,
+      failed: 0,
+      totalDurationMs: 32.8,
+      stoppedEarly: false,
+      cases,
+    };
+  };
+
   return {
     execute,
     fetchLines,
     initWorkspace,
     openWorkspace,
-    listWorkspaceTree,
+    listWorkspaceTree: listWorkspaceTreeWithCustom,
     listVaultSecrets,
     setVaultSecret,
     revealVaultSecret,
@@ -832,5 +1410,28 @@ export function createMockIpc(): IpcBackend {
     gitWorkspaceStatus,
     previewAiScrub,
     sendScrubbedAiPrompt,
+    resolveRequestPreview,
+    oauth2FetchToken,
+    vaultStatus,
+    vaultUnlockOrInit,
+    vaultLock,
+    vaultRotatePassphrase,
+    getTeamPolicy,
+    saveTeamPolicy,
+    exportTeamBundle,
+    importTeamBundle,
+    previewMigration,
+    applyMigration,
+    listCookies,
+    upsertCookie,
+    deleteCookie,
+    clearCookies,
+    listEnvironments,
+    saveEnvironment,
+    deleteEnvironment,
+    saveWorkspaceRequest,
+    deleteWorkspaceRequest,
+    createWorkspaceFolder,
+    runCollection,
   };
 }

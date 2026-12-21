@@ -7,7 +7,7 @@ import {
   selectPagesToRetain,
   splitPayloadLines,
 } from "../lib/payloadRange";
-import { tryPrettyJson } from "../lib/responseUtils";
+import { getResponseContentType, tryPrettyResponseBody } from "../lib/responseUtils";
 import { fetchPayloadLines, type ExecutionSummary } from "../lib/tauri";
 
 interface VirtualizedResponseViewerProps {
@@ -68,9 +68,12 @@ export function VirtualizedResponseViewer({
     if (summary.isSpilled || summary.previewText === null) {
       return null;
     }
-    const text = prettyPrint ? tryPrettyJson(summary.previewText) : summary.previewText;
+    const contentType = getResponseContentType(summary.headers);
+    const text = prettyPrint
+      ? tryPrettyResponseBody(summary.previewText, contentType)
+      : summary.previewText;
     return splitPayloadLines(text);
-  }, [summary.executionId, summary.isSpilled, summary.previewText, prettyPrint]);
+  }, [summary.executionId, summary.isSpilled, summary.previewText, summary.headers, prettyPrint]);
 
   const effectiveTotalLines = inlineLines !== null ? inlineLines.length : summary.totalLines;
 
@@ -169,7 +172,7 @@ export function VirtualizedResponseViewer({
   const alertPages = new Set<number>();
 
   return (
-    <div className="flex h-full w-full flex-col overflow-hidden rounded border border-zinc-800 bg-zinc-950">
+    <div className="radome-surface-canvas flex h-full w-full flex-col overflow-hidden rounded border border-[#24324E] bg-[#0B1120]">
       <div
         ref={scrollRef}
         className="min-h-0 flex-1 overflow-auto font-mono text-xs"

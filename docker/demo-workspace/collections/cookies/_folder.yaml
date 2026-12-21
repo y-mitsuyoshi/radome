@@ -1,0 +1,7 @@
+schema_version: 1
+name: Cookie Jar Round-Trip
+sort_order: 6
+headers:
+  - name: X-Radome-Demo
+    value: cookie-jar-suite
+    enabled: true

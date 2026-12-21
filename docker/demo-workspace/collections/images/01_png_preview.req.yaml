@@ -1,0 +1,22 @@
+schema_version: 1
+id: req_01JDEMOIMG0000000000000001
+name: PNG Preview (8x8 Radome Cyan)
+protocol: http
+sort_order: 1
+tags:
+  - images
+  - png
+  - preview
+http:
+  method: GET
+  url: http://sandbox:4020/image/png
+  headers:
+    - name: Accept
+      value: image/png
+      enabled: true
+assertions:
+  - target: status_eq
+    expected: 200
+  - target: header_eq
+    name: content-type
+    expected: image/png

@@ -16,8 +16,10 @@ pub mod cookies;
 pub mod template;
 pub mod workspace;
 
+pub use radome_crypto::{EncryptedVault, KdfParams, SecretString};
 pub use template::{
-    TemplateContext, extract_chain_dependencies, extract_request_chain_dependencies,
+    TemplateContext, TemplatePreview, extract_chain_dependencies,
+    extract_request_chain_dependencies,
 };
 pub use workspace::{
     FOLDER_META_FILENAME, FolderAuthConfig, FolderSpec, LoadedWorkspaceRequest,
@@ -26,6 +28,12 @@ pub use workspace::{
 
 /// Directory name inside a Git-tracked workspace storing Radome metadata.
 pub const WORKSPACE_META_DIR: &str = ".radome";
+
+/// Filename for workspace team sharing policy inside `.radome/`.
+pub const TEAM_POLICY_FILENAME: &str = "team-policy.yaml";
+
+/// Filename for the envelope-encrypted workspace vault inside `.radome/`.
+pub const VAULT_FILENAME: &str = "secrets.vault.enc";
 
 /// Current schema version for Radome YAML files.
 pub const SCHEMA_VERSION: u32 = 1;
@@ -112,6 +120,50 @@ const fn default_true() -> bool {
     true
 }
 
+const fn default_schema_version() -> u32 {
+    SCHEMA_VERSION
+}
+
+fn default_prod_env_names() -> Vec<String> {
+    vec!["production".to_owned(), "prod".to_owned()]
+}
+
+/// Team/Company workspace sharing policy stored at `.radome/team-policy.yaml`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TeamPolicy {
+    #[serde(default = "default_schema_version")]
+    pub schema_version: u32,
+    #[serde(default)]
+    pub team_name: String,
+    #[serde(default)]
+    pub organization: String,
+    #[serde(default)]
+    pub ai_policy: WorkspaceAiPolicy,
+    #[serde(default = "default_true")]
+    pub require_prod_confirmation: bool,
+    #[serde(default = "default_prod_env_names")]
+    pub production_env_names: Vec<String>,
+    #[serde(default)]
+    pub default_headers: Vec<HeaderItem>,
+    #[serde(default)]
+    pub shared_notes: String,
+}
+
+impl Default for TeamPolicy {
+    fn default() -> Self {
+        Self {
+            schema_version: SCHEMA_VERSION,
+            team_name: String::new(),
+            organization: String::new(),
+            ai_policy: WorkspaceAiPolicy::Disabled,
+            require_prod_confirmation: true,
+            production_env_names: default_prod_env_names(),
+            default_headers: Vec::new(),
+            shared_notes: String::new(),
+        }
+    }
+}
+
 /// HTTP-specific request configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HttpSpec {
@@ -167,6 +219,8 @@ pub struct EnvironmentFile {
     pub schema_version: u32,
     pub name: String,
     #[serde(default)]
+    pub is_production: bool,
+    #[serde(default)]
     pub variables: BTreeMap<String, String>,
 }
 
@@ -175,6 +229,7 @@ impl EnvironmentFile {
         Self {
             schema_version: SCHEMA_VERSION,
             name: name.into(),
+            is_production: false,
             variables: BTreeMap::new(),
         }
     }
@@ -295,6 +350,28 @@ pub fn normalize_posix_rel_path(path: &Path) -> Result<String, CoreError> {
         }
     }
     Ok(parts.join("/"))
+}
+
+/// Validates and joins a workspace-relative path against `workspace_root`, rejecting
+/// absolute paths, parent traversals (`..`), and empty paths.
+pub fn resolve_workspace_rel_path(workspace_root: &Path, rel: &str) -> Result<PathBuf, CoreError> {
+    let trimmed = rel.trim();
+    if trimmed.is_empty() {
+        return Err(CoreError::InvalidPath(
+            "relative path must not be empty".to_owned(),
+        ));
+    }
+    let normalized = normalize_posix_rel_path(Path::new(trimmed))?;
+    if normalized.is_empty() {
+        return Err(CoreError::InvalidPath(
+            "relative path resolves to workspace root".to_owned(),
+        ));
+    }
+    let mut joined = workspace_root.to_path_buf();
+    for segment in normalized.split('/') {
+        joined.push(segment);
+    }
+    Ok(joined)
 }
 
 fn has_windows_prefix_syntax(segment: &str) -> bool {

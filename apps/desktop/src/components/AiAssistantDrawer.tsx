@@ -103,14 +103,14 @@ export function AiAssistantDrawer() {
       role="dialog"
       aria-modal="true"
       aria-label="BYOK AI Assistant"
-      className="fixed inset-0 z-40 flex justify-end bg-black/60"
+      className="fixed inset-0 z-40 flex justify-end bg-[#0B1120]/70 backdrop-blur-xs"
       onClick={() => setAiDrawerOpen(false)}
     >
       <div
-        className="flex h-full w-full max-w-2xl flex-col border-l border-zinc-800 bg-zinc-950 shadow-2xl"
+        className="flex h-full w-full max-w-2xl flex-col border-l border-[#24324E] bg-[#0F172A] text-slate-100 shadow-2xl"
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="flex items-center justify-between border-b border-zinc-800 px-4 py-3">
+        <div className="flex items-center justify-between border-b border-[#24324E] bg-[#131D33] px-4 py-3">
           <div>
             <h2 className="text-sm font-semibold text-zinc-100">
               BYOK AI Assistant (Rust-Core SecretScrubber Gate)

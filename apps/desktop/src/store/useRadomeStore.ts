@@ -1,10 +1,24 @@
 import { create } from "zustand";
-import { executeHttpRequest } from "../lib/tauri";
+import * as tauriApi from "../lib/tauri";
 import {
   applyQueryParamsToUrl,
+  buildQuickJsScriptContextJson,
+  createQueryParamId,
   evaluateAssertions,
+  evaluateJsonPath,
+  parseCurlCommand,
   syncQueryParamsFromUrl,
 } from "../lib/responseUtils";
+
+function getOptionalTauriFn<K extends keyof typeof tauriApi>(key: K): (typeof tauriApi)[K] | null {
+  try {
+    const fn = tauriApi[key];
+    return typeof fn === "function" ? fn : null;
+  } catch {
+    return null;
+  }
+}
+import { useWorkspaceStore } from "./useWorkspaceStore";
 import type {
   AssertionResult,
   AssertionRule,
@@ -16,6 +30,7 @@ import type {
   ExecutionHistoryEntry,
   ExecutionSummary,
   KeyValueRow,
+  MultipartFieldDto,
   ProtocolKind,
   ProxyConfig,
   ScriptExecutionReport,
@@ -27,6 +42,40 @@ export interface HeaderRow {
   name: string;
   value: string;
   enabled: boolean;
+}
+
+export interface RequestTab {
+  id: string;
+  title: string;
+  relativePath: string | null;
+  dirty: boolean;
+  protocol: ProtocolKind;
+  method: string;
+  url: string;
+  queryParams: KeyValueRow[];
+  headers: HeaderRow[];
+  body: string;
+  bodyMode: BodyMode;
+  formRows: KeyValueRow[];
+  binaryFileName: string;
+  binaryDataBase64: string | null;
+  binaryContentType: string;
+  binaryPreviewDataUrl: string | null;
+  auth: AuthConfig;
+  tls: TlsConfig;
+  proxy: ProxyConfig;
+  assertions: AssertionRule[];
+  chainRules: ChainExtractionRule[];
+  preScript: string;
+  postScript: string;
+  response: ExecutionSummary | null;
+  assertionResults: AssertionResult[];
+}
+
+export interface PendingProdConfirmation {
+  envName: string;
+  method: string;
+  url: string;
 }
 
 const DEFAULT_AUTH: AuthConfig = { type: "none" };
@@ -42,7 +91,31 @@ const DEFAULT_PROXY: ProxyConfig = {
   noProxy: "localhost,127.0.0.1",
 };
 
+const DEFAULT_PRE_SCRIPT =
+  '// QuickJS sandbox (32 MiB / 3000 ms) — no fs/shell/env\n// radome.env.set("TRACE_ID", "trc_01");\n';
+const DEFAULT_POST_SCRIPT =
+  '// Post-response script runs after receiving response\n// radome.assert(response.status < 400, "Expected 2xx/3xx");\n';
+
+const MUTATING_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
+
+function hasExecutableScriptCode(script: string): boolean {
+  const stripped = script
+    .replace(/\/\*[\s\S]*?\*\//g, "")
+    .split("\n")
+    .map((line) => line.replace(/\/\/.*$/, "").trim())
+    .filter((line) => line.length > 0);
+  return stripped.length > 0;
+}
+
 interface RadomeState {
+  // Multi-tab state
+  tabs: RequestTab[];
+  activeTabId: string;
+  activeRequestTitle: string;
+  activeRelativePath: string | null;
+  activeTabDirty: boolean;
+
+  // Active request state (mirrors active tab for seamless access)
   protocol: ProtocolKind;
   method: string;
   url: string;
@@ -52,10 +125,14 @@ interface RadomeState {
   bodyMode: BodyMode;
   formRows: KeyValueRow[];
   binaryFileName: string;
+  binaryDataBase64: string | null;
+  binaryContentType: string;
+  binaryPreviewDataUrl: string | null;
   auth: AuthConfig;
   tls: TlsConfig;
   proxy: ProxyConfig;
   cookies: CookieEntry[];
+  useCookieJar: boolean;
   assertions: AssertionRule[];
   assertionResults: AssertionResult[];
   chainRules: ChainExtractionRule[];
@@ -64,31 +141,64 @@ interface RadomeState {
   scriptReports: ScriptExecutionReport[];
   isSending: boolean;
   error: string | null;
+  toastMessage: string | null;
+  pendingProdConfirm: PendingProdConfirmation | null;
   response: ExecutionSummary | null;
   history: ExecutionHistoryEntry[];
   diffBaselineId: string | null;
 
+  // Tab actions
+  openNewTab: (initial?: Partial<RequestTab>) => string;
+  switchTab: (tabId: string) => void;
+  closeTab: (tabId: string) => void;
+  markActiveTabClean: (relativePath?: string | null, title?: string) => void;
+  renameActiveTab: (title: string) => void;
+
+  // Request setters
   setProtocol: (protocol: ProtocolKind) => void;
   setMethod: (method: string) => void;
   setUrl: (url: string) => void;
   setBody: (body: string) => void;
   setBodyMode: (mode: BodyMode) => void;
   setBinaryFileName: (name: string) => void;
+  setBinaryUpload: (payload: {
+    fileName: string;
+    dataBase64: string;
+    contentType: string;
+    previewDataUrl?: string | null;
+  }) => void;
+  clearBinaryUpload: () => void;
+  setBinaryContentType: (contentType: string) => void;
   setAuth: (patch: Partial<AuthConfig>) => void;
   setTls: (patch: Partial<TlsConfig>) => void;
   setProxy: (patch: Partial<ProxyConfig>) => void;
+  setUseCookieJar: (enabled: boolean) => void;
+  setToastMessage: (msg: string | null) => void;
+
+  // Presets & cURL paste
+  applyHeaderPreset: (presetHeaders: Array<[string, string]>) => void;
+  importFromCurlPaste: (rawText: string) => boolean;
+
+  // Tables
   addQueryParam: () => void;
   updateQueryParam: (id: string, patch: Partial<Omit<KeyValueRow, "id">>) => void;
   removeQueryParam: (id: string) => void;
   addHeader: () => void;
   updateHeader: (id: string, patch: Partial<Omit<HeaderRow, "id">>) => void;
   removeHeader: (id: string) => void;
-  addFormRow: () => void;
+  addFormRow: (kind?: "text" | "file") => void;
   updateFormRow: (id: string, patch: Partial<Omit<KeyValueRow, "id">>) => void;
   removeFormRow: (id: string) => void;
+
+  // Cookies
+  refreshCookies: () => Promise<void>;
   addCookie: () => void;
   updateCookie: (id: string, patch: Partial<Omit<CookieEntry, "id">>) => void;
   removeCookie: (id: string) => void;
+  persistCookie: (id: string) => Promise<void>;
+  clearAllCookies: () => Promise<void>;
+
+  // Assertions & chaining
   addAssertion: () => void;
   updateAssertion: (id: string, patch: Partial<Omit<AssertionRule, "id">>) => void;
   removeAssertion: (id: string) => void;
@@ -98,21 +208,33 @@ interface RadomeState {
   setPreScript: (code: string) => void;
   setPostScript: (code: string) => void;
   addScriptReport: (report: ScriptExecutionReport) => void;
-  setResponseFromProtocol: (summary: ExecutionSummary, protocol: ProtocolKind, methodLabel: string) => void;
+
+  // Execution & history
+  setResponseFromProtocol: (
+    summary: ExecutionSummary,
+    protocol: ProtocolKind,
+    methodLabel: string,
+  ) => void;
   inspectHistoryEntry: (entry: ExecutionHistoryEntry) => void;
   setDiffBaselineId: (executionId: string | null) => void;
   loadFromCollectionRequest: (req: {
+    id?: string;
+    name?: string;
+    relativePath?: string;
     protocol: ProtocolKind;
     method: string;
     url: string;
     headers?: Array<[string, string]>;
     body?: string;
   }) => void;
-  sendRequest: () => Promise<void>;
+  confirmProdSend: () => Promise<void>;
+  cancelProdSend: () => void;
+  sendRequest: (options?: { bypassProdConfirm?: boolean }) => Promise<void>;
 }
 
 let headerIdCounter = 1;
 let rowIdCounter = 100;
+let tabIdCounter = 1;
 
 function nextHeaderId(existing: readonly HeaderRow[]): string {
   let candidate: string;
@@ -128,31 +250,17 @@ function nextRowId(prefix: string): string {
   return `${prefix}-${rowIdCounter}`;
 }
 
-export const useRadomeStore = create<RadomeState>((set, get) => ({
-  protocol: "http",
-  method: "GET",
-  url: "",
-  queryParams: [],
-  headers: [{ id: "hdr-1", name: "Accept", value: "application/json", enabled: true }],
-  body: '{\n  "hello": "radome"\n}',
-  bodyMode: "json",
-  formRows: [{ id: "frm-1", name: "grant_type", value: "client_credentials", enabled: true }],
-  binaryFileName: "",
-  auth: { ...DEFAULT_AUTH },
-  tls: { ...DEFAULT_TLS },
-  proxy: { ...DEFAULT_PROXY },
-  cookies: [
-    {
-      id: "ck-1",
-      domain: "api.example.invalid",
-      path: "/",
-      name: "radome_session",
-      value: "dev_ephemeral_token",
-      httpOnly: true,
-      secure: true,
-    },
-  ],
-  assertions: [
+function nextTabId(): string {
+  tabIdCounter += 1;
+  return `tab-${tabIdCounter}`;
+}
+
+function defaultHeaders(): HeaderRow[] {
+  return [{ id: "hdr-1", name: "Accept", value: "application/json", enabled: true }];
+}
+
+function defaultAssertions(): AssertionRule[] {
+  return [
     {
       id: "asrt-1",
       target: "status",
@@ -169,50 +277,414 @@ export const useRadomeStore = create<RadomeState>((set, get) => ({
       expected: "500",
       enabled: true,
     },
-  ],
-  assertionResults: [],
-  chainRules: [
+  ];
+}
+
+function createInitialTab(overrides: Partial<RequestTab> = {}): RequestTab {
+  return {
+    id: overrides.id ?? "tab-1",
+    title: overrides.title ?? "Untitled Request",
+    relativePath: overrides.relativePath ?? null,
+    dirty: overrides.dirty ?? false,
+    protocol: overrides.protocol ?? "http",
+    method: overrides.method ?? "GET",
+    url: overrides.url ?? "",
+    queryParams: overrides.queryParams ?? [],
+    headers: overrides.headers ?? defaultHeaders(),
+    body: overrides.body ?? '{\n  "hello": "radome"\n}',
+    bodyMode: overrides.bodyMode ?? "json",
+    formRows: overrides.formRows ?? [
+      { id: "frm-1", name: "grant_type", value: "client_credentials", enabled: true, kind: "text" },
+    ],
+    binaryFileName: overrides.binaryFileName ?? "",
+    binaryDataBase64: overrides.binaryDataBase64 ?? null,
+    binaryContentType: overrides.binaryContentType ?? "application/octet-stream",
+    binaryPreviewDataUrl: overrides.binaryPreviewDataUrl ?? null,
+    auth: overrides.auth ?? { ...DEFAULT_AUTH },
+    tls: overrides.tls ?? { ...DEFAULT_TLS },
+    proxy: overrides.proxy ?? { ...DEFAULT_PROXY },
+    assertions: overrides.assertions ?? defaultAssertions(),
+    chainRules: overrides.chainRules ?? [
+      {
+        id: "chn-1",
+        variableName: "AUTH_TOKEN",
+        sourceRequestId: "req-create-session",
+        jsonPath: "$.token",
+        enabled: false,
+      },
+    ],
+    preScript: overrides.preScript ?? DEFAULT_PRE_SCRIPT,
+    postScript: overrides.postScript ?? DEFAULT_POST_SCRIPT,
+    response: overrides.response ?? null,
+    assertionResults: overrides.assertionResults ?? [],
+  };
+}
+
+function snapshotActiveTab(state: RadomeState): RequestTab {
+  return {
+    id: state.activeTabId,
+    title: state.activeRequestTitle,
+    relativePath: state.activeRelativePath,
+    dirty: state.activeTabDirty,
+    protocol: state.protocol,
+    method: state.method,
+    url: state.url,
+    queryParams: state.queryParams,
+    headers: state.headers,
+    body: state.body,
+    bodyMode: state.bodyMode,
+    formRows: state.formRows,
+    binaryFileName: state.binaryFileName,
+    binaryDataBase64: state.binaryDataBase64,
+    binaryContentType: state.binaryContentType,
+    binaryPreviewDataUrl: state.binaryPreviewDataUrl,
+    auth: state.auth,
+    tls: state.tls,
+    proxy: state.proxy,
+    assertions: state.assertions,
+    chainRules: state.chainRules,
+    preScript: state.preScript,
+    postScript: state.postScript,
+    response: state.response,
+    assertionResults: state.assertionResults,
+  };
+}
+
+function applyTabToState(tab: RequestTab): Partial<RadomeState> {
+  return {
+    activeTabId: tab.id,
+    activeRequestTitle: tab.title,
+    activeRelativePath: tab.relativePath,
+    activeTabDirty: tab.dirty,
+    protocol: tab.protocol,
+    method: tab.method,
+    url: tab.url,
+    queryParams: tab.queryParams,
+    headers: tab.headers,
+    body: tab.body,
+    bodyMode: tab.bodyMode,
+    formRows: tab.formRows,
+    binaryFileName: tab.binaryFileName,
+    binaryDataBase64: tab.binaryDataBase64,
+    binaryContentType: tab.binaryContentType,
+    binaryPreviewDataUrl: tab.binaryPreviewDataUrl,
+    auth: tab.auth,
+    tls: tab.tls,
+    proxy: tab.proxy,
+    assertions: tab.assertions,
+    chainRules: tab.chainRules,
+    preScript: tab.preScript,
+    postScript: tab.postScript,
+    response: tab.response,
+    assertionResults: tab.assertionResults,
+    error: null,
+  };
+}
+
+function syncTabsWithDirty(
+  state: RadomeState,
+  overrides: Partial<RequestTab> = {},
+): RequestTab[] {
+  return state.tabs.map((t) =>
+    t.id === state.activeTabId
+      ? {
+          ...t,
+          method: overrides.method ?? state.method,
+          protocol: overrides.protocol ?? state.protocol,
+          title: overrides.title ?? state.activeRequestTitle,
+          dirty: overrides.dirty ?? true,
+        }
+      : t,
+  );
+}
+
+function requestUsesTemplates(
+  url: string,
+  headers: ReadonlyArray<[string, string]>,
+  body: string | null,
+  auth: AuthConfig,
+  multipartFields?: ReadonlyArray<[string, string] | MultipartFieldDto>,
+): boolean {
+  if (url.includes("{{")) return true;
+  if (body && body.includes("{{")) return true;
+  if (headers.some(([k, v]) => k.includes("{{") || v.includes("{{"))) return true;
+  for (const val of Object.values(auth)) {
+    if (typeof val === "string" && val.includes("{{")) return true;
+  }
+  if (multipartFields) {
+    for (const field of multipartFields) {
+      if (Array.isArray(field)) {
+        if (field[0].includes("{{") || field[1].includes("{{")) return true;
+      } else if (field.name.includes("{{") || (field.value && field.value.includes("{{"))) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+const initialTab = createInitialTab();
+
+export const useRadomeStore = create<RadomeState>((set, get) => ({
+  tabs: [initialTab],
+  activeTabId: initialTab.id,
+  activeRequestTitle: initialTab.title,
+  activeRelativePath: initialTab.relativePath,
+  activeTabDirty: false,
+
+  protocol: initialTab.protocol,
+  method: initialTab.method,
+  url: initialTab.url,
+  queryParams: initialTab.queryParams,
+  headers: initialTab.headers,
+  body: initialTab.body,
+  bodyMode: initialTab.bodyMode,
+  formRows: initialTab.formRows,
+  binaryFileName: initialTab.binaryFileName,
+  binaryDataBase64: initialTab.binaryDataBase64,
+  binaryContentType: initialTab.binaryContentType,
+  binaryPreviewDataUrl: initialTab.binaryPreviewDataUrl,
+  auth: initialTab.auth,
+  tls: initialTab.tls,
+  proxy: initialTab.proxy,
+  cookies: [
     {
-      id: "chn-1",
-      variableName: "AUTH_TOKEN",
-      sourceRequestId: "req-create-session",
-      jsonPath: "$.token",
-      enabled: false,
+      id: "ck-1",
+      domain: "api.example.invalid",
+      path: "/",
+      name: "radome_session",
+      value: "dev_ephemeral_token",
+      httpOnly: true,
+      secure: true,
     },
   ],
-  preScript: '// QuickJS sandbox (32 MiB / 3000 ms) — no fs/shell/env\n// radome.env.set("TRACE_ID", "trc_01");\n',
-  postScript: '// Post-response script runs after receiving response\n// radome.assert(response.status < 400, "Expected 2xx/3xx");\n',
+  useCookieJar: true,
+  assertions: initialTab.assertions,
+  assertionResults: [],
+  chainRules: initialTab.chainRules,
+  preScript: initialTab.preScript,
+  postScript: initialTab.postScript,
   scriptReports: [],
   isSending: false,
   error: null,
+  toastMessage: null,
+  pendingProdConfirm: null,
   response: null,
   history: [],
   diffBaselineId: null,
 
-  setProtocol: (protocol) => set({ protocol, error: null }),
-  setMethod: (method) => set({ method }),
+  openNewTab: (initial = {}) => {
+    const state = get();
+    const savedCurrent = snapshotActiveTab(state);
+    const id = initial.id ?? nextTabId();
+    const newTab = createInitialTab({
+      ...initial,
+      id,
+      headers: initial.headers ?? [{ id: nextHeaderId([]), name: "Accept", value: "application/json", enabled: true }],
+    });
+    const nextTabs = state.tabs.map((t) => (t.id === state.activeTabId ? savedCurrent : t));
+    nextTabs.push(newTab);
+    set({
+      tabs: nextTabs,
+      ...applyTabToState(newTab),
+    });
+    return id;
+  },
+
+  switchTab: (tabId) => {
+    const state = get();
+    if (tabId === state.activeTabId) return;
+    const target = state.tabs.find((t) => t.id === tabId);
+    if (!target) return;
+    const savedCurrent = snapshotActiveTab(state);
+    const nextTabs = state.tabs.map((t) => (t.id === state.activeTabId ? savedCurrent : t));
+    set({
+      tabs: nextTabs,
+      ...applyTabToState(target),
+    });
+  },
+
+  closeTab: (tabId) => {
+    const state = get();
+    if (state.tabs.length <= 1) {
+      const fresh = createInitialTab({ id: nextTabId() });
+      set({
+        tabs: [fresh],
+        ...applyTabToState(fresh),
+      });
+      return;
+    }
+    const idx = state.tabs.findIndex((t) => t.id === tabId);
+    if (idx === -1) return;
+    const savedCurrent = snapshotActiveTab(state);
+    const updated = state.tabs
+      .map((t) => (t.id === state.activeTabId ? savedCurrent : t))
+      .filter((t) => t.id !== tabId);
+    if (tabId === state.activeTabId) {
+      const nextActive = updated[Math.max(0, idx - 1)] ?? updated[0];
+      if (nextActive) {
+        set({ tabs: updated, ...applyTabToState(nextActive) });
+      }
+    } else {
+      set({ tabs: updated });
+    }
+  },
+
+  markActiveTabClean: (relativePath, title) =>
+    set((state) => {
+      const nextTitle = title ?? state.activeRequestTitle;
+      const nextRel = relativePath !== undefined ? relativePath : state.activeRelativePath;
+      return {
+        activeTabDirty: false,
+        activeRequestTitle: nextTitle,
+        activeRelativePath: nextRel,
+        tabs: state.tabs.map((t) =>
+          t.id === state.activeTabId
+            ? { ...t, dirty: false, title: nextTitle, relativePath: nextRel }
+            : t,
+        ),
+      };
+    }),
+
+  renameActiveTab: (title) =>
+    set((state) => ({
+      activeRequestTitle: title,
+      activeTabDirty: true,
+      tabs: syncTabsWithDirty(state, { title, dirty: true }),
+    })),
+
+  setProtocol: (protocol) =>
+    set((state) => ({
+      protocol,
+      error: null,
+      activeTabDirty: true,
+      tabs: syncTabsWithDirty(state, { protocol }),
+    })),
+
+  setMethod: (method) =>
+    set((state) => ({
+      method,
+      activeTabDirty: true,
+      tabs: syncTabsWithDirty(state, { method }),
+    })),
+
   setUrl: (url) =>
     set((state) => {
       const parsedEnabled = syncQueryParamsFromUrl(url);
       const disabledRows = state.queryParams.filter((row) => !row.enabled);
-      return { url, queryParams: [...parsedEnabled, ...disabledRows] };
+      return {
+        url,
+        queryParams: [...parsedEnabled, ...disabledRows],
+        activeTabDirty: true,
+        tabs: syncTabsWithDirty(state),
+      };
     }),
-  setBody: (body) => set({ body }),
-  setBodyMode: (bodyMode) => set({ bodyMode }),
-  setBinaryFileName: (binaryFileName) => set({ binaryFileName }),
-  setAuth: (patch) => set((state) => ({ auth: { ...state.auth, ...patch } })),
+
+  setBody: (body) =>
+    set((state) => ({ body, activeTabDirty: true, tabs: syncTabsWithDirty(state) })),
+
+  setBodyMode: (bodyMode) =>
+    set((state) => ({ bodyMode, activeTabDirty: true, tabs: syncTabsWithDirty(state) })),
+
+  setBinaryFileName: (binaryFileName) =>
+    set((state) => ({ binaryFileName, activeTabDirty: true, tabs: syncTabsWithDirty(state) })),
+
+  setBinaryUpload: ({ fileName, dataBase64, contentType, previewDataUrl }) =>
+    set((state) => ({
+      binaryFileName: fileName,
+      binaryDataBase64: dataBase64,
+      binaryContentType: contentType || "application/octet-stream",
+      binaryPreviewDataUrl: previewDataUrl ?? null,
+      activeTabDirty: true,
+      tabs: syncTabsWithDirty(state),
+    })),
+
+  clearBinaryUpload: () =>
+    set((state) => ({
+      binaryFileName: "",
+      binaryDataBase64: null,
+      binaryContentType: "application/octet-stream",
+      binaryPreviewDataUrl: null,
+      activeTabDirty: true,
+      tabs: syncTabsWithDirty(state),
+    })),
+
+  setBinaryContentType: (binaryContentType) =>
+    set((state) => ({ binaryContentType, activeTabDirty: true, tabs: syncTabsWithDirty(state) })),
+
+  setAuth: (patch) =>
+    set((state) => ({
+      auth: { ...state.auth, ...patch },
+      activeTabDirty: true,
+      tabs: syncTabsWithDirty(state),
+    })),
+
   setTls: (patch) => set((state) => ({ tls: { ...state.tls, ...patch } })),
   setProxy: (patch) => set((state) => ({ proxy: { ...state.proxy, ...patch } })),
+  setUseCookieJar: (useCookieJar) => set({ useCookieJar }),
+  setToastMessage: (toastMessage) => set({ toastMessage }),
+
+  applyHeaderPreset: (presetHeaders) =>
+    set((state) => {
+      const next = [...state.headers];
+      for (const [name, value] of presetHeaders) {
+        const lower = name.toLowerCase();
+        const existingIdx = next.findIndex((h) => h.name.trim().toLowerCase() === lower);
+        if (existingIdx >= 0) {
+          const existing = next[existingIdx];
+          if (existing) {
+            next[existingIdx] = { ...existing, name, value, enabled: true };
+          }
+        } else {
+          next.push({ id: nextHeaderId(next), name, value, enabled: true });
+        }
+      }
+      return {
+        headers: next,
+        activeTabDirty: true,
+        tabs: syncTabsWithDirty(state),
+        toastMessage: "Applied native app header preset.",
+      };
+    }),
+
+  importFromCurlPaste: (rawText) => {
+    const parsed = parseCurlCommand(rawText);
+    if (!parsed) {
+      return false;
+    }
+    set((state) => ({
+      protocol: "http",
+      method: parsed.method,
+      url: parsed.url,
+      queryParams: syncQueryParamsFromUrl(parsed.url),
+      headers:
+        parsed.headers.length > 0
+          ? parsed.headers.map(([name, value], idx) => ({
+              id: `hdr-curl-${Date.now()}-${idx}`,
+              name,
+              value,
+              enabled: true,
+            }))
+          : state.headers,
+      body: parsed.body !== null ? parsed.body : state.body,
+      bodyMode: parsed.bodyMode ?? state.bodyMode,
+      activeTabDirty: true,
+      tabs: syncTabsWithDirty(state, { method: parsed.method }),
+      toastMessage: `Imported cURL (${parsed.method} ${parsed.url})`,
+    }));
+    return true;
+  },
 
   addQueryParam: () =>
     set((state) => {
       const nextParams: KeyValueRow[] = [
         ...state.queryParams,
-        { id: nextRowId("qp"), name: "param", value: "", enabled: true },
+        { id: createQueryParamId(), name: "param", value: "", enabled: true },
       ];
       return {
         queryParams: nextParams,
         url: applyQueryParamsToUrl(state.url, nextParams),
+        activeTabDirty: true,
       };
     }),
 
@@ -222,6 +694,7 @@ export const useRadomeStore = create<RadomeState>((set, get) => ({
       return {
         queryParams: nextParams,
         url: applyQueryParamsToUrl(state.url, nextParams),
+        activeTabDirty: true,
       };
     }),
 
@@ -231,6 +704,7 @@ export const useRadomeStore = create<RadomeState>((set, get) => ({
       return {
         queryParams: nextParams,
         url: applyQueryParamsToUrl(state.url, nextParams),
+        activeTabDirty: true,
       };
     }),
 
@@ -245,35 +719,59 @@ export const useRadomeStore = create<RadomeState>((set, get) => ({
           enabled: true,
         },
       ],
+      activeTabDirty: true,
     })),
 
   updateHeader: (id, patch) =>
     set((state) => ({
       headers: state.headers.map((h) => (h.id === id ? { ...h, ...patch } : h)),
+      activeTabDirty: true,
     })),
 
   removeHeader: (id) =>
     set((state) => ({
       headers: state.headers.filter((h) => h.id !== id),
+      activeTabDirty: true,
     })),
 
-  addFormRow: () =>
+  addFormRow: (kind = "text") =>
     set((state) => ({
       formRows: [
         ...state.formRows,
-        { id: nextRowId("frm"), name: "", value: "", enabled: true },
+        {
+          id: nextRowId("frm"),
+          name: kind === "file" ? "file" : "",
+          value: "",
+          enabled: true,
+          kind,
+          contentType: kind === "file" ? "application/octet-stream" : undefined,
+        },
       ],
+      activeTabDirty: true,
     })),
 
   updateFormRow: (id, patch) =>
     set((state) => ({
       formRows: state.formRows.map((r) => (r.id === id ? { ...r, ...patch } : r)),
+      activeTabDirty: true,
     })),
 
   removeFormRow: (id) =>
     set((state) => ({
       formRows: state.formRows.filter((r) => r.id !== id),
+      activeTabDirty: true,
     })),
+
+  refreshCookies: async () => {
+    const fn = getOptionalTauriFn("listCookies");
+    if (!fn) return;
+    try {
+      const cookies = await fn();
+      set({ cookies });
+    } catch {
+      // Keep local cookie state if IPC unavailable
+    }
+  },
 
   addCookie: () =>
     set((state) => ({
@@ -296,10 +794,42 @@ export const useRadomeStore = create<RadomeState>((set, get) => ({
       cookies: state.cookies.map((c) => (c.id === id ? { ...c, ...patch } : c)),
     })),
 
-  removeCookie: (id) =>
+  persistCookie: async (id) => {
+    const cookie = get().cookies.find((c) => c.id === id);
+    const fn = getOptionalTauriFn("upsertCookie");
+    if (!cookie || !cookie.name.trim() || !fn) return;
+    try {
+      const saved = await fn(cookie);
+      set((state) => ({
+        cookies: state.cookies.map((c) => (c.id === id ? saved : c)),
+      }));
+    } catch {
+      // ignore
+    }
+  },
+
+  removeCookie: (id) => {
+    const target = get().cookies.find((c) => c.id === id);
     set((state) => ({
       cookies: state.cookies.filter((c) => c.id !== id),
-    })),
+    }));
+    const fn = getOptionalTauriFn("deleteCookie");
+    if (target && fn) {
+      void fn(target).catch(() => {});
+    }
+  },
+
+  clearAllCookies: async () => {
+    set({ cookies: [] });
+    const fn = getOptionalTauriFn("clearCookies");
+    if (fn) {
+      try {
+        await fn();
+      } catch {
+        // ignore
+      }
+    }
+  },
 
   addAssertion: () =>
     set((state) => ({
@@ -350,8 +880,10 @@ export const useRadomeStore = create<RadomeState>((set, get) => ({
       chainRules: state.chainRules.filter((c) => c.id !== id),
     })),
 
-  setPreScript: (preScript) => set({ preScript }),
-  setPostScript: (postScript) => set({ postScript }),
+  setPreScript: (preScript) =>
+    set((state) => ({ preScript, activeTabDirty: true, tabs: syncTabsWithDirty(state) })),
+  setPostScript: (postScript) =>
+    set((state) => ({ postScript, activeTabDirty: true, tabs: syncTabsWithDirty(state) })),
 
   addScriptReport: (report) =>
     set((state) => ({
@@ -396,12 +928,8 @@ export const useRadomeStore = create<RadomeState>((set, get) => ({
   setDiffBaselineId: (diffBaselineId) => set({ diffBaselineId }),
 
   loadFromCollectionRequest: (req) =>
-    set((state) => ({
-      protocol: req.protocol,
-      method: req.protocol === "http" ? req.method : state.method,
-      url: req.url,
-      queryParams: syncQueryParamsFromUrl(req.url),
-      headers:
+    set((state) => {
+      const nextHeaders =
         req.headers && req.headers.length > 0
           ? req.headers.map(([name, value], idx) => ({
               id: `hdr-col-${idx + 1}`,
@@ -409,12 +937,45 @@ export const useRadomeStore = create<RadomeState>((set, get) => ({
               value,
               enabled: true,
             }))
-          : state.headers,
-      body: req.body !== undefined ? req.body : state.body,
-      error: null,
-    })),
+          : [{ id: nextHeaderId([]), name: "Accept", value: "application/json", enabled: true }];
+      const nextMethod = req.protocol === "http" ? req.method : state.method;
+      const nextTitle = req.name ?? state.activeRequestTitle;
+      const nextRel = req.relativePath ?? null;
+      return {
+        activeRequestTitle: nextTitle,
+        activeRelativePath: nextRel,
+        activeTabDirty: false,
+        protocol: req.protocol,
+        method: nextMethod,
+        url: req.url,
+        queryParams: syncQueryParamsFromUrl(req.url),
+        headers: nextHeaders,
+        body: req.body !== undefined ? req.body : state.body,
+        error: null,
+        tabs: state.tabs.map((t) =>
+          t.id === state.activeTabId
+            ? {
+                ...t,
+                title: nextTitle,
+                relativePath: nextRel,
+                dirty: false,
+                protocol: req.protocol,
+                method: nextMethod,
+                url: req.url,
+              }
+            : t,
+        ),
+      };
+    }),
 
-  sendRequest: async () => {
+  confirmProdSend: async () => {
+    set({ pendingProdConfirm: null });
+    await get().sendRequest({ bypassProdConfirm: true });
+  },
+
+  cancelProdSend: () => set({ pendingProdConfirm: null }),
+
+  sendRequest: async (options = {}) => {
     if (get().isSending) {
       return;
     }
@@ -426,30 +987,78 @@ export const useRadomeStore = create<RadomeState>((set, get) => ({
       bodyMode,
       formRows,
       binaryFileName,
+      binaryDataBase64,
+      binaryContentType,
       auth,
       tls,
       proxy,
+      useCookieJar,
       assertions,
+      chainRules,
+      preScript,
+      postScript,
     } = get();
+
     if (!url.trim()) {
       set({ error: "URL is required." });
       return;
     }
 
-    const sendsBody = method !== "GET" && method !== "HEAD";
-    if (sendsBody && bodyMode === "binary" && !binaryFileName.trim()) {
+    const normalizedMethod = method.trim().toUpperCase();
+    const sendsBody = normalizedMethod !== "GET" && normalizedMethod !== "HEAD";
+    if (sendsBody && bodyMode === "binary" && !binaryFileName.trim() && !binaryDataBase64) {
       set({ error: "Binary file path is required for binary body mode." });
       return;
     }
 
-    set({ isSending: true, error: null });
+    // Production Safety Confirmation Guard for mutating methods
+    const wsState = useWorkspaceStore.getState();
+    if (
+      !options.bypassProdConfirm &&
+      wsState.teamPolicy.requireProdConfirmation &&
+      wsState.isActiveEnvProduction() &&
+      MUTATING_METHODS.has(normalizedMethod)
+    ) {
+      set({
+        pendingProdConfirm: {
+          envName: wsState.activeEnv,
+          method: normalizedMethod,
+          url: url.trim(),
+        },
+      });
+      return;
+    }
+
+    set({ isSending: true, error: null, pendingProdConfirm: null });
     try {
       const activeHeaders: Array<[string, string]> = headers
         .filter((h) => h.enabled && h.name.trim().length > 0)
         .map((h) => [h.name.trim(), h.value]);
 
+      // 1. Auto-run Pre-Request QuickJS script if user wrote executable code
+      const runScriptFn = getOptionalTauriFn("runQuickJsScript");
+      if (hasExecutableScriptCode(preScript) && runScriptFn) {
+        const preContextJson = buildQuickJsScriptContextJson({
+          method,
+          url: url.trim(),
+          headers: activeHeaders,
+          body: sendsBody ? body : null,
+          response: null,
+          env: wsState.getEffectiveEnvVars(),
+        });
+        const preReport = await runScriptFn({
+          phase: "pre",
+          code: preScript,
+          contextJson: preContextJson,
+        });
+        get().addScriptReport(preReport);
+        if (preReport.mutatedVars && Object.keys(preReport.mutatedVars).length > 0) {
+          wsState.applyRuntimeEnvMutations(preReport.mutatedVars);
+        }
+      }
+
       let sendBody: string | null = null;
-      let multipartFields: Array<[string, string]> | undefined;
+      let multipartFields: Array<[string, string] | MultipartFieldDto> | undefined;
       let binaryFilePath: string | undefined;
 
       if (sendsBody) {
@@ -462,10 +1071,32 @@ export const useRadomeStore = create<RadomeState>((set, get) => ({
           sendBody = null;
           multipartFields = formRows
             .filter((r) => r.enabled && r.name.trim().length > 0)
-            .map((r) => [r.name.trim(), r.value]);
+            .map((r) => {
+              const isStructured =
+                r.kind === "file" ||
+                Boolean(r.dataBase64) ||
+                Boolean(r.filePath) ||
+                Boolean(r.fileName) ||
+                Boolean(r.contentType);
+              if (!isStructured) {
+                return [r.name.trim(), r.value] as [string, string];
+              }
+              const part: MultipartFieldDto = {
+                name: r.name.trim(),
+                kind: r.kind ?? "file",
+                value: r.kind === "text" ? r.value : undefined,
+                filePath: r.filePath || undefined,
+                fileName: r.fileName || undefined,
+                dataBase64: r.dataBase64 || undefined,
+                contentType: r.contentType || undefined,
+              };
+              return part;
+            });
         } else if (bodyMode === "binary") {
           sendBody = null;
-          binaryFilePath = binaryFileName.trim();
+          if (!binaryDataBase64 && binaryFileName.trim()) {
+            binaryFilePath = binaryFileName.trim();
+          }
         } else {
           sendBody = body;
         }
@@ -482,6 +1113,15 @@ export const useRadomeStore = create<RadomeState>((set, get) => ({
       }
       if (binaryFilePath !== undefined) {
         args.binaryFilePath = binaryFilePath;
+      }
+      if (sendsBody && bodyMode === "binary" && binaryDataBase64) {
+        args.binaryDataBase64 = binaryDataBase64;
+        if (binaryFileName.trim()) {
+          args.binaryFileName = binaryFileName.trim();
+        }
+        if (binaryContentType.trim()) {
+          args.binaryContentType = binaryContentType.trim();
+        }
       }
       if (auth.type !== "none") {
         args.auth = auth;
@@ -501,8 +1141,70 @@ export const useRadomeStore = create<RadomeState>((set, get) => ({
         args.bodyMode = bodyMode;
       }
 
-      const summary = await executeHttpRequest(args);
-      const assertionResults = evaluateAssertions(assertions, summary, summary.previewText ?? "");
+      const latestWs = useWorkspaceStore.getState();
+      const effectiveOverrides = latestWs.getEffectiveEnvVars();
+      const hasTemplates = requestUsesTemplates(
+        args.url,
+        args.headers,
+        args.body,
+        auth,
+        args.multipartFields,
+      );
+      if (hasTemplates || Object.keys(latestWs.runtimeEnvOverrides).length > 0) {
+        args.envName = latestWs.activeEnv;
+        args.envOverrides = effectiveOverrides;
+      }
+      if (!useCookieJar) {
+        args.useCookieJar = false;
+      }
+
+      const summary = await tauriApi.executeHttpRequest(args);
+      const bodyPreview = summary.previewText ?? "";
+
+      // 2. Refresh backend Cookie Jar if active
+      if (useCookieJar && getOptionalTauriFn("listCookies")) {
+        void get().refreshCookies();
+      }
+
+      // 3. Apply enabled chain extraction rules into runtime env overrides
+      const chainedMutations: Record<string, string> = {};
+      if (bodyPreview) {
+        for (const rule of chainRules) {
+          if (!rule.enabled || !rule.variableName.trim() || !rule.jsonPath.trim()) continue;
+          const res = evaluateJsonPath(bodyPreview, rule.jsonPath);
+          if (res.ok && res.matches.length > 0) {
+            const first = res.matches[0];
+            chainedMutations[rule.variableName.trim()] =
+              typeof first === "string" ? first : JSON.stringify(first);
+          }
+        }
+      }
+      if (Object.keys(chainedMutations).length > 0) {
+        latestWs.applyRuntimeEnvMutations(chainedMutations);
+      }
+
+      // 4. Auto-run Post-Response QuickJS script if user wrote executable code
+      if (hasExecutableScriptCode(postScript) && runScriptFn) {
+        const postContextJson = buildQuickJsScriptContextJson({
+          method,
+          url: args.url,
+          headers: activeHeaders,
+          body: sendBody,
+          response: summary,
+          env: useWorkspaceStore.getState().getEffectiveEnvVars(),
+        });
+        const postReport = await runScriptFn({
+          phase: "post",
+          code: postScript,
+          contextJson: postContextJson,
+        });
+        get().addScriptReport(postReport);
+        if (postReport.mutatedVars && Object.keys(postReport.mutatedVars).length > 0) {
+          useWorkspaceStore.getState().applyRuntimeEnvMutations(postReport.mutatedVars);
+        }
+      }
+
+      const assertionResults = evaluateAssertions(assertions, summary, bodyPreview);
       const historyEntry: ExecutionHistoryEntry = {
         executionId: summary.executionId,
         timestamp: new Date().toISOString(),

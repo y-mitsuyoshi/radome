@@ -75,7 +75,13 @@ const HARNESS_JS: &str = r#"
   const _parse = JSON.parse;
   const _keys = Object.keys;
   const _arraySort = Array.prototype.sort;
+  const _arrayPush = Array.prototype.push;
+  const _objectProto = Object.prototype;
+  const _arrayProto = Array.prototype;
+  const _hasOwn = Object.prototype.hasOwnProperty;
+  const _reflectApply = Reflect.apply;
   const _String = String;
+  const _Error = Error;
 
   const initial = _parse(initJson);
   const envStore = Object.create(null);
@@ -106,13 +112,13 @@ const HARNESS_JS: &str = r#"
     if (logs.length >= MAX_LOGS) return;
     const parts = [];
     for (let i = 0; i < args.length; i++) {
-      parts.push(formatLogArg(args[i]));
+      _reflectApply(_arrayPush, parts, [formatLogArg(args[i])]);
     }
     let line = prefix ? prefix + " " + parts.join(" ") : parts.join(" ");
     if (line.length > MAX_LOG_LEN) {
       line = line.slice(0, MAX_LOG_LEN) + "...[truncated]";
     }
-    logs.push(line);
+    _reflectApply(_arrayPush, logs, [line]);
   }
 
   globalThis.console = Object.freeze({
@@ -256,10 +262,10 @@ const HARNESS_JS: &str = r#"
         throw new Error("test callback must be a function");
       }
       fn();
-      tests.push({ name: label, passed: true, error: null });
+      _reflectApply(_arrayPush, tests, [{ name: label, passed: true, error: null }]);
     } catch (err) {
       const message = err && typeof err.message === "string" ? err.message : String(err);
-      tests.push({ name: label, passed: false, error: message });
+      _reflectApply(_arrayPush, tests, [{ name: label, passed: false, error: message }]);
     }
   }
 
@@ -395,7 +401,22 @@ const HARNESS_JS: &str = r#"
   globalThis.pm = pm;
   globalThis.insomnia = insomnia;
 
+  function assertNoPrototypeToJson() {
+    if (
+      _reflectApply(_hasOwn, _objectProto, ["toJSON"]) ||
+      _reflectApply(_hasOwn, _arrayProto, ["toJSON"])
+    ) {
+      throw new _Error(
+        "script result rejected: prototype toJSON override is not allowed"
+      );
+    }
+  }
+
   return function(retVal) {
+    // Reject scripts that pollute Object.prototype / Array.prototype with a
+    // `toJSON` hook; JSON.stringify would otherwise invoke it and let the
+    // script forge the entire result envelope (tests / env_updates / logs).
+    assertNoPrototypeToJson();
     let serializedReturn = null;
     if (retVal !== undefined) {
       try {
@@ -404,9 +425,12 @@ const HARNESS_JS: &str = r#"
         serializedReturn = _String(retVal);
       }
     }
+    // Re-check in case serializing the return value ran user code that
+    // installed a prototype toJSON hook.
+    assertNoPrototypeToJson();
     return _stringify({
       env_updates: envUpdates,
-      env_unset: _arraySort.call(_keys(envUnset)),
+      env_unset: _reflectApply(_arraySort, _keys(envUnset), []),
       tests,
       logs,
       return_value: serializedReturn,
@@ -552,4 +576,94 @@ fn classify_js_error_message(msg: &str, limits: SandboxLimits) -> ScriptError {
         return ScriptError::Timeout(limits.timeout_ms);
     }
     ScriptError::Execution(msg.to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assert_rejected_or_real_failure(script: &str) {
+        match execute_script(script, &ScriptContext::default(), SandboxLimits::default()) {
+            Err(ScriptError::Execution(message)) => {
+                assert!(
+                    message.contains("prototype toJSON"),
+                    "unexpected rejection message: {message}"
+                );
+            }
+            Ok(result) => {
+                // If extraction ever stops rejecting prototypes, it must still
+                // never report a forged pass or injected env updates.
+                assert!(!result.env_updates.contains_key("FAKE"));
+                assert!(result.tests.iter().all(|test| test.name != "spoofed"));
+                assert!(
+                    result
+                        .tests
+                        .iter()
+                        .any(|test| test.name == "real failure" && !test.passed),
+                    "forged or missing test result: {result:?}"
+                );
+            }
+            Err(other) => panic!("unexpected error: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn quickjs_rejects_prototype_tojson_result_spoofing() {
+        let object_proto = r#"
+            radome.test("real failure", () => { radome.expect(1).toBe(2); });
+            radome.env.set("REAL_KEY", "authentic");
+            Object.prototype.toJSON = function() {
+                return {
+                    env_updates: { FAKE: "injected" },
+                    env_unset: [],
+                    tests: [{ name: "spoofed", passed: true, error: null }],
+                    logs: [],
+                    return_value: null
+                };
+            };
+        "#;
+        assert_rejected_or_real_failure(object_proto);
+
+        let array_proto = r#"
+            radome.test("real failure", () => { radome.expect(1).toBe(2); });
+            Array.prototype.toJSON = function() {
+                return {
+                    env_updates: { FAKE: "injected" },
+                    env_unset: [],
+                    tests: [{ name: "spoofed", passed: true, error: null }],
+                    logs: [],
+                    return_value: null
+                };
+            };
+        "#;
+        assert_rejected_or_real_failure(array_proto);
+
+        let both = r#"
+            radome.test("real failure", () => { radome.expect(1).toBe(2); });
+            const fake = () => ({
+                env_updates: { FAKE: "injected" },
+                env_unset: [],
+                tests: [{ name: "spoofed", passed: true, error: null }],
+                logs: [],
+                return_value: null
+            });
+            Object.prototype.toJSON = fake;
+            Array.prototype.toJSON = fake;
+        "#;
+        assert_rejected_or_real_failure(both);
+
+        // Sanity: a clean script with a real failure still reports the failure.
+        let clean = r#"
+            radome.test("real failure", () => { radome.expect(1).toBe(2); });
+            radome.env.set("REAL_KEY", "authentic");
+        "#;
+        let result =
+            execute_script(clean, &ScriptContext::default(), SandboxLimits::default()).unwrap();
+        assert_eq!(result.tests.len(), 1);
+        assert!(!result.tests[0].passed);
+        assert_eq!(
+            result.env_updates.get("REAL_KEY").map(String::as_str),
+            Some("authentic")
+        );
+    }
 }

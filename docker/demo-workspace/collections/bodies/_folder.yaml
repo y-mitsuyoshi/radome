@@ -1,0 +1,7 @@
+schema_version: 1
+name: Body Formats & Native Uploads
+sort_order: 4
+headers:
+  - name: X-Radome-Demo
+    value: body-formats-suite
+    enabled: true

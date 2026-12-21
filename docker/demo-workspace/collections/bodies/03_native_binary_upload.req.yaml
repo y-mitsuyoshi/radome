@@ -1,0 +1,39 @@
+schema_version: 1
+id: req_01JDEMOBODY000000000000003
+name: Native Mobile Binary Upload (iOS Preset)
+protocol: http
+sort_order: 3
+tags:
+  - bodies
+  - binary
+  - native-app
+  - ios
+http:
+  method: POST
+  url: http://sandbox:4020/binary
+  headers:
+    - name: Content-Type
+      value: application/octet-stream
+      enabled: true
+    - name: User-Agent
+      value: RadomeiOS/2.1.0 (iPhone16,2; iOS 18.2; Scale/3.00)
+      enabled: true
+    - name: X-Platform
+      value: ios
+      enabled: true
+    - name: X-Device-Id
+      value: radome-ios-sim-01
+      enabled: true
+    - name: X-App-Version
+      value: "2.1.0"
+      enabled: true
+  body: "RADOME_BINARY_DEMO_PAYLOAD_SWITCH_TO_BINARY_TAB_TO_ATTACH_IMAGE"
+assertions:
+  - target: status_eq
+    expected: 200
+  - target: json_path_eq
+    path: $.ok
+    expected: true
+  - target: json_path_eq
+    path: $.native_headers.x-device-id
+    expected: radome-ios-sim-01

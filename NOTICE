@@ -1,0 +1,50 @@
+Radome
+Copyright (c) 2026 y-mitsuyoshi
+
+This product is dual-licensed under the Apache License, Version 2.0 OR the
+MIT License (SPDX: Apache-2.0 OR MIT). See LICENSE-APACHE and LICENSE-MIT for
+the full license texts. Unless you explicitly state otherwise, any contribution
+intentionally submitted for inclusion in this project shall be licensed under
+the same dual-license terms (inbound = outbound).
+
+Third-party components
+----------------------
+Radome includes third-party open-source components. Their licenses, copyright
+notices, and attributions are listed in THIRD_PARTY_NOTICES.md, which is
+generated from the actual dependency metadata (Rust workspace Cargo.lock, the
+Tauri desktop Cargo.lock, and npm dependencies in apps/desktop/pnpm-lock.yaml).
+
+Third-party trademarks and non-affiliation
+------------------------------------------
+Radome is an independent project and is not affiliated with, endorsed by,
+sponsored by, or otherwise associated with Kong Inc. (Insomnia), Postman, Inc.,
+Bruno (usebruno), OpenAI, Anthropic, Google, Ollama, or any other third party.
+All third-party names, marks, and logos are the property of their respective
+owners and are used only for factual identification and
+compatibility/interoperability purposes. Use of these names does not imply
+endorsement, partnership, or sponsorship.
+
+Third-party product names (for example Insomnia, Postman, Bruno, cURL,
+OpenAPI, GraphQL, gRPC, WebSocket, SSE, MCP, and cloud/AI provider names) are
+referenced solely as factual descriptions of import/export formats, protocol
+compatibility, and user-configurable endpoints. Radome does not use third-party
+logos, brand icons, or trade dress. See LEGAL.md for details.
+
+Test vectors and publicly documented examples
+---------------------------------------------
+Radome's test suite uses public test vectors and publicly documented example
+values for interoperability testing only (not real credentials and not copied
+source code):
+
+- RFC 4231 Test Case 2 (HMAC-SHA-256) in crates/radome-crypto and
+  crates/radome-core tests.
+- RFC 7636 Appendix B (PKCE S256 test vector) in crates/radome-auth tests.
+- AWS Signature Version 4 public documentation example values in
+  crates/radome-auth and crates/radome-ai tests.
+
+Warranty disclaimer
+-------------------
+This software is provided "AS IS", without warranty of any kind, express or
+implied, including but not limited to the warranties of merchantability,
+fitness for a particular purpose, and noninfringement, as set forth in
+LICENSE-APACHE and LICENSE-MIT.

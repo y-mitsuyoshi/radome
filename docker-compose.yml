@@ -1,3 +1,9 @@
+# Radome local hands-on stack (all host ports bound strictly to 127.0.0.1):
+# - 127.0.0.1:1420 -> Radome web UI + real Rust IPC bridge (radome-server)
+# - 127.0.0.1:4010 -> OpenAPI 3.1 mock server (radome mock)
+# - 127.0.0.1:4020 -> Sandbox HTTP/GraphQL/SSE + images/upload/binary/xml/form/auth/cookies
+# - 127.0.0.1:4021 -> Sandbox gRPC (radome.sandbox.v1.EchoService/Echo)
+# - 127.0.0.1:4022 -> Sandbox WebSocket echo server
 services:
   sandbox:
     image: radome:local

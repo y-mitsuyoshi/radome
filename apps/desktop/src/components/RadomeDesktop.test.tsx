@@ -363,6 +363,38 @@ describe("Radome Desktop UI M1-M6", () => {
     expect(iframe?.getAttribute("srcdoc")).toContain("Buffered payload");
   });
 
+  it("shows an empty-body message instead of the spilled message for 0-byte inline responses", async () => {
+    useRadomeStore.setState({
+      response: {
+        executionId: "exec_empty",
+        status: 204,
+        finalUrl: "https://dev.local/v1/empty",
+        headers: [["content-type", "text/html"]],
+        totalBytes: 0,
+        totalLines: 0,
+        sha256Hex: "d".repeat(64),
+        timing: { ttfb_ms: 5, download_ms: 1, total_ms: 6, redirects_followed: 0 },
+        isSpilled: false,
+        previewText: "",
+      },
+    });
+
+    const container = mountApp();
+    await flushAsync();
+
+    expect(container.querySelector('[data-testid="payload-transfer-badge"]')?.textContent).toBe(
+      "Inline",
+    );
+    act(() => {
+      findButton(container, "html", true).click();
+    });
+    const srcdoc = container
+      .querySelector('iframe[title="Secure HTML Preview"]')
+      ?.getAttribute("srcdoc");
+    expect(srcdoc).toContain("Response body is empty.");
+    expect(srcdoc).not.toContain("spilled");
+  });
+
   it("opens Command Palette on Ctrl/Cmd+K and masks Vault secrets until explicitly revealed", async () => {
     const container = mountApp();
     await flushAsync();

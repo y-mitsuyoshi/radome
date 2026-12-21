@@ -1,0 +1,26 @@
+schema_version: 1
+id: req_01JDEMOBODY000000000000001
+name: Form URL-Encoded POST
+protocol: http
+sort_order: 1
+tags:
+  - bodies
+  - form
+  - urlencoded
+http:
+  method: POST
+  url: http://sandbox:4020/form
+  headers:
+    - name: Content-Type
+      value: application/x-www-form-urlencoded
+      enabled: true
+  body: username=ada+lovelace&role=lead%2Farchitect&workspace=radome-demo
+assertions:
+  - target: status_eq
+    expected: 200
+  - target: json_path_eq
+    path: $.fields.username
+    expected: ada lovelace
+  - target: json_path_eq
+    path: $.fields.role
+    expected: lead/architect

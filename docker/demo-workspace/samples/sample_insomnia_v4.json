@@ -1,0 +1,105 @@
+{
+  "_type": "export",
+  "__export_format": 4,
+  "__export_date": "2026-12-21T00:00:00.000Z",
+  "__export_source": "insomnia.desktop.app:v10.0.0",
+  "resources": [
+    {
+      "_id": "wrk_radome_insomnia_demo",
+      "parentId": null,
+      "_type": "workspace",
+      "name": "Acme Payments (Insomnia v4 Sample)",
+      "description": "Sample Insomnia v4 export for testing Radome 1-click Migration Wizard.",
+      "scope": "collection"
+    },
+    {
+      "_id": "env_base_insomnia",
+      "parentId": "wrk_radome_insomnia_demo",
+      "_type": "environment",
+      "name": "Base Environment",
+      "data": {
+        "base_url": "http://sandbox:4020",
+        "api_version": "v1",
+        "api_token": "insomnia_demo_bearer_token_sample_99"
+      }
+    },
+    {
+      "_id": "env_staging_insomnia",
+      "parentId": "env_base_insomnia",
+      "_type": "environment",
+      "name": "Staging",
+      "data": {
+        "base_url": "http://sandbox:4020",
+        "api_token": "insomnia_staging_secret_token_sample_42"
+      }
+    },
+    {
+      "_id": "fld_auth_insomnia",
+      "parentId": "wrk_radome_insomnia_demo",
+      "_type": "request_group",
+      "name": "Authentication"
+    },
+    {
+      "_id": "fld_orders_insomnia",
+      "parentId": "wrk_radome_insomnia_demo",
+      "_type": "request_group",
+      "name": "Orders & Echo"
+    },
+    {
+      "_id": "req_insomnia_bearer",
+      "parentId": "fld_auth_insomnia",
+      "_type": "request",
+      "name": "Verify Bearer Token",
+      "method": "GET",
+      "url": "{{ _.base_url }}/auth/bearer",
+      "headers": [
+        {
+          "name": "Accept",
+          "value": "application/json"
+        }
+      ],
+      "authentication": {
+        "type": "bearer",
+        "token": "{{ _.api_token }}"
+      },
+      "preRequestScript": "console.log('Running Insomnia pre-request script');",
+      "afterResponseScript": "const body = JSON.parse(insomnia.response.body); if (!body.authenticated) { throw new Error('expected authenticated'); }"
+    },
+    {
+      "_id": "req_insomnia_basic",
+      "parentId": "fld_auth_insomnia",
+      "_type": "request",
+      "name": "Verify Basic Auth",
+      "method": "GET",
+      "url": "{{ _.base_url }}/auth/basic",
+      "headers": [],
+      "authentication": {
+        "type": "basic",
+        "username": "demo",
+        "password": "secret"
+      }
+    },
+    {
+      "_id": "req_insomnia_echo",
+      "parentId": "fld_orders_insomnia",
+      "_type": "request",
+      "name": "Create Order Echo",
+      "method": "POST",
+      "url": "{{ _.base_url }}/echo?version={{ _.api_version }}",
+      "headers": [
+        {
+          "name": "Content-Type",
+          "value": "application/json"
+        },
+        {
+          "name": "X-Client",
+          "value": "insomnia-migrated"
+        }
+      ],
+      "body": {
+        "mimeType": "application/json",
+        "text": "{\n  \"sku\": \"RADOME-PRO\",\n  \"quantity\": 2,\n  \"currency\": \"USD\"\n}"
+      }
+    }
+  ]
+}

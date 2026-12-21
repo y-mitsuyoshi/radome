@@ -1,55 +1,109 @@
 import { create } from "zustand";
 import {
+  applyMigration,
+  createWorkspaceFolder,
+  deleteEnvironment,
   deleteVaultSecret,
+  deleteWorkspaceRequest,
+  exportTeamBundle,
+  getTeamPolicy,
+  getVaultStatus,
   gitWorkspaceStatus,
   importCollection,
+  importTeamBundle,
   initRadomeWorkspace,
   lintOpenApiSpec,
+  listEnvironments,
   listVaultSecrets,
   listWorkspaceTree,
   openRadomeWorkspace,
   previewAiScrub,
+  previewMigration,
   revealVaultSecret,
+  runCollection,
+  saveEnvironment,
+  saveTeamPolicy,
+  saveWorkspaceRequest,
   sendScrubbedAiPrompt,
   setVaultSecret,
   startMockServer,
   stopMockServer,
+  vaultLock,
+  vaultRotatePassphrase,
+  vaultUnlockOrInit,
 } from "../lib/tauri";
+import { isProductionEnvName } from "../lib/responseUtils";
 import type {
   AiProviderKind,
   AiSendResult,
   AiWorkflowKind,
   CollectionNode,
   CollectionRequestItem,
+  CollectionRunReportDto,
+  EnvironmentFileDto,
   EnvironmentLayerName,
   EnvironmentVariable,
   GitWorkspaceStatus,
   ImportCollectionResult,
   ImportFormat,
+  MigrationApplyResult,
+  MigrationPreviewDto,
   MockRouteConfig,
   MockServerState,
   OpenApiLintIssue,
+  SaveWorkspaceRequestSpec,
   ScrubPreviewDto,
+  TeamBundleExportDto,
+  TeamBundleImportResult,
+  TeamPolicyDto,
+  ThemeMode,
   VaultSecretEntry,
+  VaultStatusDto,
   WorkspaceAiPolicy,
   WorkspaceConfigDto,
 } from "../lib/types";
 
 interface WorkspaceState {
   workspace: WorkspaceConfigDto;
+  workspaceReady: boolean;
+  startupStatus: string;
+  theme: ThemeMode;
   tree: CollectionNode[];
   sidebarFilter: string;
   activeEnv: EnvironmentLayerName;
+  environments: EnvironmentFileDto[];
   envVariables: EnvironmentVariable[];
+  runtimeEnvOverrides: Record<string, string>;
   vaultSecrets: VaultSecretEntry[];
+  vaultStatus: VaultStatusDto | null;
   revealedSecrets: Record<string, string>;
   vaultError: string | null;
+
+  // Team Policy & Sharing
+  teamPolicy: TeamPolicyDto;
+  lastTeamBundleExport: TeamBundleExportDto | null;
+  lastTeamBundleImport: TeamBundleImportResult | null;
+  teamError: string | null;
 
   // Drawers & overlays
   commandPaletteOpen: boolean;
   envDrawerOpen: boolean;
   toolsDrawerOpen: boolean;
   aiDrawerOpen: boolean;
+  migrationModalOpen: boolean;
+  runnerDrawerOpen: boolean;
+
+  // Migration Wizard
+  migrationPreview: MigrationPreviewDto | null;
+  migrationApplyResult: MigrationApplyResult | null;
+  migrationBusy: boolean;
+  migrationError: string | null;
+
+  // Collection Runner
+  runnerFolderPath: string;
+  runnerReport: CollectionRunReportDto | null;
+  runnerBusy: boolean;
+  runnerError: string | null;
 
   // Tools
   lastImportResult: ImportCollectionResult | null;
@@ -74,26 +128,75 @@ interface WorkspaceState {
 
   // Actions
   loadInitialWorkspace: () => Promise<void>;
+  setTheme: (theme: ThemeMode) => void;
+  toggleTheme: () => void;
   initWorkspace: (path: string, name: string) => Promise<void>;
   openWorkspace: (path: string) => Promise<void>;
   setSidebarFilter: (filter: string) => void;
   setActiveEnv: (env: EnvironmentLayerName) => void;
+  isActiveEnvProduction: () => boolean;
+  getEffectiveEnvVars: (envName?: string) => Record<string, string>;
+  applyRuntimeEnvMutations: (mutations: Record<string, string>) => void;
   addEnvVariable: (layer: EnvironmentLayerName) => void;
   updateEnvVariable: (id: string, patch: Partial<Omit<EnvironmentVariable, "id">>) => void;
   removeEnvVariable: (id: string) => void;
-  addCollectionRequest: (req: CollectionRequestItem) => void;
+  refreshEnvironments: () => Promise<void>;
+  createEnvironment: (name: string, isProduction: boolean) => Promise<void>;
+  persistEnvironment: (name: string) => Promise<void>;
+  toggleEnvironmentProduction: (name: string) => Promise<void>;
+  removeEnvironment: (name: string) => Promise<void>;
 
-  // Vault
+  // Workspace Tree CRUD
+  addCollectionRequest: (req: CollectionRequestItem) => void;
+  saveRequestToWorkspace: (
+    relativePath: string,
+    spec: SaveWorkspaceRequestSpec,
+  ) => Promise<CollectionNode>;
+  deleteRequestFromWorkspace: (id: string, relativePath?: string) => Promise<void>;
+  renameCollectionNode: (id: string, nextName: string) => void;
+  duplicateCollectionRequest: (req: CollectionRequestItem) => CollectionRequestItem;
+  createFolderInWorkspace: (name: string, parentPath?: string) => Promise<void>;
+
+  // Encrypted Vault
+  refreshVaultStatus: () => Promise<void>;
   refreshVaultSecrets: () => Promise<void>;
+  unlockOrInitVault: (passphrase: string) => Promise<boolean>;
+  lockVault: () => Promise<void>;
+  rotateVaultPassphrase: (currentPassphrase: string, newPassphrase: string) => Promise<boolean>;
   saveVaultSecret: (name: string, value: string) => Promise<void>;
   toggleRevealSecret: (name: string) => Promise<void>;
   removeVaultSecret: (name: string) => Promise<void>;
+
+  // Team Policy & Bundle
+  refreshTeamPolicy: () => Promise<void>;
+  updateTeamPolicy: (policy: TeamPolicyDto) => Promise<void>;
+  runExportTeamBundle: (includeEncryptedVault: boolean) => Promise<TeamBundleExportDto | null>;
+  runImportTeamBundle: (
+    bundleJson: string,
+    overwriteExisting: boolean,
+  ) => Promise<TeamBundleImportResult | null>;
+
+  // Migration Wizard
+  runPreviewMigration: (format: ImportFormat, rawContent: string) => Promise<void>;
+  runApplyMigration: (
+    format: ImportFormat,
+    rawContent: string,
+    storeSecretsInVault: boolean,
+    targetFolder?: string,
+  ) => Promise<void>;
+  clearMigrationState: () => void;
+
+  // Collection Runner
+  setRunnerFolderPath: (folderPath: string) => void;
+  runCollectionSuite: (folderPath: string, envName: string, stopOnError?: boolean) => Promise<void>;
 
   // Overlay toggles
   setCommandPaletteOpen: (open: boolean) => void;
   setEnvDrawerOpen: (open: boolean) => void;
   setToolsDrawerOpen: (open: boolean) => void;
   setAiDrawerOpen: (open: boolean) => void;
+  setMigrationModalOpen: (open: boolean) => void;
+  setRunnerDrawerOpen: (open: boolean) => void;
 
   // Tools actions
   runImportCollection: (format: ImportFormat, rawContent: string) => Promise<void>;
@@ -116,7 +219,92 @@ interface WorkspaceState {
   sendApprovedAiPrompt: (expectedSourcePrompt?: string) => Promise<void>;
 }
 
-let envIdSeq = 10;
+let envIdSeq = 20;
+
+const DEFAULT_TEAM_POLICY: TeamPolicyDto = {
+  teamName: "Platform API Engineering",
+  organization: "Radome Labs",
+  aiPolicy: "local_only",
+  requireProdConfirmation: true,
+  productionEnvNames: ["prod", "production"],
+  defaultHeaders: [],
+  sharedNotes: "",
+};
+
+const DEFAULT_ENVIRONMENTS: EnvironmentFileDto[] = [
+  {
+    name: "base",
+    isProduction: false,
+    variables: { BASE_URL: "https://api.example.invalid", API_VERSION: "v1" },
+  },
+  {
+    name: "sandbox",
+    isProduction: false,
+    variables: { BASE_URL: "http://127.0.0.1:4100" },
+  },
+  {
+    name: "dev",
+    isProduction: false,
+    variables: { BASE_URL: "http://mock.invalid" },
+  },
+  {
+    name: "staging",
+    isProduction: false,
+    variables: { BASE_URL: "https://staging.example.invalid" },
+  },
+  {
+    name: "prod",
+    isProduction: true,
+    variables: { BASE_URL: "https://prod.example.invalid" },
+  },
+];
+
+function envsToVariables(envs: readonly EnvironmentFileDto[]): EnvironmentVariable[] {
+  const rows: EnvironmentVariable[] = [];
+  for (const env of envs) {
+    for (const [key, value] of Object.entries(env.variables)) {
+      rows.push({
+        id: `ev-${env.name}-${key}-${++envIdSeq}`,
+        key,
+        value,
+        layer: env.name,
+        enabled: true,
+      });
+    }
+  }
+  return rows;
+}
+
+function removeNodeById(nodes: readonly CollectionNode[], id: string): CollectionNode[] {
+  const out: CollectionNode[] = [];
+  for (const node of nodes) {
+    if (node.id === id) {
+      continue;
+    }
+    if (node.kind === "folder") {
+      out.push({ ...node, children: removeNodeById(node.children, id) });
+    } else {
+      out.push(node);
+    }
+  }
+  return out;
+}
+
+function renameNodeById(
+  nodes: readonly CollectionNode[],
+  id: string,
+  nextName: string,
+): CollectionNode[] {
+  return nodes.map((node) => {
+    if (node.id === id) {
+      return { ...node, name: nextName };
+    }
+    if (node.kind === "folder") {
+      return { ...node, children: renameNodeById(node.children, id, nextName) };
+    }
+    return node;
+  });
+}
 
 const PROVIDER_DEFAULTS: Record<
   AiProviderKind,
@@ -138,7 +326,8 @@ const PROVIDER_DEFAULTS: Record<
     schemaOnlyDefault: true,
   },
   gemini: {
-    endpoint: "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent",
+    endpoint:
+      "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent",
     model: "gemini-2.5-flash",
     schemaOnlyDefault: true,
   },
@@ -171,24 +360,66 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     ai_policy: "local_only",
     path: "./workspace",
   },
+  workspaceReady: false,
+  startupStatus: "Initializing encrypted vault & workspace...",
+  theme: "dark",
   tree: [],
   sidebarFilter: "",
   activeEnv: "dev",
+  environments: DEFAULT_ENVIRONMENTS,
   envVariables: [
-    { id: "ev-1", key: "BASE_URL", value: "https://api.example.invalid", layer: "base", enabled: true },
+    {
+      id: "ev-1",
+      key: "BASE_URL",
+      value: "https://api.example.invalid",
+      layer: "base",
+      enabled: true,
+    },
     { id: "ev-2", key: "BASE_URL", value: "http://mock.invalid", layer: "dev", enabled: true },
-    { id: "ev-3", key: "BASE_URL", value: "https://staging.example.invalid", layer: "staging", enabled: true },
-    { id: "ev-4", key: "BASE_URL", value: "https://prod.example.invalid", layer: "prod", enabled: true },
+    { id: "ev-2b", key: "BASE_URL", value: "http://127.0.0.1:4100", layer: "sandbox", enabled: true },
+    {
+      id: "ev-3",
+      key: "BASE_URL",
+      value: "https://staging.example.invalid",
+      layer: "staging",
+      enabled: true,
+    },
+    {
+      id: "ev-4",
+      key: "BASE_URL",
+      value: "https://prod.example.invalid",
+      layer: "prod",
+      enabled: true,
+    },
     { id: "ev-5", key: "API_VERSION", value: "v1", layer: "base", enabled: true },
   ],
+  runtimeEnvOverrides: {},
   vaultSecrets: [],
+  vaultStatus: null,
   revealedSecrets: {},
   vaultError: null,
+
+  teamPolicy: { ...DEFAULT_TEAM_POLICY },
+  lastTeamBundleExport: null,
+  lastTeamBundleImport: null,
+  teamError: null,
 
   commandPaletteOpen: false,
   envDrawerOpen: false,
   toolsDrawerOpen: false,
   aiDrawerOpen: false,
+  migrationModalOpen: false,
+  runnerDrawerOpen: false,
+
+  migrationPreview: null,
+  migrationApplyResult: null,
+  migrationBusy: false,
+  migrationError: null,
+
+  runnerFolderPath: "",
+  runnerReport: null,
+  runnerBusy: false,
+  runnerError: null,
 
   lastImportResult: null,
   openApiSpec: DEFAULT_OPENAPI_SPEC,
@@ -236,16 +467,52 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   aiResult: null,
 
   loadInitialWorkspace: async () => {
+    set({ startupStatus: "Initializing encrypted vault & workspace..." });
     try {
-      const [tree, vaultSecrets] = await Promise.all([
-        listWorkspaceTree(),
-        listVaultSecrets(),
+      const [treeRes, secretsRes, vaultStatusRes, policyRes, envsRes] = await Promise.allSettled([
+        typeof listWorkspaceTree === "function" ? listWorkspaceTree() : Promise.resolve([]),
+        typeof listVaultSecrets === "function" ? listVaultSecrets() : Promise.resolve([]),
+        typeof getVaultStatus === "function" ? getVaultStatus() : Promise.resolve(null),
+        typeof getTeamPolicy === "function" ? getTeamPolicy() : Promise.resolve(null),
+        typeof listEnvironments === "function" ? listEnvironments() : Promise.resolve([]),
       ]);
-      set({ tree, vaultSecrets });
+
+      const patch: Partial<WorkspaceState> = {
+        workspaceReady: true,
+        startupStatus: "Workspace ready",
+      };
+      if (treeRes.status === "fulfilled") {
+        patch.tree = treeRes.value;
+      }
+      if (secretsRes.status === "fulfilled") {
+        patch.vaultSecrets = secretsRes.value;
+      }
+      if (vaultStatusRes.status === "fulfilled" && vaultStatusRes.value) {
+        patch.vaultStatus = vaultStatusRes.value;
+      }
+      if (policyRes.status === "fulfilled" && policyRes.value) {
+        patch.teamPolicy = policyRes.value;
+      }
+      if (envsRes.status === "fulfilled" && envsRes.value.length > 0) {
+        patch.environments = envsRes.value;
+        patch.envVariables = envsToVariables(envsRes.value);
+        const currentActive = get().activeEnv;
+        if (!envsRes.value.some((e) => e.name === currentActive)) {
+          patch.activeEnv =
+            envsRes.value.find((e) => e.name === "sandbox")?.name ??
+            envsRes.value.find((e) => !e.isProduction)?.name ??
+            envsRes.value[0]?.name ??
+            currentActive;
+        }
+      }
+      set(patch);
     } catch {
-      // Keep graceful defaults when backend commands are not yet wired.
+      set({ workspaceReady: true, startupStatus: "Workspace ready" });
     }
   },
+
+  setTheme: (theme) => set({ theme }),
+  toggleTheme: () => set((state) => ({ theme: state.theme === "dark" ? "light" : "dark" })),
 
   initWorkspace: async (path, name) => {
     const cfg = await initRadomeWorkspace(path, name);
@@ -256,10 +523,45 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     const cfg = await openRadomeWorkspace(path);
     const tree = await listWorkspaceTree();
     set({ workspace: { ...cfg, path }, tree });
+    await Promise.allSettled([
+      get().refreshEnvironments(),
+      get().refreshVaultStatus(),
+      get().refreshTeamPolicy(),
+    ]);
   },
 
   setSidebarFilter: (sidebarFilter) => set({ sidebarFilter }),
   setActiveEnv: (activeEnv) => set({ activeEnv }),
+
+  isActiveEnvProduction: () => {
+    const { activeEnv, environments, teamPolicy } = get();
+    const envMeta = environments.find((e) => e.name === activeEnv);
+    if (envMeta) {
+      return envMeta.isProduction || isProductionEnvName(activeEnv, teamPolicy.productionEnvNames);
+    }
+    return isProductionEnvName(activeEnv, teamPolicy.productionEnvNames);
+  },
+
+  getEffectiveEnvVars: (envName) => {
+    const { activeEnv, envVariables, runtimeEnvOverrides } = get();
+    const target = envName ?? activeEnv;
+    const resolved: Record<string, string> = {};
+    for (const layer of ["base", target]) {
+      for (const v of envVariables) {
+        if (v.enabled && v.layer === layer && v.key.trim()) {
+          resolved[v.key.trim()] = v.value;
+        }
+      }
+    }
+    return { ...resolved, ...runtimeEnvOverrides };
+  },
+
+  applyRuntimeEnvMutations: (mutations) => {
+    if (!mutations || Object.keys(mutations).length === 0) return;
+    set((state) => ({
+      runtimeEnvOverrides: { ...state.runtimeEnvOverrides, ...mutations },
+    }));
+  },
 
   addEnvVariable: (layer) =>
     set((state) => ({
@@ -279,25 +581,236 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       envVariables: state.envVariables.filter((v) => v.id !== id),
     })),
 
+  refreshEnvironments: async () => {
+    try {
+      const envs = await listEnvironments();
+      if (envs.length > 0) {
+        set({ environments: envs, envVariables: envsToVariables(envs) });
+      }
+    } catch {
+      // Preserve in-memory defaults
+    }
+  },
+
+  createEnvironment: async (name, isProduction) => {
+    const clean = name.trim().toLowerCase().replace(/[^a-z0-9_-]/g, "-");
+    if (!clean) return;
+    const env: EnvironmentFileDto = {
+      name: clean,
+      isProduction,
+      variables: { BASE_URL: isProduction ? "https://prod.example.invalid" : "http://127.0.0.1:4100" },
+    };
+    const saved = await saveEnvironment(env);
+    set((state) => {
+      const exists = state.environments.some((e) => e.name === saved.name);
+      const nextEnvs = exists
+        ? state.environments.map((e) => (e.name === saved.name ? saved : e))
+        : [...state.environments, saved];
+      const nextVars = [
+        ...state.envVariables.filter((v) => v.layer !== saved.name),
+        ...envsToVariables([saved]),
+      ];
+      return {
+        environments: nextEnvs,
+        envVariables: nextVars,
+        activeEnv: saved.name,
+      };
+    });
+  },
+
+  persistEnvironment: async (name) => {
+    const { environments, envVariables } = get();
+    const existing = environments.find((e) => e.name === name);
+    const variables: Record<string, string> = {};
+    for (const v of envVariables) {
+      if (v.enabled && v.layer === name && v.key.trim()) {
+        variables[v.key.trim()] = v.value;
+      }
+    }
+    const dto: EnvironmentFileDto = {
+      name,
+      isProduction: existing?.isProduction ?? isProductionEnvName(name),
+      variables,
+    };
+    const saved = await saveEnvironment(dto);
+    set((state) => ({
+      environments: state.environments.some((e) => e.name === saved.name)
+        ? state.environments.map((e) => (e.name === saved.name ? saved : e))
+        : [...state.environments, saved],
+    }));
+  },
+
+  toggleEnvironmentProduction: async (name) => {
+    const { environments, envVariables } = get();
+    const existing = environments.find((e) => e.name === name);
+    const nextIsProd = !(existing?.isProduction ?? isProductionEnvName(name));
+    const variables: Record<string, string> = {};
+    for (const v of envVariables) {
+      if (v.enabled && v.layer === name && v.key.trim()) {
+        variables[v.key.trim()] = v.value;
+      }
+    }
+    const saved = await saveEnvironment({ name, isProduction: nextIsProd, variables });
+    set((state) => ({
+      environments: state.environments.some((e) => e.name === saved.name)
+        ? state.environments.map((e) => (e.name === saved.name ? saved : e))
+        : [...state.environments, saved],
+    }));
+  },
+
+  removeEnvironment: async (name) => {
+    if (name === "base") return;
+    await deleteEnvironment(name);
+    set((state) => ({
+      environments: state.environments.filter((e) => e.name !== name),
+      envVariables: state.envVariables.filter((v) => v.layer !== name),
+      activeEnv: state.activeEnv === name ? "base" : state.activeEnv,
+    }));
+  },
+
   addCollectionRequest: (req) =>
     set((state) => ({
       tree: [...state.tree, req],
     })),
 
-  refreshVaultSecrets: async () => {
+  saveRequestToWorkspace: async (relativePath, spec) => {
+    const savedNode = await saveWorkspaceRequest(relativePath, spec);
     try {
-      const vaultSecrets = await listVaultSecrets();
-      set({ vaultSecrets, vaultError: null });
+      const tree = await listWorkspaceTree();
+      set({ tree });
+    } catch {
+      set((state) => ({ tree: [...state.tree, savedNode] }));
+    }
+    return savedNode;
+  },
+
+  deleteRequestFromWorkspace: async (id, relativePath) => {
+    if (relativePath) {
+      try {
+        await deleteWorkspaceRequest(relativePath);
+      } catch {
+        // Still remove optimistically from local tree if draft
+      }
+    }
+    set((state) => ({ tree: removeNodeById(state.tree, id) }));
+  },
+
+  renameCollectionNode: (id, nextName) => {
+    const clean = nextName.trim();
+    if (!clean) return;
+    set((state) => ({ tree: renameNodeById(state.tree, id, clean) }));
+  },
+
+  duplicateCollectionRequest: (req) => {
+    const copy: CollectionRequestItem = {
+      ...req,
+      id: `req-dup-${Date.now()}`,
+      name: `${req.name} (Copy)`,
+      relativePath: undefined,
+    };
+    set((state) => ({ tree: [...state.tree, copy] }));
+    return copy;
+  },
+
+  createFolderInWorkspace: async (name, parentPath = "") => {
+    const clean = name.trim();
+    if (!clean) return;
+    const cleanParent = parentPath.trim().replace(/^\/+|\/+$/g, "");
+    const slug =
+      clean
+        .toLowerCase()
+        .replace(/[^a-z0-9_-]+/g, "-")
+        .replace(/^-+|-+$/g, "") || "folder";
+    const fallbackPath = cleanParent ? `${cleanParent}/${slug}` : slug;
+    try {
+      const folder = await createWorkspaceFolder(cleanParent, clean);
+      const tree = await listWorkspaceTree();
+      set({ tree: tree.length > 0 ? tree : [...get().tree, folder] });
+    } catch {
+      set((state) => ({
+        tree: [
+          ...state.tree,
+          {
+            id: `fld-local-${Date.now()}`,
+            kind: "folder",
+            name: clean,
+            children: [],
+            relativePath: fallbackPath,
+          },
+        ],
+      }));
+    }
+  },
+
+  refreshVaultStatus: async () => {
+    try {
+      const vaultStatus = await getVaultStatus();
+      set({ vaultStatus, vaultError: null });
     } catch (err) {
       set({ vaultError: err instanceof Error ? err.message : String(err) });
+    }
+  },
+
+  refreshVaultSecrets: async () => {
+    try {
+      const [vaultSecrets, vaultStatus] = await Promise.all([
+        listVaultSecrets(),
+        typeof getVaultStatus === "function" ? getVaultStatus().catch(() => null) : Promise.resolve(null),
+      ]);
+      set((state) => ({
+        vaultSecrets,
+        vaultStatus: vaultStatus ?? state.vaultStatus,
+        vaultError: null,
+      }));
+    } catch (err) {
+      set({ vaultError: err instanceof Error ? err.message : String(err) });
+    }
+  },
+
+  unlockOrInitVault: async (passphrase) => {
+    try {
+      const vaultStatus = await vaultUnlockOrInit(passphrase);
+      const vaultSecrets = await listVaultSecrets();
+      set({ vaultStatus, vaultSecrets, vaultError: null });
+      return true;
+    } catch (err) {
+      set({ vaultError: err instanceof Error ? err.message : String(err) });
+      return false;
+    }
+  },
+
+  lockVault: async () => {
+    try {
+      const vaultStatus = await vaultLock();
+      set({ vaultStatus, vaultSecrets: [], revealedSecrets: {}, vaultError: null });
+    } catch (err) {
+      set({ vaultError: err instanceof Error ? err.message : String(err) });
+    }
+  },
+
+  rotateVaultPassphrase: async (currentPassphrase, newPassphrase) => {
+    try {
+      const vaultStatus = await vaultRotatePassphrase(currentPassphrase, newPassphrase);
+      set({ vaultStatus, vaultError: null });
+      return true;
+    } catch (err) {
+      set({ vaultError: err instanceof Error ? err.message : String(err) });
+      return false;
     }
   },
 
   saveVaultSecret: async (name, value) => {
     try {
       await setVaultSecret(name, value);
-      const vaultSecrets = await listVaultSecrets();
-      set({ vaultSecrets, vaultError: null });
+      const [vaultSecrets, vaultStatus] = await Promise.all([
+        listVaultSecrets(),
+        typeof getVaultStatus === "function" ? getVaultStatus().catch(() => null) : Promise.resolve(null),
+      ]);
+      set((state) => ({
+        vaultSecrets,
+        vaultStatus: vaultStatus ?? state.vaultStatus,
+        vaultError: null,
+      }));
     } catch (err) {
       set({ vaultError: err instanceof Error ? err.message : String(err) });
     }
@@ -325,14 +838,132 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   removeVaultSecret: async (name) => {
     try {
       await deleteVaultSecret(name);
-      const vaultSecrets = await listVaultSecrets();
+      const [vaultSecrets, vaultStatus] = await Promise.all([
+        listVaultSecrets(),
+        typeof getVaultStatus === "function" ? getVaultStatus().catch(() => null) : Promise.resolve(null),
+      ]);
       set((state) => {
         const nextRevealed = { ...state.revealedSecrets };
         delete nextRevealed[name];
-        return { vaultSecrets, revealedSecrets: nextRevealed, vaultError: null };
+        return {
+          vaultSecrets,
+          vaultStatus: vaultStatus ?? state.vaultStatus,
+          revealedSecrets: nextRevealed,
+          vaultError: null,
+        };
       });
     } catch (err) {
       set({ vaultError: err instanceof Error ? err.message : String(err) });
+    }
+  },
+
+  refreshTeamPolicy: async () => {
+    try {
+      const teamPolicy = await getTeamPolicy();
+      set({ teamPolicy, teamError: null });
+    } catch (err) {
+      set({ teamError: err instanceof Error ? err.message : String(err) });
+    }
+  },
+
+  updateTeamPolicy: async (policy) => {
+    try {
+      const saved = await saveTeamPolicy(policy);
+      set((state) => ({
+        teamPolicy: saved,
+        workspace: { ...state.workspace, ai_policy: saved.aiPolicy },
+        teamError: null,
+      }));
+    } catch (err) {
+      set({ teamError: err instanceof Error ? err.message : String(err) });
+    }
+  },
+
+  runExportTeamBundle: async (includeEncryptedVault) => {
+    try {
+      const exported = await exportTeamBundle(includeEncryptedVault);
+      set({ lastTeamBundleExport: exported, teamError: null });
+      return exported;
+    } catch (err) {
+      set({ teamError: err instanceof Error ? err.message : String(err) });
+      return null;
+    }
+  },
+
+  runImportTeamBundle: async (bundleJson, overwriteExisting) => {
+    try {
+      const imported = await importTeamBundle(bundleJson, overwriteExisting);
+      set({ lastTeamBundleImport: imported, teamError: null });
+      await Promise.allSettled([
+        get().refreshTeamPolicy(),
+        get().refreshEnvironments(),
+        get().refreshVaultStatus(),
+      ]);
+      const tree = await listWorkspaceTree();
+      set({ tree });
+      return imported;
+    } catch (err) {
+      set({ teamError: err instanceof Error ? err.message : String(err) });
+      return null;
+    }
+  },
+
+  runPreviewMigration: async (format, rawContent) => {
+    set({ migrationBusy: true, migrationError: null, migrationApplyResult: null });
+    try {
+      const preview = await previewMigration(format, rawContent);
+      set({ migrationPreview: preview, migrationBusy: false });
+    } catch (err) {
+      set({
+        migrationPreview: null,
+        migrationError: err instanceof Error ? err.message : String(err),
+        migrationBusy: false,
+      });
+    }
+  },
+
+  runApplyMigration: async (format, rawContent, storeSecretsInVault, targetFolder) => {
+    set({ migrationBusy: true, migrationError: null });
+    try {
+      const result = await applyMigration(format, rawContent, storeSecretsInVault, targetFolder);
+      const [tree] = await Promise.all([
+        listWorkspaceTree(),
+        get().refreshEnvironments(),
+        get().refreshVaultSecrets(),
+      ]);
+      set({
+        migrationApplyResult: result,
+        tree,
+        migrationBusy: false,
+      });
+    } catch (err) {
+      set({
+        migrationError: err instanceof Error ? err.message : String(err),
+        migrationBusy: false,
+      });
+    }
+  },
+
+  clearMigrationState: () =>
+    set({
+      migrationPreview: null,
+      migrationApplyResult: null,
+      migrationError: null,
+      migrationBusy: false,
+    }),
+
+  setRunnerFolderPath: (runnerFolderPath) => set({ runnerFolderPath }),
+
+  runCollectionSuite: async (folderPath, envName, stopOnError = false) => {
+    set({ runnerBusy: true, runnerError: null, runnerFolderPath: folderPath });
+    try {
+      const report = await runCollection(folderPath, envName, stopOnError);
+      set({ runnerReport: report, runnerBusy: false });
+    } catch (err) {
+      set({
+        runnerError: err instanceof Error ? err.message : String(err),
+        runnerBusy: false,
+      });
     }
   },
 
@@ -340,6 +971,8 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   setEnvDrawerOpen: (envDrawerOpen) => set({ envDrawerOpen }),
   setToolsDrawerOpen: (toolsDrawerOpen) => set({ toolsDrawerOpen }),
   setAiDrawerOpen: (aiDrawerOpen) => set({ aiDrawerOpen }),
+  setMigrationModalOpen: (migrationModalOpen) => set({ migrationModalOpen }),
+  setRunnerDrawerOpen: (runnerDrawerOpen) => set({ runnerDrawerOpen }),
 
   runImportCollection: async (format, rawContent) => {
     const result = await importCollection(format, rawContent);

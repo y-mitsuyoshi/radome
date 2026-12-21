@@ -1,5 +1,64 @@
 @import "tailwindcss";
 
+:root {
+  --radome-canvas: #0b1120;
+  --radome-surface: #0f172a;
+  --radome-elevated: #131d33;
+  --radome-border: #24324e;
+  --radome-accent: #22d3ee;
+  --radome-secondary: #6366f1;
+  --radome-text: #e2e8f0;
+  --radome-muted: #94a3b8;
+}
+
+html.radome-light {
+  --radome-canvas: #f8fafc;
+  --radome-surface: #ffffff;
+  --radome-elevated: #f1f5f9;
+  --radome-border: #cbd5e1;
+  --radome-accent: #0891b2;
+  --radome-secondary: #4f46e5;
+  --radome-text: #0f172a;
+  --radome-muted: #475569;
+  color-scheme: light;
+}
+
+html.radome-light,
+html.radome-light body {
+  background-color: #f8fafc;
+  color: #0f172a;
+}
+
+/* Light-mode surface remap for dark slate utility classes so Light Mode stays crisp without localStorage */
+html.radome-light .radome-app-shell {
+  filter: none;
+  background-color: #f8fafc;
+  color: #0f172a;
+}
+
+html.radome-light .radome-surface-canvas {
+  background-color: #f8fafc !important;
+  color: #0f172a !important;
+}
+
+html.radome-light .radome-surface-panel {
+  background-color: #ffffff !important;
+  border-color: #cbd5e1 !important;
+  color: #0f172a !important;
+}
+
+html.radome-light .radome-surface-elevated {
+  background-color: #f1f5f9 !important;
+  border-color: #cbd5e1 !important;
+  color: #0f172a !important;
+}
+
+html.radome-light .radome-input {
+  background-color: #ffffff !important;
+  border-color: #cbd5e1 !important;
+  color: #0f172a !important;
+}
+
 html,
 body,
 #root {
@@ -12,12 +71,32 @@ body,
 .cm-editor {
   height: 100%;
   font-size: 13px;
-  background-color: #09090b;
-  color: #e4e4e7;
+  background-color: var(--radome-canvas);
+  color: var(--radome-text);
 }
 
 .cm-gutters {
-  background-color: #18181b;
-  color: #71717a;
-  border-right: 1px solid #27272a;
+  background-color: var(--radome-surface);
+  color: var(--radome-muted);
+  border-right: 1px solid var(--radome-border);
+}
+
+.cm-activeLineGutter {
+  background-color: var(--radome-elevated);
+}
+
+@keyframes radome-glow-pulse {
+  0%,
+  100% {
+    opacity: 0.55;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.9;
+    transform: scale(1.04);
+  }
+}
+
+.radome-splash-glow {
+  animation: radome-glow-pulse 2.4s ease-in-out infinite;
 }

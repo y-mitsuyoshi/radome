@@ -24,13 +24,13 @@ radome/
 │   ├── radome-auth/            # Bearer/Basic, API Key, Digest (RFC 7616 SHA-256), Hawk, OAuth2 (PKCE/refresh/client-credentials/device/127.0.0.1 loopback), AWS SigV4, GCP JWT, HostTlsConfig
 │   ├── radome-script/          # rquickjs (QuickJS-NG) sandbox (32 MiB mem / 256 KiB stack / 3s timeout / no host OS access), radome.*/pm.*/insomnia.* shims, declarative assertions, JSON Schema validator, structural JSON diff
 │   ├── radome-mock/            # OpenAPI 3.0/3.1 linter, OpenAPI route generator, embedded axum mock server (path params, latency, bounded capture)
-│   ├── radome-compat/          # cURL, Insomnia v4/v5, Postman v2.1, Bruno (.bru), OpenAPI 3, HAR 1.2 importers & shell-safe secret-masked code snippets (cURL/Rust/Go/TS/Python)
+│   ├── radome-compat/          # cURL, Insomnia v4/v5, Postman v2.1 + Env, Bruno (.bru), OpenAPI 3, HAR 1.2 migration & shell-safe secret-masked snippets (cURL/Rust/Go/TS/Python/Swift/Kotlin)
 │   ├── radome-ai/              # Workspace AI policy (disabled/local_only/cloud_allowed), 4-stage SecretScrubber, compile-time ScrubbedPromptRequest, Schema-Only mode, redirect-blocking HttpAiProvider (OpenAI/OpenRouter/Anthropic/Gemini/Ollama/OpenAI-compatible)
-│   ├── radome-app-core/        # Shared Tauri-free IPC core (`AppCoreState`, all 28 command handlers, payload spill/URI helpers) used by both `radome-desktop` and `radome-server`
-│   ├── radome-server/          # Headless Axum web-bridge server serving unmodified `apps/desktop/dist` with runtime-only `window.__TAURI_INTERNALS__` shim & CSRF/token guards
-│   ├── radome-sandbox/         # Local multi-protocol sandbox target (HTTP/GraphQL/SSE/gRPC/WebSocket) for zero-dependency hands-on testing
-│   └── radome-cli/             # Headless `radome` CLI (`init`, `send`, `run` + JUnit/JSON + QuickJS/assertions, `import`, `snippet`, `lint`, `mock`)
-├── docker/demo-workspace/      # Pre-seeded Git-tracked demo workspace (collections, environments, OpenAPI 3.1 spec, echo.proto)
+│   ├── radome-app-core/        # Shared Tauri-free IPC core (`AppCoreState`, full command suite, encrypted vault, team bundles, migration wizard, cookie jar, collection runner, payload spill/URI helpers)
+│   ├── radome-server/          # Headless Axum web-bridge server serving unmodified `apps/desktop/dist` (incl. brand icons) with runtime-only `window.__TAURI_INTERNALS__` shim & CSRF/token guards
+│   ├── radome-sandbox/         # Local multi-protocol sandbox target (HTTP/GraphQL/SSE/gRPC/WebSocket, 11 image formats, multipart/binary/XML/form, Basic/Bearer/Digest auth, Cookies)
+│   └── radome-cli/             # Headless `radome` CLI (`init`, `send`, `run` + JUnit/JSON + QuickJS/assertions, `vault`, `bundle`, `migrate`, `import`, `snippet`, `lint`, `mock`)
+├── docker/demo-workspace/      # Pre-seeded Git-tracked demo workspace (.radome/team-policy.yaml, base/sandbox/production envs, collections, Insomnia/Postman samples, OpenAPI 3.1 spec, echo.proto)
 ├── Dockerfile                  # Multi-stage Node 22 + Rust + non-root Debian runtime image
 ├── docker-compose.yml          # One-command stack: Radome UI (`1420`) + OpenAPI Mock (`4010`) + Multi-protocol Sandbox (`4020-4022`)
 ├── apps/desktop/               # Tauri v2 + Vite + React 19 + TypeScript + CodeMirror 6 + Tailwind v4
@@ -100,35 +100,64 @@ docker compose up -d --build
 | --- | --- | --- | --- |
 | `radome` | `http://127.0.0.1:1420` | `http://radome:1420` | Production React/CM6 UI + real Rust IPC bridge (`/__radome_ipc/*`, `/__radome_payload/*`, `/healthz`) |
 | `mock` | `http://127.0.0.1:4010` | `http://mock:4010` | `radome mock` serving `/workspace/specs/openapi.yaml` (`/v1/health`, `/v1/users`, `/v1/orders`) |
-| `sandbox` (HTTP/GQL/SSE) | `http://127.0.0.1:4020` | `http://sandbox:4020` | `/echo`, `/redirect-strip`, `/large` (>320 KiB spill), `/html`, `/status/{code}`, `/graphql`, `/sse`, `/healthz` |
+| `sandbox` (HTTP/GQL/SSE) | `http://127.0.0.1:4020` | `http://sandbox:4020` | `/echo`, `/redirect-strip`, `/large` (>320 KiB spill), `/html`, `/image/{ext}` (11 formats), `/upload` (multipart), `/binary` (up to 16 MiB), `/xml`, `/form`, `/auth/{basic,bearer,digest}`, `/cookies/{set,echo}`, `/status/{code}`, `/graphql`, `/sse`, `/healthz` |
 | `sandbox` (gRPC) | `http://127.0.0.1:4021` | `http://sandbox:4021` | Tonic gRPC `radome.sandbox.v1.EchoService/Echo` matching `/workspace/protos/echo.proto` |
 | `sandbox` (WebSocket) | `ws://127.0.0.1:4022` | `ws://sandbox:4022` | `tokio-tungstenite` text & binary echo server |
 
 ### Hands-On Demo Walkthrough
 
-1. Open **http://127.0.0.1:1420** in your browser. The pre-seeded `/workspace` demo collections and a sample vault secret (`DEMO_API_KEY`) load automatically.
-2. **HTTP Echo & Assertions**: Click **Sandbox Live Targets -> Echo POST (JSON)** and press **Send** (`Ctrl/Cmd+Enter`). Inspect status, JSON body, headers, and timing waterfall.
+1. **Launch & Splash Screen**: Open **http://127.0.0.1:1420** in your browser. Radome displays the unified brand splash screen and loads `/workspace` with `.radome/team-policy.yaml`, `base`/`sandbox`/`production` environments, ready-to-click collections, and a pre-seeded vault secret (`DEMO_API_KEY`).
+2. **HTTP Echo, Multi-Request Tabs & Assertions**: Click **Sandbox Live Targets -> Echo POST (JSON)** and press **Send** (`Ctrl/Cmd+Enter`). Open additional requests in tabs, switch between them, edit and save (`Ctrl/Cmd+S`), or paste any `curl ...` command directly into the URL bar to auto-import.
 3. **256 KiB Spill & Virtualized Range IPC**: Click **Large 320 KiB Spill Test** (`GET http://sandbox:4020/large`) and send. Verify the badge shows `Spilled (Range IPC)` and scroll smoothly through 3,200 lines fetched on demand via binary `read_payload_lines`.
-4. **Sandboxed HTML Preview**: Click **HTML Sandbox Preview Test** (`GET http://sandbox:4020/html`), switch response view to **HTML**, and verify `<iframe sandbox="">` blocks the inline `<script>` (`Script status: BLOCKED (safe)`).
-5. **Cross-Origin Redirect Auth Stripping**: Click **Redirect Auth Strip Test (302)** (`GET http://sandbox:4020/redirect-strip`). `sandbox` redirects (`302`) to `http://sandbox-alt:4020/echo`; inspect the returned `headers` JSON to confirm `authorization` and `cookie` were stripped by `radome-protocols`.
-6. **Multi-Protocol Consoles**:
-   - **GraphQL**: Endpoint `http://sandbox:4020/graphql` -> click **Introspect**, then run `query { hello items { id name tag } }`.
-   - **gRPC**: Endpoint `http://sandbox:4021`, Proto path `/workspace/protos/echo.proto`, Service `radome.sandbox.v1.EchoService`, Method `Echo`, Payload `{"message":"hello","count":21,"tags":["docker"]}`.
-   - **WebSocket**: Connect to `ws://sandbox:4022/ws` and send text or binary frames.
-   - **SSE**: Connect to `http://sandbox:4020/sse` to stream 5 events and test the LLM delta chunk combiner.
-7. **Vault, SecretScrubber & Git Status**:
-   - Open **Vault & Env** to view/reveal/add secrets (`DEMO_API_KEY` is pre-seeded).
-   - Open **AI**, paste the revealed `DEMO_API_KEY` into the prompt, and run **Step 1: Dry-Run Scrub Preview** to verify `SecretScrubber` redacts it before any send. (Ollama on the host is reachable from the container via `host.docker.internal:11434`.)
-   - Open **Tools** to test OpenAPI linting, collection import, and live **Git Status** on `/workspace`.
+4. **Image Previews (11 Formats) & SVG/HTML Sandbox Isolation**:
+   - Open **Image Previews & Sandbox**:
+     - `01_png_preview` (`GET http://sandbox:4020/image/png`) and `02_webp_preview` (`GET http://sandbox:4020/image/webp`) render directly in the **Image** tab (with zoom, dimensions, format/size badges, and Download). You can also test `jpg`, `jpeg`, `gif`, `avif`, `bmp`, and `ico` via `/image/{ext}`.
+     - `03_svg_sandbox` (`GET http://sandbox:4020/image/svg`) and **HTML Sandbox Preview Test** (`GET http://sandbox:4020/html`) render strictly inside `<iframe sandbox="">` — verify inline `<script>` tags are blocked (`Script: BLOCKED (safe)`).
+     - Test non-browser-native formats (`GET http://sandbox:4020/image/tiff` and `GET http://sandbox:4020/image/heic`) to see the metadata + Download fallback card.
+5. **Native App Uploads & Body Formats (`form`, `multipart`, `binary`, `xml`)**:
+   - Open **Body Formats & Native Uploads**:
+     - `01_form_urlencoded` (`POST http://sandbox:4020/form`): sends `application/x-www-form-urlencoded` and echoes parsed fields.
+     - `02_xml_soap` (`POST http://sandbox:4020/xml`): sends a SOAP XML envelope, echoes well-formed `application/xml`, and lets you test XML pretty-printing and **XPath** filtering (e.g. `/response/status`).
+     - `03_native_binary_upload` (`POST http://sandbox:4020/binary`): demonstrates native iOS/mobile headers (`User-Agent`, `X-Device-Id`, `X-App-Version`, `X-Platform`). Switch to the **Binary** body tab to attach any local image/file (up to 16 MiB) and inspect returned `sha256` and magic-byte `detected_format`.
+     - Switch to `POST http://sandbox:4020/upload` with **Multipart** body mode to mix text fields and real file uploads (`png`/`jpg`/`webp`/etc.) and verify per-part `filename`, `content_type`, `size_bytes`, `sha256`, and `preview_text`.
+6. **Auth Schemes & Cookie Jar Round-Trip**:
+   - Open **Auth Verification (Basic / Bearer / Digest)**:
+     - `01_basic_auth` (`GET http://sandbox:4020/auth/basic`): verifies `demo:secret` (`Basic ZGVtbzpzZWNyZXQ=`).
+     - `02_bearer_secret` (`GET http://sandbox:4020/auth/bearer`): expands `{{ secret.DEMO_API_KEY }}` from the Vault and returns only a masked token prefix.
+     - `03_digest_auth` (`GET http://sandbox:4020/auth/digest`): select **Auth -> Digest** (`demo` / `secret`) and Send to complete the RFC 7616 SHA-256 `401` challenge -> authenticated `200` flow.
+   - Open **Cookie Jar Round-Trip**: send `01_set_cookie` (`GET http://sandbox:4020/cookies/set`), inspect the **Cookies** tab (`radome_sid=demo_session_42`), then send `02_echo_cookie` (`GET http://sandbox:4020/cookies/echo`) to verify automatic Cookie Jar attachment.
+   - Click **Redirect Auth Strip Test (302)** (`GET http://sandbox:4020/redirect-strip`) to verify cross-origin redirects (`sandbox` -> `sandbox-alt`) strip `Authorization` and `Cookie`.
+7. **Encrypted Vault, Production Guard & Team/Company Sharing**:
+   - Switch the active environment to **production** (`environments/production.yaml`, referencing `$secret:PROD_API_TOKEN`) to trigger the rose-red **PRODUCTION ENVIRONMENT** warning banner and mutating-request confirmation modal enforced by `.radome/team-policy.yaml`.
+   - Open **Vault & Env -> Encrypted Vault** to initialize/unlock `.radome/secrets.vault.enc` (Argon2id + XChaCha20-Poly1305), store/reveal secrets, rotate the passphrase, or lock the vault.
+   - Open **Vault & Env -> Team & Company Sharing** to edit `.radome/team-policy.yaml` and export/import a **Team Bundle** (with zero plaintext secrets; optional encrypted `.radome/secrets.vault.enc` inclusion).
+8. **1-Click Insomnia & Postman Migration Wizard**:
+   - Click **Migrate** in the header or sidebar and drop any sample file from `docker/demo-workspace/samples/`:
+     - `sample_insomnia_v4.json` (folders, Bearer/Basic auth, `{{ _.base_url }}` templates, environments with secret tokens, scripts)
+     - `sample_postman_v21.json` (nested folders, `{{baseUrl}}` / `{{$guid}}`, auth, form-urlencoded & JSON bodies, `pm.test(...)`)
+     - `sample_postman_env.json` (environment variables with `type: "secret"` auto-detected for Vault storage)
+   - Review the dry-run preview (detected secrets are masked and converted to `{{ secret.* }}`) and click **Migrate into Workspace**.
+9. **Multi-Protocol Consoles, Collection Runner & AI Scrubber**:
+   - **GraphQL**: `http://sandbox:4020/graphql` -> **Introspect** -> `query { hello items { id name tag } }`.
+   - **gRPC**: `http://sandbox:4021`, Proto `/workspace/protos/echo.proto`, Service `radome.sandbox.v1.EchoService`, Method `Echo`, Payload `{"message":"hello","count":21,"tags":["docker"]}`.
+   - **WebSocket**: `ws://sandbox:4022/ws` text/binary echo; **SSE**: `http://sandbox:4020/sse` 5-event LLM delta stream.
+   - **AI Scrubber**: open **AI**, paste a revealed secret, and run **Step 1: Dry-Run Scrub Preview** to verify `SecretScrubber` redacts it before any send (host Ollama is reachable at `host.docker.internal:11434`).
+   - **Tools**: generate secret-masked snippets (cURL, Rust, Go, TypeScript, Python, **Swift `URLSession`**, **Kotlin `OkHttp`**), lint OpenAPI specs, run collections, and inspect Git status on `/workspace`.
 
 ### Running the Headless `radome` CLI Inside Docker
 
 ```bash
 # Run the full demo collection (including Rust assertions + QuickJS post-response scripts)
-docker compose exec radome radome run /workspace/collections --env docker
+docker compose exec radome radome run /workspace/collections --env sandbox
 
-# Send a single templated request using environments/docker.yaml
-docker compose exec radome radome send "{{ env.BASE_URL }}/echo" --env docker --workspace /workspace
+# Send a single templated request using environments/sandbox.yaml
+docker compose exec radome radome send "{{ env.BASE_URL }}/echo" --env sandbox --workspace /workspace
+
+# Dry-run 1-click migration of a sample Postman v2.1 collection
+docker compose exec radome radome migrate /workspace/samples/sample_postman_v21.json --workspace /workspace --dry-run
+
+# Export a zero-plaintext team bundle from the demo workspace
+docker compose exec radome radome bundle export --workspace /workspace --output /tmp/radome-team-bundle.json
 
 # Lint the demo OpenAPI 3.1 specification
 docker compose exec radome radome lint /workspace/specs/openapi.yaml
@@ -164,3 +193,10 @@ All actions are pinned to commit SHAs with version comments. Top-level workflow 
 | `cargo-deny` | Ubuntu | Two `cargo deny check` steps using root `deny.toml`: root workspace and `--manifest-path apps/desktop/src-tauri/Cargo.toml` (`rust-version: "1.89"`) |
 | `tauri-check` | Ubuntu / macOS / Windows | `cargo fmt --check`; Linux installs `pkg-config`, `libdbus-1-dev`, WebKitGTK/GTK dev deps; builds frontend; `cargo check --locked`, `cargo clippy --locked --all-targets -- -D warnings`, `cargo test --locked` |
 | `security-audit` | Ubuntu | `rustsec/audit-check@v2` (SHA-pinned) |
+
+## License, Third-Party Notices & Trademark Disclaimer
+
+- **Dual License**: Radome is dual-licensed under the **MIT License** ([LICENSE-MIT](LICENSE-MIT)) or the **Apache License, Version 2.0** ([LICENSE-APACHE](LICENSE-APACHE)), at your option, permitting both open-source and commercial use.
+- **Third-Party Notices**: Full attribution and commercial-license compliance inventory for Rust crates, Tauri dependencies, npm packages, and Docker runtime components are documented in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+- **Legal, Privacy & Export Compliance**: See [LEGAL.md](LEGAL.md) for trademark notices, local-first privacy posture, cryptographic export-compliance notes, and authorized-use guidelines.
+- **Trademark Disclaimer**: Radome is an independent project and is **not affiliated with, sponsored by, or endorsed by** Kong Inc. (Insomnia), Postman, Inc. (Postman), Bruno, OpenAI, Anthropic, Google, Amazon Web Services (AWS), Microsoft, Apple, Ollama, or any other third-party provider mentioned in this repository. All product names, logos, and trademarks are the property of their respective owners and are referenced strictly for nominative format-compatibility and interoperability descriptions.

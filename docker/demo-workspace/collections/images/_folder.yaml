@@ -1,0 +1,7 @@
+schema_version: 1
+name: Image Previews & Sandbox
+sort_order: 3
+headers:
+  - name: X-Radome-Demo
+    value: image-preview-suite
+    enabled: true

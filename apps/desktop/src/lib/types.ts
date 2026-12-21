@@ -2,7 +2,9 @@ export type ProtocolKind = "http" | "graphql" | "grpc" | "websocket" | "sse" | "
 
 export type WorkspaceAiPolicy = "disabled" | "local_only" | "cloud_allowed";
 
-export type EnvironmentLayerName = "base" | "dev" | "staging" | "prod";
+export type ThemeMode = "dark" | "light";
+
+export type EnvironmentLayerName = string;
 
 export type BodyMode = "json" | "xml" | "raw" | "form" | "multipart" | "binary";
 
@@ -11,10 +13,14 @@ export type AuthType =
   | "bearer"
   | "basic"
   | "digest"
+  | "hawk"
   | "api_key"
+  | "oauth2"
   | "oauth2_pkce"
   | "aws_sigv4"
   | "gcp_jwt";
+
+export type OAuth2GrantType = "client_credentials" | "authorization_code" | "refresh_token";
 
 export interface AuthConfig {
   type: AuthType;
@@ -22,19 +28,34 @@ export interface AuthConfig {
   username?: string;
   password?: string;
   realm?: string;
+  hawkId?: string;
+  hawkKey?: string;
+  hawkAlgorithm?: "sha256" | "sha1";
+  hawkExt?: string;
+  hawkIncludePayloadHash?: boolean;
   apiKeyName?: string;
   apiKeyValue?: string;
-  apiKeyIn?: "header" | "query";
+  apiKeyIn?: "header" | "query" | "cookie";
+  oauthGrantType?: OAuth2GrantType;
   oauthAuthUrl?: string;
   oauthTokenUrl?: string;
   oauthClientId?: string;
+  oauthClientSecret?: string;
   oauthScope?: string;
+  oauthRedirectUri?: string;
+  oauthRefreshToken?: string;
+  oauthAccessToken?: string;
   awsAccessKeyId?: string;
   awsSecretKeyRef?: string;
+  awsSessionToken?: string;
   awsRegion?: string;
   awsService?: string;
   gcpServiceAccountEmail?: string;
   gcpAudience?: string;
+  gcpScopes?: string;
+  gcpPrivateKeyId?: string;
+  gcpSigningSecret?: string;
+  gcpPrivateKeyRef?: string;
 }
 
 export interface TlsConfig {
@@ -59,6 +80,22 @@ export interface KeyValueRow {
   name: string;
   value: string;
   enabled: boolean;
+  kind?: "text" | "file";
+  filePath?: string;
+  fileName?: string;
+  dataBase64?: string;
+  contentType?: string;
+  previewDataUrl?: string;
+}
+
+export interface MultipartFieldDto {
+  name: string;
+  value?: string;
+  kind?: "text" | "file";
+  filePath?: string;
+  fileName?: string;
+  dataBase64?: string;
+  contentType?: string;
 }
 
 export interface CookieEntry {
@@ -69,6 +106,7 @@ export interface CookieEntry {
   value: string;
   httpOnly: boolean;
   secure: boolean;
+  expiresAt?: string | null;
 }
 
 export interface TimingBreakdown {
@@ -105,8 +143,55 @@ export interface ExecuteHttpArgs {
   tls?: TlsConfig;
   proxy?: ProxyConfig;
   bodyMode?: BodyMode;
-  multipartFields?: Array<[string, string]>;
+  multipartFields?: Array<[string, string] | MultipartFieldDto>;
   binaryFilePath?: string;
+  binaryDataBase64?: string;
+  binaryFileName?: string;
+  binaryContentType?: string;
+  envName?: string;
+  envOverrides?: Record<string, string>;
+  useCookieJar?: boolean;
+}
+
+export interface ResolvedPreviewArgs {
+  url: string;
+  headers: Array<[string, string]>;
+  envName?: string;
+  envOverrides?: Record<string, string>;
+}
+
+export interface ResolvedPreviewDto {
+  resolvedUrl: string;
+  maskedUrl: string;
+  resolvedHeaders: Array<[string, string]>;
+  unresolvedVars: string[];
+  isProduction: boolean;
+}
+
+export interface OAuth2FetchArgs {
+  grantType: OAuth2GrantType;
+  tokenUrl?: string;
+  authUrl?: string;
+  clientId: string;
+  clientSecret?: string;
+  scope?: string;
+  audience?: string;
+  refreshToken?: string;
+  redirectUri?: string;
+  code?: string;
+  codeVerifier?: string;
+  state?: string;
+}
+
+export interface OAuth2TokenDto {
+  accessToken: string;
+  tokenType: string;
+  expiresIn?: number | null;
+  refreshToken?: string | null;
+  scope?: string | null;
+  authorizeUrl?: string | null;
+  codeVerifier?: string | null;
+  state?: string | null;
 }
 
 export interface WorkspaceConfigDto {
@@ -127,6 +212,7 @@ export interface CollectionRequestItem {
   tags: string[];
   headers?: Array<[string, string]>;
   body?: string;
+  relativePath?: string;
 }
 
 export interface CollectionFolderItem {
@@ -134,6 +220,7 @@ export interface CollectionFolderItem {
   kind: "folder";
   name: string;
   children: CollectionNode[];
+  relativePath?: string;
 }
 
 export type CollectionNode = CollectionFolderItem | CollectionRequestItem;
@@ -146,10 +233,135 @@ export interface EnvironmentVariable {
   enabled: boolean;
 }
 
+export interface EnvironmentFileDto {
+  name: string;
+  isProduction: boolean;
+  variables: Record<string, string>;
+}
+
 export interface VaultSecretEntry {
   name: string;
   maskedPreview: string;
   updatedAt: string;
+}
+
+export interface VaultStatusDto {
+  exists: boolean;
+  unlocked: boolean;
+  secretCount: number;
+  vaultPath: string | null;
+  kdfSummary: string;
+}
+
+export interface TeamPolicyDto {
+  teamName: string;
+  organization: string;
+  aiPolicy: WorkspaceAiPolicy;
+  requireProdConfirmation: boolean;
+  productionEnvNames: string[];
+  defaultHeaders: Array<[string, string]>;
+  sharedNotes: string;
+}
+
+export interface TeamBundleExportDto {
+  bundleVersion: number;
+  exportedAt: string;
+  workspaceName: string;
+  includesEncryptedVault: boolean;
+  requestCount: number;
+  environmentCount: number;
+  specCount: number;
+  redactedSecretCount: number;
+  bundleJson: string;
+}
+
+export interface TeamBundleImportResult {
+  workspaceName: string;
+  requestsImported: number;
+  environmentsImported: number;
+  specsImported: number;
+  teamPolicyImported: boolean;
+  encryptedVaultImported: boolean;
+  skippedExisting: number;
+  warnings: string[];
+}
+
+export interface DetectedSecretPreview {
+  key: string;
+  source: string;
+  maskedPreview: string;
+}
+
+export interface MigrationPreviewRequest {
+  name: string;
+  method: string;
+  url: string;
+  folderPath: string[];
+  hasPreScript: boolean;
+  hasPostScript: boolean;
+  authSummary?: string | null;
+}
+
+export interface MigrationPreviewEnvironment {
+  name: string;
+  variableCount: number;
+  secretRefCount: number;
+  variableKeys: string[];
+}
+
+export interface MigrationPreviewDto {
+  detectedFormat: string;
+  sourceName?: string | null;
+  folders: string[];
+  requests: MigrationPreviewRequest[];
+  environments: MigrationPreviewEnvironment[];
+  detectedSecrets: DetectedSecretPreview[];
+  warnings: string[];
+}
+
+export interface MigrationApplyResult {
+  detectedFormat: string;
+  requestsWritten: number;
+  environmentsWritten: number;
+  secretsStored: number;
+  writtenPaths: string[];
+  warnings: string[];
+}
+
+export interface SaveWorkspaceRequestSpec {
+  id?: string;
+  name: string;
+  method: string;
+  url: string;
+  protocol?: ProtocolKind;
+  headers?: Array<[string, string]>;
+  body?: string | null;
+  tags?: string[];
+  sortOrder?: number;
+}
+
+export interface CollectionRunCaseResult {
+  id: string;
+  name: string;
+  relativePath: string;
+  method: string;
+  url: string;
+  passed: boolean;
+  status: number | null;
+  durationMs: number;
+  failures: string[];
+  logs: string[];
+}
+
+export interface CollectionRunReportDto {
+  folderPath: string;
+  envName: string | null;
+  total: number;
+  passed: number;
+  failed: number;
+  totalDurationMs: number;
+  stoppedEarly: boolean;
+  cases: CollectionRunCaseResult[];
 }
 
 export interface GraphQlRequestArgs {
@@ -285,8 +497,16 @@ export interface ExecutionHistoryEntry {
   summary: ExecutionSummary;
 }
 
-export type SnippetLanguage = "curl" | "rust" | "go" | "typescript" | "python";
-export type ImportFormat = "postman" | "insomnia" | "bruno" | "openapi" | "har" | "curl";
+export type SnippetLanguage = "curl" | "rust" | "go" | "typescript" | "python" | "swift" | "kotlin";
+export type ImportFormat =
+  | "auto"
+  | "postman"
+  | "postman_environment"
+  | "insomnia"
+  | "bruno"
+  | "openapi"
+  | "har"
+  | "curl";
 
 export interface ImportCollectionResult {
   format: ImportFormat;

@@ -2,11 +2,22 @@
 //!
 //! Exposes deterministic, zero-external-dependency endpoints for:
 //! - HTTP (`:4020`): `/echo`, `/redirect-strip`, `/large` (>320 KiB / 3,200+ lines),
-//!   `/html` (iframe sandbox test), `/status/{code}`, `/healthz`
+//!   `/html` (iframe sandbox test), `/status/{code}`, `/healthz`,
+//!   `/image/{ext}` (11 formats: png/jpg/jpeg/webp/gif/avif/bmp/ico/svg/tiff/heic),
+//!   `/upload` (`multipart/form-data`), `/binary` (raw binary up to 16 MiB),
+//!   `/xml` (XML/SOAP echo), `/form` (`application/x-www-form-urlencoded`),
+//!   `/auth/basic`, `/auth/bearer`, `/auth/digest` (RFC 7616 SHA-256),
+//!   `/cookies/set`, `/cookies/echo`
 //! - GraphQL (`POST :4020/graphql`): full `__schema` introspection + `hello`/`echo`/`items`/`createItem`
 //! - SSE (`GET :4020/sse`): 5 structured events including OpenAI-style delta chunks + `[DONE]`
 //! - gRPC (`:4021` via `tonic` + `prost-reflect`): `radome.sandbox.v1.EchoService/Echo`
 //! - WebSocket (`:4022` via `tokio-tungstenite`): echoes text/binary frames with server timestamp
+
+mod crypto_util;
+mod endpoints;
+mod media;
+
+pub use endpoints::MAX_SANDBOX_UPLOAD_BYTES;
 
 use std::collections::BTreeMap;
 use std::convert::Infallible;
@@ -18,7 +29,7 @@ use std::task::{Context, Poll};
 
 use axum::Router;
 use axum::body::{Body, Bytes};
-use axum::extract::{Path as AxumPath, Query, State};
+use axum::extract::{DefaultBodyLimit, Path as AxumPath, Query, State};
 use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE, LOCATION};
 use axum::http::{HeaderMap, Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
@@ -119,6 +130,22 @@ pub fn build_http_router(state: Arc<SandboxHttpState>) -> Router {
         .route("/status/{code}", get(status_code_handler))
         .route("/graphql", post(graphql_handler))
         .route("/sse", get(sse_handler))
+        .route("/image/{ext}", get(endpoints::image_handler))
+        .route(
+            "/upload",
+            post(endpoints::upload_handler).layer(DefaultBodyLimit::max(MAX_SANDBOX_UPLOAD_BYTES)),
+        )
+        .route(
+            "/binary",
+            post(endpoints::binary_handler).layer(DefaultBodyLimit::max(MAX_SANDBOX_UPLOAD_BYTES)),
+        )
+        .route("/xml", post(endpoints::xml_handler))
+        .route("/form", post(endpoints::form_handler))
+        .route("/auth/basic", get(endpoints::auth_basic_handler))
+        .route("/auth/bearer", get(endpoints::auth_bearer_handler))
+        .route("/auth/digest", get(endpoints::auth_digest_handler))
+        .route("/cookies/set", get(endpoints::cookies_set_handler))
+        .route("/cookies/echo", get(endpoints::cookies_echo_handler))
         .with_state(state)
 }
 
@@ -434,7 +461,7 @@ async fn sse_handler() -> Response {
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
-fn json_response(status: StatusCode, value: &Value) -> Response {
+pub(crate) fn json_response(status: StatusCode, value: &Value) -> Response {
     let body = serde_json::to_vec(value).unwrap_or_else(|_| b"{}".to_vec());
     Response::builder()
         .status(status)
@@ -443,7 +470,7 @@ fn json_response(status: StatusCode, value: &Value) -> Response {
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
-fn now_rfc3339() -> String {
+pub(crate) fn now_rfc3339() -> String {
     OffsetDateTime::now_utc()
         .format(&Rfc3339)
         .unwrap_or_else(|_| "1970-01-01T00:00:00Z".to_owned())
@@ -657,8 +684,15 @@ mod tests {
             let _ = serve_websocket(ws_listener).await;
         });
 
-        let spill_dir = tempfile::tempdir().unwrap();
-        let engine = HttpEngine::new(spill_dir.path().to_path_buf()).unwrap();
+        let spill_root = tempfile::tempdir().unwrap();
+        let spill_dir = spill_root.path().join("spill");
+        std::fs::create_dir(&spill_dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&spill_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let engine = HttpEngine::new(spill_dir).unwrap();
 
         // 1) HTTP /echo
         let echo_res = engine
@@ -768,5 +802,354 @@ mod tests {
         http_task.abort();
         grpc_task.abort();
         ws_task.abort();
+    }
+
+    async fn spawn_http_sandbox() -> (SocketAddr, tokio::task::JoinHandle<()>) {
+        let http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let http_addr = http_listener.local_addr().unwrap();
+        let state = Arc::new(SandboxHttpState::new(format!(
+            "http://localhost:{}/echo",
+            http_addr.port()
+        )));
+        let router = build_http_router(state);
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(http_listener, router).await;
+        });
+        (http_addr, handle)
+    }
+
+    #[tokio::test]
+    async fn image_endpoints_serve_all_eleven_formats_with_exact_content_types() {
+        let (addr, handle) = spawn_http_sandbox().await;
+        let client = reqwest::Client::new();
+
+        let cases = [
+            ("png", "image/png", &[0x89u8, b'P', b'N', b'G'][..]),
+            ("jpg", "image/jpeg", &[0xff, 0xd8, 0xff]),
+            ("jpeg", "image/jpeg", &[0xff, 0xd8, 0xff]),
+            ("webp", "image/webp", b"RIFF"),
+            ("gif", "image/gif", b"GIF89a"),
+            (
+                "avif",
+                "image/avif",
+                &[0x00, 0x00, 0x00, 0x20, b'f', b't', b'y', b'p'],
+            ),
+            ("bmp", "image/bmp", b"BM"),
+            ("ico", "image/vnd.microsoft.icon", &[0x00, 0x00, 0x01, 0x00]),
+            ("svg", "image/svg+xml", b"<svg"),
+            ("tiff", "image/tiff", &[0x49, 0x49, 0x2a, 0x00]),
+            (
+                "heic",
+                "image/heic",
+                &[0x00, 0x00, 0x00, 0x1c, b'f', b't', b'y', b'p'],
+            ),
+        ];
+
+        for (ext, expected_ct, expected_magic) in cases {
+            let res = client
+                .get(format!("http://{addr}/image/{ext}"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(res.status(), 200, "failed GET /image/{ext}");
+            assert_eq!(
+                res.headers()
+                    .get("content-type")
+                    .and_then(|v| v.to_str().ok()),
+                Some(expected_ct),
+                "wrong content-type for /image/{ext}"
+            );
+            let bytes = res.bytes().await.unwrap();
+            assert!(
+                bytes.starts_with(expected_magic),
+                "unexpected magic bytes for /image/{ext}"
+            );
+            if ext == "svg" {
+                let text = std::str::from_utf8(&bytes).unwrap();
+                assert!(
+                    text.contains("<script>"),
+                    "SVG fixture should include a <script> test tag for sandbox verification"
+                );
+            }
+        }
+
+        let missing = client
+            .get(format!("http://{addr}/image/nope"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(missing.status(), 404);
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn multipart_upload_parses_text_and_binary_parts_with_sha256() {
+        let (addr, handle) = spawn_http_sandbox().await;
+        let client = reqwest::Client::new();
+
+        let png = media::image_fixture_for_ext("png").unwrap().bytes;
+        let boundary = "RadomeTestBoundary7MA4YWxkTrZu0gW";
+        let mut body = Vec::new();
+        body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+        body.extend_from_slice(b"Content-Disposition: form-data; name=\"title\"\r\n\r\n");
+        body.extend_from_slice(b"Radome Avatar Upload\r\n");
+        body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+        body.extend_from_slice(
+            b"Content-Disposition: form-data; name=\"file\"; filename=\"avatar.png\"\r\n",
+        );
+        body.extend_from_slice(b"Content-Type: image/png\r\n\r\n");
+        body.extend_from_slice(png);
+        body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+
+        let res = client
+            .post(format!("http://{addr}/upload"))
+            .header(
+                "content-type",
+                format!("multipart/form-data; boundary={boundary}"),
+            )
+            .body(body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 200);
+        let payload: Value = res.json().await.unwrap();
+        assert_eq!(payload["ok"], true);
+        assert_eq!(payload["part_count"], 2);
+        assert_eq!(payload["parts"][0]["name"], "title");
+        assert!(payload["parts"][0]["filename"].is_null());
+        assert_eq!(payload["parts"][0]["preview_text"], "Radome Avatar Upload");
+        assert_eq!(payload["parts"][1]["name"], "file");
+        assert_eq!(payload["parts"][1]["filename"], "avatar.png");
+        assert_eq!(payload["parts"][1]["content_type"], "image/png");
+        assert_eq!(payload["parts"][1]["size_bytes"], png.len());
+        assert_eq!(payload["parts"][1]["sha256"], crypto_util::sha256_hex(png));
+        assert_eq!(payload["parts"][1]["detected_format"], "png");
+        assert!(payload["parts"][1]["preview_text"].is_null());
+
+        let bad = client
+            .post(format!("http://{addr}/upload"))
+            .header("content-type", "application/json")
+            .body("{}")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad.status(), 400);
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn binary_xml_and_form_endpoints_echo_structured_metadata() {
+        let (addr, handle) = spawn_http_sandbox().await;
+        let client = reqwest::Client::new();
+
+        // POST /binary
+        let webp = media::image_fixture_for_ext("webp").unwrap().bytes;
+        let bin_res = client
+            .post(format!("http://{addr}/binary"))
+            .header("content-type", "image/webp")
+            .header("user-agent", "RadomeiOS/2.1.0 (iPhone16,2; iOS 18.2)")
+            .header("x-device-id", "dev-ios-01")
+            .header("x-app-version", "2.1.0")
+            .body(webp.to_vec())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bin_res.status(), 200);
+        let bin_json: Value = bin_res.json().await.unwrap();
+        assert_eq!(bin_json["content_type"], "image/webp");
+        assert_eq!(bin_json["size_bytes"], webp.len());
+        assert_eq!(bin_json["sha256"], crypto_util::sha256_hex(webp));
+        assert_eq!(bin_json["detected_format"], "webp");
+        assert_eq!(
+            bin_json["native_headers"]["user-agent"],
+            "RadomeiOS/2.1.0 (iPhone16,2; iOS 18.2)"
+        );
+        assert_eq!(bin_json["native_headers"]["x-device-id"], "dev-ios-01");
+        assert_eq!(bin_json["native_headers"]["x-app-version"], "2.1.0");
+
+        // POST /xml
+        let soap =
+            r#"<soap:Envelope><soap:Body><Ping msg="hello & world"/></soap:Body></soap:Envelope>"#;
+        let xml_res = client
+            .post(format!("http://{addr}/xml"))
+            .header("content-type", "application/xml")
+            .body(soap)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(xml_res.status(), 200);
+        assert!(
+            xml_res
+                .headers()
+                .get("content-type")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .starts_with("application/xml")
+        );
+        let xml_text = xml_res.text().await.unwrap();
+        assert!(xml_text.contains("<status>ok</status>"));
+        assert!(xml_text.contains(&format!("<receivedBytes>{}</receivedBytes>", soap.len())));
+        assert!(xml_text.contains("&lt;soap:Envelope&gt;"));
+        assert!(xml_text.contains("hello &amp; world"));
+
+        // POST /form
+        let form_res = client
+            .post(format!("http://{addr}/form"))
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body("username=ada+lovelace&role=lead%2Farchitect&env=sandbox")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(form_res.status(), 200);
+        let form_json: Value = form_res.json().await.unwrap();
+        assert_eq!(
+            form_json["content_type"],
+            "application/x-www-form-urlencoded"
+        );
+        assert_eq!(form_json["fields"]["username"], "ada lovelace");
+        assert_eq!(form_json["fields"]["role"], "lead/architect");
+        assert_eq!(form_json["fields"]["env"], "sandbox");
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn auth_basic_bearer_and_digest_endpoints_verify_credentials() {
+        let (addr, handle) = spawn_http_sandbox().await;
+        let client = reqwest::Client::new();
+
+        // Basic 401 -> 200
+        let basic_401 = client
+            .get(format!("http://{addr}/auth/basic"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(basic_401.status(), 401);
+        assert_eq!(
+            basic_401
+                .headers()
+                .get("www-authenticate")
+                .and_then(|v| v.to_str().ok()),
+            Some(r#"Basic realm="radome-sandbox""#)
+        );
+
+        let basic_200 = client
+            .get(format!("http://{addr}/auth/basic"))
+            .header("authorization", "Basic ZGVtbzpzZWNyZXQ=")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(basic_200.status(), 200);
+        let basic_json: Value = basic_200.json().await.unwrap();
+        assert_eq!(basic_json["authenticated"], true);
+        assert_eq!(basic_json["username"], "demo");
+
+        // Bearer 401 -> 200 (masked prefix only)
+        let bearer_401 = client
+            .get(format!("http://{addr}/auth/bearer"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bearer_401.status(), 401);
+
+        let bearer_200 = client
+            .get(format!("http://{addr}/auth/bearer"))
+            .header("authorization", "Bearer rdm_live_supersecret999")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bearer_200.status(), 200);
+        let bearer_json: Value = bearer_200.json().await.unwrap();
+        assert_eq!(bearer_json["authenticated"], true);
+        assert_eq!(bearer_json["token_prefix"], "rdm_...");
+        assert!(!bearer_json.to_string().contains("supersecret999"));
+
+        // Digest RFC 7616 SHA-256 401 challenge -> 200 verified
+        let digest_401 = client
+            .get(format!("http://{addr}/auth/digest"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(digest_401.status(), 401);
+        let challenge = digest_401
+            .headers()
+            .get("www-authenticate")
+            .and_then(|v| v.to_str().ok())
+            .unwrap()
+            .to_owned();
+        assert!(challenge.contains(r#"realm="radome-sandbox""#));
+        assert!(challenge.contains(r#"nonce="radome-sandbox-nonce-01""#));
+        assert!(challenge.contains("algorithm=SHA-256"));
+
+        let ha1 = crypto_util::sha256_hex(b"demo:radome-sandbox:secret");
+        let ha2 = crypto_util::sha256_hex(b"GET:/auth/digest");
+        let nonce = "radome-sandbox-nonce-01";
+        let nc = "00000001";
+        let cnonce = "0a4f113b";
+        let digest_resp =
+            crypto_util::sha256_hex(format!("{ha1}:{nonce}:{nc}:{cnonce}:auth:{ha2}").as_bytes());
+        let digest_header = format!(
+            r#"Digest username="demo", realm="radome-sandbox", nonce="{nonce}", uri="/auth/digest", algorithm=SHA-256, qop=auth, nc={nc}, cnonce="{cnonce}", response="{digest_resp}""#
+        );
+
+        let digest_200 = client
+            .get(format!("http://{addr}/auth/digest"))
+            .header("authorization", digest_header)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(digest_200.status(), 200);
+        let digest_json: Value = digest_200.json().await.unwrap();
+        assert_eq!(digest_json["authenticated"], true);
+        assert_eq!(digest_json["algorithm"], "SHA-256");
+
+        // Digest wrong response -> 401
+        let digest_bad = client
+            .get(format!("http://{addr}/auth/digest"))
+            .header(
+                "authorization",
+                r#"Digest username="demo", realm="radome-sandbox", nonce="radome-sandbox-nonce-01", uri="/auth/digest", algorithm=SHA-256, qop=auth, nc=00000001, cnonce="0a4f113b", response="deadbeef""#,
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(digest_bad.status(), 401);
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn cookies_set_and_echo_endpoints_round_trip() {
+        let (addr, handle) = spawn_http_sandbox().await;
+        let client = reqwest::Client::new();
+
+        let cookie_set = client
+            .get(format!("http://{addr}/cookies/set"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(cookie_set.status(), 200);
+        let set_cookie = cookie_set
+            .headers()
+            .get("set-cookie")
+            .and_then(|v| v.to_str().ok())
+            .unwrap();
+        assert_eq!(set_cookie, "radome_sid=demo_session_42; Path=/; HttpOnly");
+
+        let cookie_echo = client
+            .get(format!("http://{addr}/cookies/echo"))
+            .header("cookie", "radome_sid=demo_session_42; theme=obsidian")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(cookie_echo.status(), 200);
+        let cookie_json: Value = cookie_echo.json().await.unwrap();
+        assert_eq!(cookie_json["has_radome_sid"], true);
+        assert_eq!(cookie_json["cookies"]["radome_sid"], "demo_session_42");
+        assert_eq!(cookie_json["cookies"]["theme"], "obsidian");
+
+        handle.abort();
     }
 }

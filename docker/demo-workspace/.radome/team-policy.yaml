@@ -1,0 +1,15 @@
+schema_version: 1
+team_name: "Radome Demo Team"
+organization: "Radome Labs"
+ai_policy: local_only
+require_prod_confirmation: true
+production_env_names:
+  - production
+  - prod
+default_headers:
+  - name: X-Radome-Team
+    value: radome-demo-team
+    enabled: true
+shared_notes: >-
+  Shared workspace policy for Radome Docker Demo. Keep Git commits free of plaintext secrets;
+  store credentials in .radome/secrets.vault.enc and reference them via $secret:<KEY> or {{ secret.<KEY> }}.

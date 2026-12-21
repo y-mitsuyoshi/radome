@@ -312,4 +312,89 @@ describe("useRadomeStore.sendRequest", () => {
     useRadomeStore.getState().updateQueryParam(firstId, { enabled: true });
     expect(useRadomeStore.getState().url).toBe("https://example.test/items?page=1&sort=asc");
   });
+
+  it("keeps query param ids unique when regenerating URL params while disabled rows are kept", () => {
+    useRadomeStore.setState({ queryParams: [], url: "" });
+    useRadomeStore.getState().setUrl("https://example.test/items?page=1&sort=asc");
+    const firstId = useRadomeStore.getState().queryParams[0]?.id ?? "";
+    useRadomeStore.getState().updateQueryParam(firstId, { enabled: false });
+
+    useRadomeStore.getState().setUrl("https://example.test/items?page=2&sort=desc");
+    const params = useRadomeStore.getState().queryParams;
+    expect(params).toHaveLength(3);
+    const ids = params.map((p) => p.id);
+    expect(new Set(ids).size).toBe(3);
+    expect(params.find((p) => p.id === firstId)?.enabled).toBe(false);
+    expect(params.filter((p) => p.enabled).map((p) => `${p.name}=${p.value}`)).toEqual([
+      "page=2",
+      "sort=desc",
+    ]);
+
+    useRadomeStore.getState().addQueryParam();
+    const allIds = useRadomeStore.getState().queryParams.map((p) => p.id);
+    expect(new Set(allIds).size).toBe(allIds.length);
+  });
+
+  it("resets stale headers to the default Accept header when a collection request has none", () => {
+    useRadomeStore.setState({
+      headers: [{ id: "hdr-stale", name: "Authorization", value: "Bearer stale", enabled: true }],
+    });
+    useRadomeStore.getState().loadFromCollectionRequest({
+      protocol: "http",
+      method: "GET",
+      url: "https://example.test/no-headers",
+    });
+    let headers = useRadomeStore.getState().headers;
+    expect(headers).toHaveLength(1);
+    expect(headers[0]).toMatchObject({ name: "Accept", value: "application/json", enabled: true });
+    expect(headers[0]?.id).not.toBe("hdr-stale");
+
+    useRadomeStore.setState({
+      headers: [{ id: "hdr-stale-2", name: "Authorization", value: "Bearer stale", enabled: true }],
+    });
+    useRadomeStore.getState().loadFromCollectionRequest({
+      protocol: "http",
+      method: "GET",
+      url: "https://example.test/empty-headers",
+      headers: [],
+    });
+    headers = useRadomeStore.getState().headers;
+    expect(headers).toHaveLength(1);
+    expect(headers[0]).toMatchObject({ name: "Accept", value: "application/json", enabled: true });
+
+    useRadomeStore.getState().loadFromCollectionRequest({
+      protocol: "http",
+      method: "POST",
+      url: "https://example.test/with-headers",
+      headers: [["X-Custom", "1"]],
+    });
+    headers = useRadomeStore.getState().headers;
+    expect(headers).toHaveLength(1);
+    expect(headers[0]).toMatchObject({
+      id: "hdr-col-1",
+      name: "X-Custom",
+      value: "1",
+      enabled: true,
+    });
+  });
+
+  it("treats lowercase method names case-insensitively when deciding whether to send a body", async () => {
+    executeMock.mockResolvedValue(summary());
+    useRadomeStore.setState({
+      method: "get",
+      url: "https://example.test/lower",
+      body: '{"name":"x"}',
+      bodyMode: "json",
+    });
+
+    await useRadomeStore.getState().sendRequest();
+    expect(executeMock.mock.calls[0]?.[0]).toMatchObject({ method: "get", body: null });
+
+    useRadomeStore.getState().setMethod("post");
+    await useRadomeStore.getState().sendRequest();
+    expect(executeMock.mock.calls[1]?.[0]).toMatchObject({
+      method: "post",
+      body: '{"name":"x"}',
+    });
+  });
 });

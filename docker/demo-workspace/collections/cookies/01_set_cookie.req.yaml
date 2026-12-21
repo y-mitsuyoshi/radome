@@ -1,0 +1,23 @@
+schema_version: 1
+id: req_01JDEMOCOOKIE0000000000001
+name: Set Session Cookie (HttpOnly)
+protocol: http
+sort_order: 1
+tags:
+  - cookies
+  - session
+http:
+  method: GET
+  url: http://sandbox:4020/cookies/set
+  headers:
+    - name: Accept
+      value: application/json
+      enabled: true
+assertions:
+  - target: status_eq
+    expected: 200
+  - target: header_exists
+    name: set-cookie
+  - target: json_path_eq
+    path: $.cookie_set
+    expected: radome_sid=demo_session_42

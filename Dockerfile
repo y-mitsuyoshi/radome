@@ -12,8 +12,12 @@ COPY apps/desktop/package.json apps/desktop/pnpm-lock.yaml ./
 RUN pnpm install --frozen-lockfile
 
 COPY apps/desktop/index.html apps/desktop/tsconfig.json apps/desktop/vite.config.ts ./
+COPY apps/desktop/public ./public
 COPY apps/desktop/src ./src
-RUN pnpm build
+RUN pnpm build \
+    && test -f dist/favicon.ico \
+    && test -f dist/radome-icon.png \
+    && test -f dist/radome-icon-512.png
 
 # ==============================================================================
 # Stage 2: Build Rust release binaries (radome CLI, radome-server, radome-sandbox)

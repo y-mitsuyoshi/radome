@@ -1,0 +1,13 @@
+schema_version: 1
+name: production
+is_production: true
+variables:
+  API_VERSION: v1
+  APP_VERSION: "2.1.0"
+  BASE_URL: https://api.radome.example.com
+  ENV_LABEL: production
+  GRAPHQL_URL: https://api.radome.example.com/graphql
+  MOCK_URL: https://api.radome.example.com/mock
+  PROD_API_TOKEN: "$secret:PROD_API_TOKEN"
+  SSE_URL: https://api.radome.example.com/sse
+  WS_URL: wss://api.radome.example.com/ws

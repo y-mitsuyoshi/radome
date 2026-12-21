@@ -29,11 +29,11 @@ const SALT_LEN: usize = 16;
 const VAULT_VERSION: u32 = 1;
 const DEK_WRAP_AAD: &[u8] = b"radome:vault:v1:dek";
 const KDF_MEMORY_KIB_MIN: u32 = 8;
-const KDF_MEMORY_KIB_MAX: u32 = 1_048_576;
+const KDF_MEMORY_KIB_MAX: u32 = 262_144;
 const KDF_ITERATIONS_MIN: u32 = 1;
-const KDF_ITERATIONS_MAX: u32 = 64;
+const KDF_ITERATIONS_MAX: u32 = 16;
 const KDF_PARALLELISM_MIN: u32 = 1;
-const KDF_PARALLELISM_MAX: u32 = 16;
+const KDF_PARALLELISM_MAX: u32 = 8;
 
 /// Secret byte buffer automatically zeroed on drop.
 pub type SecretBytes = Zeroizing<Vec<u8>>;
@@ -935,11 +935,12 @@ mod tests {
 
         let cases = [
             (0, 1, 1),
-            (1_048_577, 1, 1),
+            (7, 1, 1),
+            (262_145, 1, 1),
             (1_024, 0, 1),
-            (1_024, 65, 1),
+            (1_024, 17, 1),
             (1_024, 1, 0),
-            (1_024, 1, 17),
+            (1_024, 1, 9),
             (u32::MAX, u32::MAX, u32::MAX),
         ];
         for (memory_kib, iterations, parallelism) in cases {
@@ -967,6 +968,93 @@ mod tests {
         });
         let err = EncryptedVault::from_json(&value.to_string(), &pass).unwrap_err();
         assert!(matches!(err, CryptoError::Decryption));
+
+        // Upper-bound KDF parameters are accepted: a deliberately short
+        // wrapped_dek_nonce_b64 fails decoding after validation, proving the
+        // bounds check passed without paying for an expensive Argon2id derivation.
+        for (memory_kib, iterations, parallelism) in [(8u32, 1u32, 1u32), (262_144, 16, 8)] {
+            let mut boundary = value.clone();
+            boundary["kdf"] = serde_json::json!({
+                "memory_kib": memory_kib,
+                "iterations": iterations,
+                "parallelism": parallelism,
+            });
+            boundary["wrapped_dek_nonce_b64"] = serde_json::json!(B64.encode([0u8; 4]));
+            let err = EncryptedVault::from_json(&boundary.to_string(), &pass).unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    CryptoError::InvalidFormat(ref msg)
+                        if msg == "wrapped_dek_nonce must be exactly 24 bytes"
+                ),
+                "boundary ({memory_kib}, {iterations}, {parallelism}) rejected before decode: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_kdf_params_enforces_documented_bounds() {
+        let accepted = [
+            KdfParams {
+                memory_kib: 8,
+                iterations: 1,
+                parallelism: 1,
+            },
+            KdfParams {
+                memory_kib: 262_144,
+                iterations: 16,
+                parallelism: 8,
+            },
+        ];
+        for params in accepted {
+            assert!(
+                validate_kdf_params(params).is_ok(),
+                "should accept {params:?}"
+            );
+        }
+        let rejected = [
+            KdfParams {
+                memory_kib: 7,
+                iterations: 1,
+                parallelism: 1,
+            },
+            KdfParams {
+                memory_kib: 262_145,
+                iterations: 16,
+                parallelism: 8,
+            },
+            KdfParams {
+                memory_kib: 8,
+                iterations: 0,
+                parallelism: 1,
+            },
+            KdfParams {
+                memory_kib: 8,
+                iterations: 17,
+                parallelism: 8,
+            },
+            KdfParams {
+                memory_kib: 8,
+                iterations: 1,
+                parallelism: 0,
+            },
+            KdfParams {
+                memory_kib: 8,
+                iterations: 1,
+                parallelism: 9,
+            },
+            KdfParams {
+                memory_kib: u32::MAX,
+                iterations: u32::MAX,
+                parallelism: u32::MAX,
+            },
+        ];
+        for params in rejected {
+            assert!(
+                validate_kdf_params(params).is_err(),
+                "should reject {params:?}"
+            );
+        }
     }
 
     #[cfg(unix)]
@@ -1169,7 +1257,7 @@ mod tests {
                 parallelism: 1,
             },
             KdfParams {
-                memory_kib: 1_048_577,
+                memory_kib: 262_145,
                 iterations: 1,
                 parallelism: 1,
             },
@@ -1180,7 +1268,7 @@ mod tests {
             },
             KdfParams {
                 memory_kib: 1_024,
-                iterations: 65,
+                iterations: 17,
                 parallelism: 1,
             },
             KdfParams {
@@ -1191,7 +1279,7 @@ mod tests {
             KdfParams {
                 memory_kib: 1_024,
                 iterations: 1,
-                parallelism: 17,
+                parallelism: 9,
             },
         ];
         for params in cases {

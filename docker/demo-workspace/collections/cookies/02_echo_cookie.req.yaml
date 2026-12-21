@@ -1,0 +1,21 @@
+schema_version: 1
+id: req_01JDEMOCOOKIE0000000000002
+name: Echo Stored Cookies
+protocol: http
+sort_order: 2
+tags:
+  - cookies
+  - session
+http:
+  method: GET
+  url: http://sandbox:4020/cookies/echo
+  headers:
+    - name: Accept
+      value: application/json
+      enabled: true
+assertions:
+  - target: status_eq
+    expected: 200
+  - target: json_path_eq
+    path: $.ok
+    expected: true

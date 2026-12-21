@@ -1,0 +1,7 @@
+schema_version: 1
+name: Auth Verification (Basic / Bearer / Digest)
+sort_order: 5
+headers:
+  - name: X-Radome-Demo
+    value: auth-suite
+    enabled: true

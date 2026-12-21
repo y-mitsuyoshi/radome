@@ -27,6 +27,17 @@ pub const MAX_TEMPLATE_DEPTH: usize = 32;
 
 type SecretLookupFn = Box<dyn Fn(&str) -> Result<Option<SecretString>, CoreError> + Send + Sync>;
 
+/// Non-secret preview of a template string.
+///
+/// Secret expressions (`{{ secret.* }}` and `$secret:*` environment values) are NEVER
+/// expanded to plaintext in `resolved` or `masked`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TemplatePreview {
+    pub resolved: String,
+    pub masked: String,
+    pub unresolved_vars: Vec<String>,
+}
+
 /// Execution context for full Radome template expansion.
 ///
 /// Custom `Debug` omits all secret values so secrets never leak in diagnostics.
@@ -129,6 +140,197 @@ impl TemplateContext {
         self.render_inner(input, &env_map, &mut lookup)
     }
 
+    /// Produces a safe preview of `input` without ever returning plaintext secrets.
+    ///
+    /// - `{{ env.KEY }}` expands non-secret values; `$secret:<SKEY>` env values stay masked.
+    /// - `{{ secret.KEY }}` and ANY function expression referencing `secret.*` or a `$secret:*`
+    ///   environment variable is kept as its raw placeholder in `resolved` and replaced with
+    ///   `••••` in `masked` (plaintext secrets are NEVER evaluated in preview).
+    /// - Unresolved variables/secrets are collected in `unresolved_vars` instead of erroring.
+    pub fn render_preview_masked(&self, input: &str) -> TemplatePreview {
+        let env_map = self.env.resolve_all();
+        let mut resolved = String::with_capacity(input.len());
+        let mut masked = String::with_capacity(input.len());
+        let mut unresolved = Vec::new();
+        let mut rest = input;
+
+        while let Some(start) = rest.find("{{") {
+            let prefix = &rest[..start];
+            resolved.push_str(prefix);
+            masked.push_str(prefix);
+            let after_open = &rest[start + 2..];
+            let Some(end) = find_closing_braces(after_open) else {
+                resolved.push_str(&rest[start..]);
+                masked.push_str(&rest[start..]);
+                return TemplatePreview {
+                    resolved,
+                    masked,
+                    unresolved_vars: unresolved,
+                };
+            };
+            let raw_placeholder = &rest[start..start + 2 + end + 2];
+            let expr = after_open[..end].trim();
+
+            match self.eval_expr_preview(expr, &env_map, 0) {
+                PreviewEval::Value(val) => {
+                    resolved.push_str(&val);
+                    masked.push_str(&val);
+                }
+                PreviewEval::Secret {
+                    resolved_placeholder,
+                    missing_secrets,
+                } => {
+                    for missing in missing_secrets {
+                        push_unique(&mut unresolved, missing);
+                    }
+                    resolved.push_str(resolved_placeholder.as_deref().unwrap_or(raw_placeholder));
+                    masked.push_str("••••");
+                }
+                PreviewEval::Unresolved(items) => {
+                    for item in items {
+                        push_unique(&mut unresolved, item);
+                    }
+                    resolved.push_str(raw_placeholder);
+                    masked.push_str(raw_placeholder);
+                }
+            }
+
+            rest = &after_open[end + 2..];
+        }
+        resolved.push_str(rest);
+        masked.push_str(rest);
+
+        TemplatePreview {
+            resolved,
+            masked,
+            unresolved_vars: unresolved,
+        }
+    }
+
+    fn has_secret(&self, key: &str) -> bool {
+        let mut no_lookup = |_: &str| Ok(None);
+        self.lookup_secret(key, &mut no_lookup).is_ok()
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn eval_expr_preview(
+        &self,
+        expr: &str,
+        env_map: &BTreeMap<String, String>,
+        depth: usize,
+    ) -> PreviewEval {
+        if depth > MAX_TEMPLATE_DEPTH || expr.is_empty() {
+            return PreviewEval::Unresolved(vec![expr.to_owned()]);
+        }
+
+        if let Some(key) = expr.strip_prefix("secret.") {
+            let key = key.trim();
+            let missing = if self.has_secret(key) {
+                Vec::new()
+            } else {
+                vec![format!("secret.{key}")]
+            };
+            return PreviewEval::Secret {
+                resolved_placeholder: None,
+                missing_secrets: missing,
+            };
+        }
+
+        if let Some(key) = expr.strip_prefix("env.") {
+            let key = key.trim();
+            return if let Some(val) = env_map.get(key) {
+                if let Some(secret_key) = val.strip_prefix("$secret:") {
+                    let secret_key = secret_key.trim();
+                    let missing = if self.has_secret(secret_key) {
+                        Vec::new()
+                    } else {
+                        vec![format!("secret.{secret_key}")]
+                    };
+                    PreviewEval::Secret {
+                        resolved_placeholder: Some(format!("{{{{ secret.{secret_key} }}}}")),
+                        missing_secrets: missing,
+                    }
+                } else {
+                    PreviewEval::Value(val.clone())
+                }
+            } else {
+                PreviewEval::Unresolved(vec![format!("env.{key}")])
+            };
+        }
+
+        if let Ok(Some((func_name, raw_args))) = parse_function_call(expr) {
+            let Ok(args) = split_args(raw_args) else {
+                return PreviewEval::Unresolved(vec![expr.to_owned()]);
+            };
+            let mut saw_secret = false;
+            let mut missing_secrets = Vec::new();
+            let mut unresolved = Vec::new();
+            for arg in &args {
+                let trimmed = arg.trim();
+                if matches!(parse_string_literal(trimmed), Ok(Some(_)))
+                    || parse_i64_arg(trimmed).is_ok()
+                {
+                    continue;
+                }
+                match self.eval_expr_preview(trimmed, env_map, depth + 1) {
+                    PreviewEval::Value(_) => {}
+                    PreviewEval::Secret {
+                        missing_secrets: ms,
+                        ..
+                    } => {
+                        saw_secret = true;
+                        missing_secrets.extend(ms);
+                    }
+                    PreviewEval::Unresolved(u) => {
+                        unresolved.extend(u);
+                    }
+                }
+            }
+            if saw_secret {
+                return PreviewEval::Secret {
+                    resolved_placeholder: None,
+                    missing_secrets,
+                };
+            }
+            if !unresolved.is_empty() {
+                return PreviewEval::Unresolved(unresolved);
+            }
+            // Safe to evaluate using a secret-free context (zero secrets & zero `$secret:` envs).
+            let safe_env_map: BTreeMap<String, String> = env_map
+                .iter()
+                .filter(|(_, v)| !v.starts_with("$secret:"))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            let safe_ctx = Self {
+                env: EnvironmentStack::default(),
+                secrets: BTreeMap::new(),
+                secret_lookup: None,
+                chain_responses: self.chain_responses.clone(),
+                clock_override: self.clock_override,
+            };
+            let mut no_lookup = |_: &str| Ok(None);
+            return match safe_ctx.eval_function(
+                func_name,
+                &args,
+                &safe_env_map,
+                &mut no_lookup,
+                depth + 1,
+            ) {
+                Ok(val) => PreviewEval::Value(val.as_str().to_owned()),
+                Err(CoreError::UnresolvedVariable(v)) => {
+                    PreviewEval::Unresolved(vec![format!("env.{v}")])
+                }
+                Err(CoreError::UnresolvedSecret(s)) => PreviewEval::Secret {
+                    resolved_placeholder: None,
+                    missing_secrets: vec![format!("secret.{s}")],
+                },
+                Err(_) => PreviewEval::Unresolved(vec![expr.to_owned()]),
+            };
+        }
+
+        PreviewEval::Unresolved(vec![expr.to_owned()])
+    }
+
     fn render_inner<F>(
         &self,
         input: &str,
@@ -205,6 +407,9 @@ impl TemplateContext {
             let value = env_map
                 .get(key)
                 .ok_or_else(|| CoreError::UnresolvedVariable(key.to_owned()))?;
+            if let Some(secret_key) = value.strip_prefix("$secret:") {
+                return self.lookup_secret(secret_key.trim(), ad_hoc_lookup);
+            }
             return Ok(SecretString::new(value.clone()));
         }
 
@@ -257,18 +462,15 @@ impl TemplateContext {
         }
         let req_id = self.eval_arg(&args[0], env_map, ad_hoc_lookup, depth)?;
         let path = self.eval_arg(&args[1], env_map, ad_hoc_lookup, depth)?;
+        // Never interpolate resolved argument values (which may originate from
+        // secrets) into error messages.
         let response = self.chain_responses.get(req_id.as_str()).ok_or_else(|| {
-            CoreError::TemplateError(format!(
-                "chain response not found for request '{}'",
-                req_id.as_str()
-            ))
+            CoreError::TemplateError(
+                "chain response not found for referenced request id".to_owned(),
+            )
         })?;
         let extracted = extract_json_path(response, path.as_str()).ok_or_else(|| {
-            CoreError::TemplateError(format!(
-                "json path '{}' not found in response '{}'",
-                path.as_str(),
-                req_id.as_str()
-            ))
+            CoreError::TemplateError("json path not found in referenced chain response".to_owned())
         })?;
         Ok(SecretString::new(json_value_to_string(extracted)?))
     }
@@ -296,10 +498,11 @@ impl TemplateContext {
                 "ms" | "millis" | "milliseconds" => {
                     (now.unix_timestamp_nanos() / 1_000_000).to_string()
                 }
-                other => {
-                    return Err(CoreError::TemplateError(format!(
-                        "unsupported timestamp() unit: {other}"
-                    )));
+                _ => {
+                    return Err(CoreError::TemplateError(
+                        "unsupported timestamp() unit; expected one of: s, sec, seconds, ms, millis, milliseconds"
+                            .to_owned(),
+                    ));
                 }
             }
         } else {
@@ -370,6 +573,19 @@ impl TemplateContext {
                 Ok(SecretString::new(
                     generate_random_int(min, max)?.to_string(),
                 ))
+            }
+            "concat" => {
+                if args.is_empty() {
+                    return Err(CoreError::TemplateError(
+                        "concat() expects at least 1 argument".to_owned(),
+                    ));
+                }
+                let mut out = SecretString::new(String::new());
+                for arg in args {
+                    let piece = self.eval_arg(arg, env_map, ad_hoc_lookup, depth)?;
+                    out.push_str(piece.as_str());
+                }
+                Ok(out)
             }
             "base64_encode" => {
                 if args.len() != 1 {
@@ -455,6 +671,21 @@ fn collect_chain_deps_in_expr(expr: &str, out: &mut Vec<String>, depth: usize) {
     }
     for arg in &args {
         collect_chain_deps_in_expr(arg.trim(), out, depth + 1);
+    }
+}
+
+enum PreviewEval {
+    Value(String),
+    Secret {
+        resolved_placeholder: Option<String>,
+        missing_secrets: Vec<String>,
+    },
+    Unresolved(Vec<String>),
+}
+
+fn push_unique(list: &mut Vec<String>, item: String) {
+    if !list.contains(&item) {
+        list.push(item);
     }
 }
 
@@ -652,9 +883,9 @@ fn format_now(dt: OffsetDateTime, format_name: &str) -> Result<String, CoreError
             u8::from(utc.month()),
             utc.day()
         )),
-        other => Err(CoreError::TemplateError(format!(
-            "unsupported now() format: {other}"
-        ))),
+        _ => Err(CoreError::TemplateError(
+            "unsupported now() format; expected one of: iso8601, rfc3339, date".to_owned(),
+        )),
     }
 }
 
@@ -905,5 +1136,33 @@ mod tests {
         // Dependency extractor also bounds recursion safely without stack overflow.
         let deps = extract_chain_dependencies(&template);
         assert_eq!(deps, Vec::<String>::new());
+    }
+
+    #[test]
+    fn template_errors_do_not_embed_resolved_secret_values() {
+        let marker = "SUPER_SECRET_TEMPLATE_VALUE_42";
+        let ctx = TemplateContext::new()
+            .with_secret("CHAIN_REQ", SecretString::new(format!("req_{marker}")))
+            .with_secret("CHAIN_PATH", SecretString::new(format!("$.{marker}")))
+            .with_secret("TIME_UNIT", SecretString::new(marker.to_owned()))
+            .with_chain_response("login", serde_json::json!({ "data": { "id": 1 } }));
+
+        for template in [
+            "{{ chain(secret.CHAIN_REQ, '$.id') }}",
+            "{{ chain('login', secret.CHAIN_PATH) }}",
+            "{{ timestamp(secret.TIME_UNIT) }}",
+            "{{ now(secret.TIME_UNIT) }}",
+        ] {
+            let err = ctx.render(template).unwrap_err();
+            let message = err.to_string();
+            assert!(
+                matches!(&err, CoreError::TemplateError(_)),
+                "expected TemplateError for {template}, got {err:?}"
+            );
+            assert!(
+                !message.contains(marker),
+                "template error for {template} leaked resolved secret: {message}"
+            );
+        }
     }
 }

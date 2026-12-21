@@ -210,6 +210,31 @@ impl CookieJar {
         &self.cookies
     }
 
+    /// Inserts or replaces a cookie matching `(name, domain, path)`.
+    pub fn upsert_cookie(&mut self, mut cookie: StoredCookie) {
+        cookie.domain = cookie
+            .domain
+            .trim()
+            .trim_start_matches('.')
+            .to_ascii_lowercase();
+        if !cookie.path.starts_with('/') {
+            cookie.path = format!("/{}", cookie.path.trim());
+        }
+        self.cookies.retain(|c| {
+            !(c.name == cookie.name && c.domain == cookie.domain && c.path == cookie.path)
+        });
+        self.cookies.push(cookie);
+    }
+
+    /// Removes a cookie matching `(domain, path, name)`. Returns `true` if one was removed.
+    pub fn remove_cookie(&mut self, domain: &str, path: &str, name: &str) -> bool {
+        let domain_norm = domain.trim().trim_start_matches('.').to_ascii_lowercase();
+        let before = self.cookies.len();
+        self.cookies
+            .retain(|c| !(c.domain == domain_norm && c.path == path && c.name == name));
+        self.cookies.len() != before
+    }
+
     pub fn clear(&mut self) {
         self.cookies.clear();
     }

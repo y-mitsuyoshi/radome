@@ -4,27 +4,53 @@
 //! secret-scrubbing bridge, and protocol adapter can be compiled and unit-tested even
 //! in headless Linux environments.
 
+pub mod media;
+pub mod migration;
+pub mod vault_team;
+pub mod workspace_ops;
+
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::RwLock;
 use std::time::{Duration, Instant};
 
+pub use media::{
+    PAYLOAD_SVG_CSP_HEADER, decode_base64_bounded, detect_mime_type,
+    payload_security_headers_for_content_type, safe_raw_content_type,
+};
+pub use migration::{
+    MigrationApplyResult, MigrationEnvironmentPreviewDto, MigrationPreviewDto,
+    MigrationRequestPreviewDto, MigrationSecretPreviewDto, import_format_label,
+    parse_import_format_str, preview_migration_standalone,
+};
+pub use vault_team::{TeamBundleExportDto, TeamBundleImportResult, TeamPolicyDto, VaultStatusDto};
+pub use workspace_ops::{
+    CollectionRunCaseDto, CollectionRunReportDto, CookieEntryDto, EnvironmentFileDto,
+    ResolvedPreviewDto, SaveWorkspaceRequestSpecDto,
+};
+
 use radome_ai::{
     AiProvider as _, AiWorkflowKind, HttpAiProvider, HttpAiProviderConfig, ProviderKind,
     SecretScrubber, build_workflow_prompt, to_schema_only_json,
 };
 use radome_auth::{
-    ApiKeyConfig, ApiKeyInjection, ApiKeyLocation, AwsSigV4Credentials, HostTlsConfig,
-    apply_api_key_to_url, basic_header_value, bearer_header_value, build_api_key_injection,
-    sign_aws_sigv4,
+    ApiKeyConfig, ApiKeyInjection, ApiKeyLocation, AwsSigV4Credentials, DigestCredentials,
+    GCP_DEFAULT_TOKEN_URI, GcpServiceAccountConfig, HawkAlgorithm, HawkCredentials,
+    HawkRequestParams, HostTlsConfig, OAuth2AuthCodeConfig, apply_api_key_to_url,
+    basic_header_value, bearer_header_value, build_api_key_injection, build_digest_authorization,
+    build_gcp_jwt_signing_input, build_hawk_authorization, build_oauth2_authorize_url,
+    compute_hawk_payload_hash, generate_pkce_s256, parse_digest_challenge, sign_aws_sigv4,
+    sign_jwt_hs256,
 };
 use radome_compat::{ImportFormat, import_collection};
+use radome_core::cookies::CookieJar;
 use radome_core::{
-    LoadedWorkspaceRequest, ProtocolKind, RequestSpec, WORKSPACE_META_DIR, WorkspaceAiPolicy,
-    WorkspaceConfig, init_workspace_dir, load_workspace_requests, read_yaml,
+    FOLDER_META_FILENAME, FolderSpec, LoadedWorkspaceRequest, ProtocolKind, RequestSpec,
+    TemplateContext, WORKSPACE_META_DIR, WorkspaceAiPolicy, WorkspaceConfig, init_workspace_dir,
+    load_workspace_requests, normalize_posix_rel_path, read_yaml,
 };
-use radome_crypto::{OsKeyringBackend, SecretBackend as _, SecretString};
+use radome_crypto::{OsKeyringBackend, SecretBackend as _, SecretString, fill_random_bytes};
 use radome_mock::{
     LintSeverity, MockRoute, MockServerConfig, RunningMockServer, lint_openapi, spawn_mock_server,
 };
@@ -66,9 +92,9 @@ pub const PAYLOAD_SECURITY_HEADERS: [(&str, &str); 2] = [
     ("x-content-type-options", "nosniff"),
 ];
 
-struct StoredVaultSecret {
-    value: SecretString,
-    updated_at: String,
+pub(crate) struct StoredVaultSecret {
+    pub(crate) value: SecretString,
+    pub(crate) updated_at: String,
 }
 
 impl std::fmt::Debug for StoredVaultSecret {
@@ -87,10 +113,14 @@ struct MockServerSlot {
 
 /// Shared application core state managed by Tauri or `radome-server`.
 pub struct AppCoreState {
-    http_engine: HttpEngine,
+    pub(crate) http_engine: HttpEngine,
     executions: RwLock<ExecutionStore>,
-    workspace_root: RwLock<Option<PathBuf>>,
-    vault_secrets: RwLock<BTreeMap<String, StoredVaultSecret>>,
+    pub(crate) workspace_root: RwLock<Option<PathBuf>>,
+    pub(crate) workspace_ai_policy: RwLock<WorkspaceAiPolicy>,
+    pub(crate) vault_secrets: RwLock<BTreeMap<String, StoredVaultSecret>>,
+    pub(crate) unlocked_vault: RwLock<Option<vault_team::UnlockedVaultSlot>>,
+    pub(crate) cookie_jar: RwLock<CookieJar>,
+    pub(crate) chain_responses: RwLock<BTreeMap<String, serde_json::Value>>,
     keyring: OsKeyringBackend,
     mcp_trust_store: RwLock<McpTrustStore>,
     ws_client: AsyncMutex<Option<WsClient>>,
@@ -108,9 +138,16 @@ impl std::fmt::Debug for AppCoreState {
             .read()
             .ok()
             .map_or(0, |guard| guard.len());
+        let vault_unlocked = self
+            .unlocked_vault
+            .read()
+            .is_ok_and(|guard| guard.is_some());
+        let cookie_count = self.cookie_jar.read().ok().map_or(0, |g| g.len());
         f.debug_struct("AppCoreState")
             .field("workspace_open", &workspace_open)
             .field("vault_secret_count", &vault_secret_count)
+            .field("vault_unlocked", &vault_unlocked)
+            .field("cookie_count", &cookie_count)
             .finish_non_exhaustive()
     }
 }
@@ -121,7 +158,11 @@ impl AppCoreState {
             http_engine,
             executions: RwLock::new(ExecutionStore::new()),
             workspace_root: RwLock::new(None),
+            workspace_ai_policy: RwLock::new(WorkspaceAiPolicy::Disabled),
             vault_secrets: RwLock::new(BTreeMap::new()),
+            unlocked_vault: RwLock::new(None),
+            cookie_jar: RwLock::new(CookieJar::default()),
+            chain_responses: RwLock::new(BTreeMap::new()),
             keyring: OsKeyringBackend::default(),
             mcp_trust_store: RwLock::new(McpTrustStore::default()),
             ws_client: AsyncMutex::new(None),
@@ -143,7 +184,7 @@ impl AppCoreState {
             .collect())
     }
 
-    fn lookup_secret_opt(&self, key: &str) -> Option<SecretString> {
+    pub(crate) fn lookup_secret_opt(&self, key: &str) -> Option<SecretString> {
         if let Ok(guard) = self.vault_secrets.read()
             && let Some(entry) = guard.get(key)
         {
@@ -194,6 +235,17 @@ impl AppCoreState {
         };
 
         let execution_id = format!("exec_{}", Ulid::new());
+
+        // Cache JSON response bodies (<= 1 MiB) for downstream `{{ chain(...) }}` expressions.
+        if let PayloadStorage::Inline { bytes } = &result.payload
+            && bytes.len() <= 1024 * 1024
+            && let Ok(parsed_json) = serde_json::from_slice::<serde_json::Value>(bytes)
+            && let Ok(mut chain_guard) = self.chain_responses.write()
+        {
+            chain_guard.insert(execution_id.clone(), parsed_json.clone());
+            chain_guard.insert("last".to_owned(), parsed_json);
+        }
+
         let summary = ExecutionSummaryDto {
             execution_id: execution_id.clone(),
             status: result.status,
@@ -219,19 +271,59 @@ impl AppCoreState {
         Ok(summary)
     }
 
+    #[allow(clippy::too_many_lines)]
     pub async fn execute_http_request(
         &self,
         args: ExecuteHttpArgs,
     ) -> Result<ExecutionSummaryDto, String> {
         validate_execute_args(&args)?;
 
-        let mut url = args.url.clone();
-        let mut headers = args.headers.clone();
+        let (tctx, _is_prod) =
+            self.build_template_context(args.env_name.as_deref(), args.env_overrides.as_ref())?;
 
-        // Build typed request body first so AWS SigV4 can hash body bytes if needed.
-        let (raw_body_for_signing, typed_body) = build_request_body(&args)?;
+        let mut url = self.expand_template_str(&tctx, &args.url)?;
+        let mut headers = Vec::with_capacity(args.headers.len());
+        for (k, v) in &args.headers {
+            headers.push((
+                self.expand_template_str(&tctx, k)?,
+                self.expand_template_str(&tctx, v)?,
+            ));
+        }
 
-        if let Some(auth) = &args.auth {
+        let expanded_body_str = match &args.body {
+            Some(raw) => Some(self.expand_template_str(&tctx, raw)?),
+            None => None,
+        };
+
+        // Build typed request body first so AWS SigV4 / Hawk can hash body bytes if needed.
+        let (raw_body_for_signing, typed_body, default_ct) =
+            build_request_body(self, &tctx, &args, expanded_body_str.as_deref())?;
+
+        if let Some(ct) = default_ct
+            && !headers
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+        {
+            headers.push(("Content-Type".to_owned(), ct));
+        }
+
+        let use_cookies = args.use_cookie_jar.unwrap_or(true);
+        if use_cookies {
+            self.apply_cookies_to_request(&url, &mut headers);
+        }
+
+        let expanded_auth = match &args.auth {
+            Some(auth) => Some(expand_auth_config(self, &tctx, auth)?),
+            None => None,
+        };
+
+        let is_digest = expanded_auth
+            .as_ref()
+            .is_some_and(|a| a.auth_type.eq_ignore_ascii_case("digest"));
+
+        if let Some(auth) = &expanded_auth
+            && !is_digest
+        {
             apply_auth_config(
                 self,
                 auth,
@@ -246,31 +338,342 @@ impl AppCoreState {
         let proxy = build_proxy_config(args.proxy.as_ref())?;
 
         let input = HttpRequestInput {
-            method: args.method,
-            url,
-            headers,
+            method: args.method.clone(),
+            url: url.clone(),
+            headers: headers.clone(),
             body: if typed_body.is_some() {
                 None
             } else {
-                args.body.map(String::into_bytes)
+                expanded_body_str.as_ref().map(|s| s.as_bytes().to_vec())
             },
             max_redirects: radome_protocols::DEFAULT_MAX_REDIRECTS,
         };
 
         let options = HttpExecutionOptions {
-            body: typed_body,
-            tls_configs,
-            proxy,
+            body: typed_body.clone(),
+            tls_configs: tls_configs.clone(),
+            proxy: proxy.clone(),
             measure_connection_timing: true,
         };
 
-        let detailed = self
+        let mut detailed = self
             .http_engine
             .execute_detailed(&input, &options)
             .await
             .map_err(|err| err.to_string())?;
 
+        // RFC 7616 Digest Auth: on 401 with `WWW-Authenticate: Digest ...`, verify same-origin
+        // before computing the SHA-256 Digest response and retrying once directly against `final_url`.
+        if is_digest
+            && detailed.result.status == 401
+            && let Some(auth) = &expanded_auth
+            && let Some((_, www_auth)) = detailed.result.headers.iter().find(|(k, v)| {
+                k.eq_ignore_ascii_case("www-authenticate")
+                    && v.trim_start()
+                        .get(..6)
+                        .is_some_and(|p| p.eq_ignore_ascii_case("digest"))
+            })
+        {
+            let orig_url = Url::parse(&url).map_err(|err| err.to_string())?;
+            let final_url_str = detailed.result.final_url.clone();
+            let final_url = Url::parse(&final_url_str).map_err(|err| err.to_string())?;
+            if is_same_origin(&orig_url, &final_url) {
+                let challenge = parse_digest_challenge(www_auth).map_err(|err| err.to_string())?;
+                let request_uri = match final_url.query() {
+                    Some(q) => format!("{}?{q}", final_url.path()),
+                    None => final_url.path().to_owned(),
+                };
+                let creds = DigestCredentials {
+                    username: auth.username.clone().unwrap_or_default(),
+                    password: Zeroizing::new(auth.password.clone().unwrap_or_default()),
+                };
+                let digest_header = build_digest_authorization(
+                    &challenge,
+                    &creds,
+                    &args.method,
+                    &request_uri,
+                    None,
+                    1,
+                )
+                .map_err(|err| err.to_string())?;
+
+                let mut retry_headers = headers;
+                set_or_replace_header(&mut retry_headers, "Authorization", digest_header.as_str());
+                let retry_input = HttpRequestInput {
+                    method: args.method,
+                    url: final_url_str,
+                    headers: retry_headers,
+                    body: if typed_body.is_some() {
+                        None
+                    } else {
+                        expanded_body_str.map(String::into_bytes)
+                    },
+                    max_redirects: 0,
+                };
+                let retry_options = HttpExecutionOptions {
+                    body: typed_body,
+                    tls_configs,
+                    proxy,
+                    measure_connection_timing: true,
+                };
+                // Clean up spilled payload from the 401 challenge response before replacing.
+                remove_evicted_spill_file(Some(detailed.result));
+                detailed = self
+                    .http_engine
+                    .execute_detailed(&retry_input, &retry_options)
+                    .await
+                    .map_err(|err| err.to_string())?;
+            }
+        }
+
+        if use_cookies {
+            self.capture_response_cookies(&detailed.result.final_url, &detailed.result.headers);
+        }
+
         self.store_execution(detailed.result, Some(&detailed.detailed_timing))
+    }
+
+    #[allow(clippy::too_many_lines)]
+    pub async fn oauth2_fetch_token(
+        &self,
+        args: OAuth2FetchArgs,
+    ) -> Result<OAuth2TokenDto, String> {
+        let (tctx, _) = self.build_template_context(None, None)?;
+        let grant = args.grant_type.trim().to_ascii_lowercase();
+        let client_id = self.expand_template_str(&tctx, &args.client_id)?;
+        let client_secret = match &args.client_secret {
+            Some(s) if !s.trim().is_empty() => Some(self.expand_template_secret(&tctx, s)?),
+            _ => None,
+        };
+        let scope = match &args.scope {
+            Some(s) if !s.trim().is_empty() => Some(self.expand_template_str(&tctx, s)?),
+            _ => None,
+        };
+
+        // PKCE authorize URL generation mode (no network roundtrip required).
+        if grant == "pkce_authorize_url"
+            || (grant == "authorization_code"
+                && args.code.as_deref().is_none_or(|c| c.trim().is_empty()))
+        {
+            let auth_url_raw = args
+                .auth_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    "authUrl is required to build a PKCE authorization URL".to_owned()
+                })?;
+            let auth_url = self.expand_template_str(&tctx, auth_url_raw)?;
+            let redirect_uri = args
+                .redirect_uri
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "http://127.0.0.1:8787/callback".to_owned());
+            let state = args
+                .state
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| format!("st_{}", Ulid::new()));
+            let pkce = generate_pkce_s256();
+            let url = build_oauth2_authorize_url(
+                &OAuth2AuthCodeConfig {
+                    auth_url,
+                    client_id,
+                    redirect_uri,
+                    scope: scope.clone(),
+                    state: state.clone(),
+                },
+                &pkce,
+            )
+            .map_err(|err| err.to_string())?;
+            return Ok(OAuth2TokenDto {
+                access_token: String::new(),
+                token_type: "Bearer".to_owned(),
+                expires_in: None,
+                refresh_token: None,
+                scope,
+                authorize_url: Some(url.to_string()),
+                code_verifier: Some(pkce.verifier.as_str().to_owned()),
+                state: Some(state),
+            });
+        }
+
+        let token_url = self.expand_template_str(&tctx, args.token_url.trim())?;
+        let parsed_token_url =
+            Url::parse(&token_url).map_err(|err| format!("invalid OAuth2 tokenUrl: {err}"))?;
+        if !matches!(parsed_token_url.scheme(), "http" | "https") {
+            return Err(format!(
+                "unsupported OAuth2 tokenUrl scheme `{}`",
+                parsed_token_url.scheme()
+            ));
+        }
+
+        let mut form_pairs: Vec<(String, String)> = Vec::new();
+        match grant.as_str() {
+            "client_credentials" => {
+                form_pairs.push(("grant_type".to_owned(), "client_credentials".to_owned()));
+                form_pairs.push(("client_id".to_owned(), client_id));
+                if let Some(sec) = &client_secret {
+                    form_pairs.push(("client_secret".to_owned(), sec.as_str().to_owned()));
+                }
+                if let Some(sc) = &scope {
+                    form_pairs.push(("scope".to_owned(), sc.clone()));
+                }
+                if let Some(aud) = args
+                    .audience
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    form_pairs.push(("audience".to_owned(), self.expand_template_str(&tctx, aud)?));
+                }
+            }
+            "refresh_token" => {
+                let rt = args
+                    .refresh_token
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| "refreshToken is required for refresh_token grant".to_owned())?;
+                let rt_exp = self.expand_template_secret(&tctx, rt)?;
+                form_pairs.push(("grant_type".to_owned(), "refresh_token".to_owned()));
+                form_pairs.push(("refresh_token".to_owned(), rt_exp.as_str().to_owned()));
+                form_pairs.push(("client_id".to_owned(), client_id));
+                if let Some(sec) = &client_secret {
+                    form_pairs.push(("client_secret".to_owned(), sec.as_str().to_owned()));
+                }
+                if let Some(sc) = &scope {
+                    form_pairs.push(("scope".to_owned(), sc.clone()));
+                }
+            }
+            "authorization_code" => {
+                let code = args
+                    .code
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| "code is required for authorization_code exchange".to_owned())?;
+                let redirect_uri = args
+                    .redirect_uri
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        "redirectUri is required for authorization_code exchange".to_owned()
+                    })?;
+                form_pairs.push(("grant_type".to_owned(), "authorization_code".to_owned()));
+                form_pairs.push(("code".to_owned(), code.to_owned()));
+                form_pairs.push(("redirect_uri".to_owned(), redirect_uri.to_owned()));
+                form_pairs.push(("client_id".to_owned(), client_id));
+                if let Some(verifier) = args
+                    .code_verifier
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    form_pairs.push(("code_verifier".to_owned(), verifier.to_owned()));
+                }
+                if let Some(sec) = &client_secret {
+                    form_pairs.push(("client_secret".to_owned(), sec.as_str().to_owned()));
+                }
+            }
+            other => {
+                return Err(format!("unsupported OAuth2 grantType `{other}`"));
+            }
+        }
+
+        let body_str = {
+            let mut serializer = url::form_urlencoded::Serializer::new(String::new());
+            for (k, v) in &form_pairs {
+                serializer.append_pair(k, v);
+            }
+            Zeroizing::new(serializer.finish())
+        };
+
+        let input = HttpRequestInput {
+            method: "POST".to_owned(),
+            url: token_url,
+            headers: vec![
+                ("Accept".to_owned(), "application/json".to_owned()),
+                (
+                    "Content-Type".to_owned(),
+                    "application/x-www-form-urlencoded".to_owned(),
+                ),
+            ],
+            body: Some(body_str.as_bytes().to_vec()),
+            max_redirects: 0,
+        };
+        let result = self
+            .http_engine
+            .execute(&input)
+            .await
+            .map_err(|err| format!("OAuth2 token request failed: {err}"))?;
+        let raw_bytes = match &result.payload {
+            PayloadStorage::Inline { bytes } => bytes.clone(),
+            PayloadStorage::SpilledFile { path, .. } => {
+                let bytes = std::fs::read(path).map_err(|err| err.to_string())?;
+                let _ = std::fs::remove_file(path);
+                bytes
+            }
+        };
+        let parsed: serde_json::Value = serde_json::from_slice(&raw_bytes).map_err(|err| {
+            format!(
+                "invalid JSON from OAuth2 token endpoint (HTTP {}): {err}",
+                result.status
+            )
+        })?;
+
+        if result.status >= 400 {
+            let err_code = parsed
+                .get("error")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("oauth2_error");
+            let err_desc = parsed
+                .get("error_description")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            return Err(if err_desc.is_empty() {
+                format!(
+                    "OAuth2 provider error `{err_code}` (HTTP {})",
+                    result.status
+                )
+            } else {
+                format!("OAuth2 provider error `{err_code}`: {err_desc}")
+            });
+        }
+
+        let access_token = parsed
+            .get("access_token")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| "OAuth2 response missing `access_token`".to_owned())?
+            .to_owned();
+        let token_type = parsed
+            .get("token_type")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("Bearer")
+            .to_owned();
+        let expires_in = parsed.get("expires_in").and_then(serde_json::Value::as_u64);
+        let refresh_token = parsed
+            .get("refresh_token")
+            .and_then(serde_json::Value::as_str)
+            .map(ToOwned::to_owned)
+            .or_else(|| args.refresh_token.clone().filter(|s| !s.trim().is_empty()));
+        let resp_scope = parsed
+            .get("scope")
+            .and_then(serde_json::Value::as_str)
+            .map(ToOwned::to_owned)
+            .or(scope);
+
+        Ok(OAuth2TokenDto {
+            access_token,
+            token_type,
+            expires_in,
+            refresh_token,
+            scope: resp_scope,
+            authorize_url: None,
+            code_verifier: None,
+            state: None,
+        })
     }
 
     pub fn read_lines(
@@ -328,12 +731,39 @@ impl AppCoreState {
         Ok((bytes, content_type))
     }
 
+    fn set_workspace_state(
+        &self,
+        root: PathBuf,
+        ai_policy: WorkspaceAiPolicy,
+    ) -> Result<(), String> {
+        let mut policy_guard = self
+            .workspace_ai_policy
+            .write()
+            .map_err(|_| "failed to acquire workspace AI policy lock".to_owned())?;
+        let mut root_guard = self
+            .workspace_root
+            .write()
+            .map_err(|_| "failed to acquire workspace lock".to_owned())?;
+        if let Ok(mut vault_guard) = self.unlocked_vault.write() {
+            *vault_guard = None;
+        }
+        *root_guard = Some(root);
+        *policy_guard = ai_policy;
+        Ok(())
+    }
+
+    pub(crate) fn stored_ai_policy(&self) -> Result<WorkspaceAiPolicy, String> {
+        let guard = self
+            .workspace_ai_policy
+            .read()
+            .map_err(|_| "failed to acquire workspace AI policy lock".to_owned())?;
+        Ok(*guard)
+    }
+
     pub fn init_workspace(&self, path: String, name: &str) -> Result<String, String> {
         let root = PathBuf::from(&path);
         let cfg = init_workspace_dir(&root, name).map_err(|err| err.to_string())?;
-        if let Ok(mut guard) = self.workspace_root.write() {
-            *guard = Some(root);
-        }
+        self.set_workspace_state(root, cfg.ai_policy)?;
         let dto = WorkspaceConfigDto {
             schema_version: cfg.schema_version,
             id: cfg.id,
@@ -348,9 +778,7 @@ impl AppCoreState {
         let root = PathBuf::from(&path);
         let ws_file = root.join(WORKSPACE_META_DIR).join("workspace.yaml");
         let cfg: WorkspaceConfig = read_yaml(&ws_file).map_err(|err| err.to_string())?;
-        if let Ok(mut guard) = self.workspace_root.write() {
-            *guard = Some(root);
-        }
+        self.set_workspace_state(root, cfg.ai_policy)?;
         Ok(WorkspaceConfigDto {
             schema_version: cfg.schema_version,
             id: cfg.id,
@@ -380,9 +808,7 @@ impl AppCoreState {
             self.open_workspace(path_str)
         } else {
             let cfg = init_workspace_dir(root, default_name).map_err(|err| err.to_string())?;
-            if let Ok(mut guard) = self.workspace_root.write() {
-                *guard = Some(root.to_path_buf());
-            }
+            self.set_workspace_state(root.to_path_buf(), cfg.ai_policy)?;
             Ok(WorkspaceConfigDto {
                 schema_version: cfg.schema_version,
                 id: cfg.id,
@@ -421,7 +847,12 @@ impl AppCoreState {
             return Ok(Vec::new());
         };
         let loaded = load_workspace_requests(&root).map_err(|err| err.to_string())?;
-        Ok(build_collection_tree(loaded))
+        let mut tree = build_collection_tree(loaded);
+        let collections_dir = root.join("collections");
+        if collections_dir.is_dir() {
+            merge_empty_workspace_folders(&root, &collections_dir, &[], &mut tree);
+        }
+        Ok(tree)
     }
 
     pub fn list_vault_secrets(&self) -> Result<Vec<VaultSecretEntryDto>, String> {
@@ -456,6 +887,7 @@ impl AppCoreState {
             .set_secret(DESKTOP_KEYRING_SCOPE, &trimmed, &secret);
         let updated_at = now_rfc3339();
         let preview = mask_secret_preview(secret.as_str());
+        self.persist_secret_to_unlocked_vault(&trimmed, &secret)?;
         {
             let mut guard = self
                 .vault_secrets
@@ -484,6 +916,7 @@ impl AppCoreState {
     }
 
     pub fn delete_vault_secret(&self, name: &str) -> Result<(), String> {
+        self.delete_secret_from_unlocked_vault(name)?;
         {
             let mut guard = self
                 .vault_secrets
@@ -505,20 +938,32 @@ impl AppCoreState {
                 args.headers.len()
             ));
         }
-        let variables: Option<serde_json::Value> = if args.variables_json.trim().is_empty() {
+        let (tctx, _) =
+            self.build_template_context(args.env_name.as_deref(), args.env_overrides.as_ref())?;
+        let endpoint = self.expand_template_str(&tctx, &args.endpoint)?;
+        let query = self.expand_template_str(&tctx, &args.query)?;
+        let variables_raw = self.expand_template_str(&tctx, &args.variables_json)?;
+        let operation_name = match &args.operation_name {
+            Some(op) => Some(self.expand_template_str(&tctx, op)?),
+            None => None,
+        };
+
+        let variables: Option<serde_json::Value> = if variables_raw.trim().is_empty() {
             None
         } else {
             Some(
-                serde_json::from_str(&args.variables_json)
+                serde_json::from_str(&variables_raw)
                     .map_err(|err| format!("invalid GraphQL variables JSON: {err}"))?,
             )
         };
-        let payload = build_graphql_payload(
-            &args.query,
-            variables.as_ref(),
-            args.operation_name.as_deref(),
-        );
-        let mut headers = args.headers;
+        let payload = build_graphql_payload(&query, variables.as_ref(), operation_name.as_deref());
+        let mut headers = Vec::with_capacity(args.headers.len() + 1);
+        for (k, v) in &args.headers {
+            headers.push((
+                self.expand_template_str(&tctx, k)?,
+                self.expand_template_str(&tctx, v)?,
+            ));
+        }
         let has_ct = headers
             .iter()
             .any(|(k, _)| k.eq_ignore_ascii_case("content-type"));
@@ -534,7 +979,7 @@ impl AppCoreState {
         }
         let input = HttpRequestInput {
             method: "POST".to_owned(),
-            url: args.endpoint,
+            url: endpoint,
             headers,
             body: Some(body_bytes),
             max_redirects: radome_protocols::DEFAULT_MAX_REDIRECTS,
@@ -557,7 +1002,9 @@ impl AppCoreState {
         &self,
         endpoint: String,
     ) -> Result<GraphQlSchemaSummaryDto, String> {
-        let summary = fetch_graphql_introspection(&self.http_engine, &endpoint, &[])
+        let (tctx, _) = self.build_template_context(None, None)?;
+        let expanded = self.expand_template_str(&tctx, &endpoint)?;
+        let summary = fetch_graphql_introspection(&self.http_engine, &expanded, &[])
             .await
             .map_err(|err| err.to_string())?;
         Ok(GraphQlSchemaSummaryDto {
@@ -569,7 +1016,9 @@ impl AppCoreState {
     }
 
     pub async fn ws_connect(&self, url: String) -> Result<WsMessageItemDto, String> {
-        let client = WsClient::connect(&url, &[])
+        let (tctx, _) = self.build_template_context(None, None)?;
+        let expanded_url = self.expand_template_str(&tctx, &url)?;
+        let client = WsClient::connect(&expanded_url, &[])
             .await
             .map_err(|err| err.to_string())?;
         let mut guard = self.ws_client.lock().await;
@@ -578,7 +1027,7 @@ impl AppCoreState {
             id: format!("ws_{}", Ulid::new()),
             direction: "system".to_owned(),
             timestamp: now_rfc3339(),
-            payload: format!("Connected to {url}"),
+            payload: format!("Connected to {expanded_url}"),
             format: "text".to_owned(),
         })
     }
@@ -588,18 +1037,24 @@ impl AppCoreState {
         payload: String,
         format: String,
     ) -> Result<Vec<WsMessageItemDto>, String> {
+        let (tctx, _) = self.build_template_context(None, None)?;
+        let expanded_payload = if format.eq_ignore_ascii_case("binary") {
+            payload
+        } else {
+            self.expand_template_str(&tctx, &payload)?
+        };
         let mut guard = self.ws_client.lock().await;
         let Some(client) = guard.as_mut() else {
             return Err("WebSocket is not connected".to_owned());
         };
         let sent = if format.eq_ignore_ascii_case("binary") {
             client
-                .send_binary(payload.into_bytes())
+                .send_binary(expanded_payload.into_bytes())
                 .await
                 .map_err(|err| err.to_string())?
         } else {
             client
-                .send_text(payload)
+                .send_text(expanded_payload)
                 .await
                 .map_err(|err| err.to_string())?
         };
@@ -608,6 +1063,12 @@ impl AppCoreState {
             items.push(ws_record_to_dto(&reply));
         }
         Ok(items)
+    }
+
+    pub async fn sse_connect(&self, url: String) -> Result<Vec<SseEventItemDto>, String> {
+        let (tctx, _) = self.build_template_context(None, None)?;
+        let expanded_url = self.expand_template_str(&tctx, &url)?;
+        sse_connect_standalone(expanded_url).await
     }
 
     pub fn mcp_check_trust(&self, config: McpServerConfigDto) -> Result<McpTrustStatusDto, String> {
@@ -932,11 +1393,12 @@ impl AppCoreState {
         model: String,
         raw_prompt: &str,
     ) -> Result<ScrubPreviewDto, String> {
+        let effective_policy = effective_ai_policy(self.stored_ai_policy()?, policy);
         let parsed_url = Url::parse(endpoint).map_err(|err| err.to_string())?;
         let known_secrets = self.known_secrets()?;
         let scrubber = SecretScrubber::new(known_secrets);
         let sanitized = scrubber
-            .scrub(policy, &parsed_url, model, raw_prompt)
+            .scrub(effective_policy, &parsed_url, model, raw_prompt)
             .map_err(|err| err.to_string())?;
 
         Ok(ScrubPreviewDto {
@@ -950,6 +1412,7 @@ impl AppCoreState {
         &self,
         args: AiSendArgsDto,
     ) -> Result<AiSendResultDto, String> {
+        let effective_policy = effective_ai_policy(self.stored_ai_policy()?, args.policy);
         let parsed_url = Url::parse(&args.endpoint).map_err(|err| err.to_string())?;
         let known_secrets = self.known_secrets()?;
         let scrubber = SecretScrubber::new(known_secrets);
@@ -970,12 +1433,17 @@ impl AppCoreState {
         };
 
         let sanitized = scrubber
-            .scrub(args.policy, &parsed_url, args.model.clone(), &prompt_body)
+            .scrub(
+                effective_policy,
+                &parsed_url,
+                args.model.clone(),
+                &prompt_body,
+            )
             .map_err(|err| err.to_string())?;
 
         let api_key = resolve_ai_provider_api_key(self, args.provider);
         let provider_cfg =
-            HttpAiProviderConfig::new(args.provider, parsed_url, api_key, args.policy);
+            HttpAiProviderConfig::new(args.provider, parsed_url, api_key, effective_policy);
         let client = HttpAiProvider::new(provider_cfg).map_err(|err| err.to_string())?;
         let completion = client
             .complete(&sanitized)
@@ -995,6 +1463,54 @@ impl AppCoreState {
     }
 }
 
+/// Returns the strictest of the stored workspace AI policy and the client-requested policy.
+///
+/// Ordering: `Disabled` > `LocalOnly` > `CloudAllowed`. The client may tighten the
+/// workspace policy persisted in `.radome/workspace.yaml` but can never loosen it.
+pub fn effective_ai_policy(
+    stored: WorkspaceAiPolicy,
+    requested: WorkspaceAiPolicy,
+) -> WorkspaceAiPolicy {
+    use WorkspaceAiPolicy::{CloudAllowed, Disabled, LocalOnly};
+    match (stored, requested) {
+        (Disabled, _) | (_, Disabled) => Disabled,
+        (LocalOnly, _) | (_, LocalOnly) => LocalOnly,
+        (CloudAllowed, CloudAllowed) => CloudAllowed,
+    }
+}
+
+/// Returns `true` when a gRPC `protoPath` argument looks like inline `.proto` source
+/// rather than a filesystem path.
+///
+/// Filesystem paths can legitimately contain words such as `syntax` (for example
+/// `/home/user/syntax/foo.proto`), so the heuristic requires proto statement punctuation
+/// (`;` or `{`) or a newline together with a proto declaration keyword.
+fn proto_path_is_inline_source(input: &str) -> bool {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let has_newline = trimmed.contains('\n') || trimmed.contains('\r');
+    let has_proto_keyword = [
+        "syntax", "message ", "service ", "package ", "import ", "rpc ", "enum ",
+    ]
+    .iter()
+    .any(|keyword| trimmed.contains(keyword));
+    if !has_proto_keyword {
+        return false;
+    }
+    let has_proto_statement_syntax = trimmed.contains(';') || trimmed.contains('{');
+    let is_plain_proto_path = !has_newline
+        && !has_proto_statement_syntax
+        && Path::new(trimmed)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("proto"));
+    if is_plain_proto_path {
+        return false;
+    }
+    has_newline || has_proto_statement_syntax
+}
+
 /// Standalone multi-protocol / script / tool handlers that do not require `AppCoreState`.
 pub async fn execute_grpc_request_standalone(
     args: GrpcRequestArgsDto,
@@ -1003,7 +1519,7 @@ pub async fn execute_grpc_request_standalone(
     if proto_trimmed.is_empty() {
         return Err("protoPath is required to compile gRPC service descriptors".to_owned());
     }
-    let schema = if proto_trimmed.contains("syntax") || proto_trimmed.contains("service ") {
+    let schema = if proto_path_is_inline_source(proto_trimmed) {
         compile_proto_source("inline.proto", proto_trimmed).map_err(|err| err.to_string())?
     } else {
         let proto_path = PathBuf::from(proto_trimmed);
@@ -1155,21 +1671,25 @@ pub fn import_collection_standalone(
     raw_content: &str,
 ) -> Result<ImportCollectionResultDto, String> {
     let mut warnings = Vec::new();
-    let specs = match format.as_str() {
-        "postman" => import_collection(ImportFormat::PostmanV21, raw_content),
-        "insomnia" => import_collection(ImportFormat::InsomniaV5, raw_content)
-            .or_else(|_| import_collection(ImportFormat::InsomniaV4, raw_content)),
-        "bruno" => import_collection(ImportFormat::Bruno, raw_content),
-        "openapi" => import_collection(ImportFormat::OpenApi3, raw_content),
-        "har" => import_collection(ImportFormat::Har12, raw_content),
-        "curl" => import_collection(ImportFormat::Curl, raw_content),
-        other => {
-            return Err(format!("unsupported import format `{other}`"));
+    let trimmed_fmt = format.trim().to_ascii_lowercase();
+    let specs = if trimmed_fmt == "insomnia" {
+        import_collection(ImportFormat::InsomniaV5, raw_content)
+            .or_else(|_| import_collection(ImportFormat::InsomniaV4, raw_content))
+            .map_err(|err| err.to_string())?
+    } else {
+        let parsed_fmt = parse_import_format_str(&format)?;
+        if parsed_fmt == ImportFormat::PostmanEnvironment {
+            warnings.push(
+                "Postman Environment contains variables only; use Migration Wizard to import environments."
+                    .to_owned(),
+            );
+            Vec::new()
+        } else {
+            import_collection(parsed_fmt, raw_content).map_err(|err| err.to_string())?
         }
-    }
-    .map_err(|err| err.to_string())?;
+    };
 
-    if specs.is_empty() {
+    if specs.is_empty() && warnings.is_empty() {
         warnings.push("No requests were found in the imported document.".to_owned());
     }
 
@@ -1346,9 +1866,47 @@ pub struct AuthConfigDto {
     #[serde(default)]
     pub aws_secret_key_ref: Option<String>,
     #[serde(default)]
+    pub aws_session_token: Option<String>,
+    #[serde(default)]
     pub aws_region: Option<String>,
     #[serde(default)]
     pub aws_service: Option<String>,
+    #[serde(default)]
+    pub hawk_id: Option<String>,
+    #[serde(default)]
+    pub hawk_key: Option<String>,
+    #[serde(default)]
+    pub hawk_algorithm: Option<String>,
+    #[serde(default)]
+    pub hawk_ext: Option<String>,
+    #[serde(default)]
+    pub hawk_include_payload_hash: Option<bool>,
+    #[serde(default)]
+    pub gcp_service_account_email: Option<String>,
+    #[serde(default)]
+    pub gcp_audience: Option<String>,
+    #[serde(default)]
+    pub gcp_scopes: Option<String>,
+    #[serde(default)]
+    pub gcp_private_key_id: Option<String>,
+    #[serde(default)]
+    pub gcp_private_key_ref: Option<String>,
+    #[serde(default)]
+    pub gcp_signing_secret: Option<String>,
+    #[serde(default)]
+    pub oauth_auth_url: Option<String>,
+    #[serde(default)]
+    pub oauth_token_url: Option<String>,
+    #[serde(default)]
+    pub oauth_client_id: Option<String>,
+    #[serde(default)]
+    pub oauth_client_secret: Option<String>,
+    #[serde(default)]
+    pub oauth_scope: Option<String>,
+    #[serde(default)]
+    pub oauth_access_token: Option<String>,
+    #[serde(default)]
+    pub oauth_refresh_token: Option<String>,
 }
 
 impl std::fmt::Debug for AuthConfigDto {
@@ -1366,25 +1924,208 @@ impl std::fmt::Debug for AuthConfigDto {
             )
             .field("api_key_in", &self.api_key_in)
             .field("aws_access_key_id", &self.aws_access_key_id)
-            .field("aws_secret_key_ref", &self.aws_secret_key_ref)
+            .field(
+                "aws_secret_key_ref",
+                &self.aws_secret_key_ref.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field(
+                "aws_session_token",
+                &self.aws_session_token.as_ref().map(|_| "[REDACTED]"),
+            )
             .field("aws_region", &self.aws_region)
             .field("aws_service", &self.aws_service)
+            .field("hawk_id", &self.hawk_id)
+            .field("hawk_key", &self.hawk_key.as_ref().map(|_| "[REDACTED]"))
+            .field("hawk_algorithm", &self.hawk_algorithm)
+            .field("hawk_ext", &self.hawk_ext)
+            .field("hawk_include_payload_hash", &self.hawk_include_payload_hash)
+            .field("gcp_service_account_email", &self.gcp_service_account_email)
+            .field("gcp_audience", &self.gcp_audience)
+            .field("gcp_scopes", &self.gcp_scopes)
+            .field("gcp_private_key_id", &self.gcp_private_key_id)
+            .field(
+                "gcp_private_key_ref",
+                &self.gcp_private_key_ref.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field(
+                "gcp_signing_secret",
+                &self.gcp_signing_secret.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("oauth_auth_url", &self.oauth_auth_url)
+            .field("oauth_token_url", &self.oauth_token_url)
+            .field("oauth_client_id", &self.oauth_client_id)
+            .field(
+                "oauth_client_secret",
+                &self.oauth_client_secret.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("oauth_scope", &self.oauth_scope)
+            .field(
+                "oauth_access_token",
+                &self.oauth_access_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field(
+                "oauth_refresh_token",
+                &self.oauth_refresh_token.as_ref().map(|_| "[REDACTED]"),
+            )
             .finish()
     }
 }
 
 impl Drop for AuthConfigDto {
     fn drop(&mut self) {
-        if let Some(tok) = self.token.as_mut() {
-            tok.zeroize();
-        }
-        if let Some(pass) = self.password.as_mut() {
-            pass.zeroize();
-        }
-        if let Some(key) = self.api_key_value.as_mut() {
-            key.zeroize();
+        for field in [
+            &mut self.token,
+            &mut self.password,
+            &mut self.api_key_value,
+            &mut self.aws_secret_key_ref,
+            &mut self.aws_session_token,
+            &mut self.hawk_key,
+            &mut self.gcp_private_key_ref,
+            &mut self.gcp_signing_secret,
+            &mut self.oauth_client_secret,
+            &mut self.oauth_access_token,
+            &mut self.oauth_refresh_token,
+        ] {
+            if let Some(secret) = field.as_mut() {
+                secret.zeroize();
+            }
         }
     }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OAuth2FetchArgs {
+    pub grant_type: String,
+    #[serde(default)]
+    pub token_url: String,
+    #[serde(default)]
+    pub auth_url: Option<String>,
+    pub client_id: String,
+    #[serde(default)]
+    pub client_secret: Option<String>,
+    #[serde(default)]
+    pub scope: Option<String>,
+    #[serde(default)]
+    pub audience: Option<String>,
+    #[serde(default)]
+    pub refresh_token: Option<String>,
+    #[serde(default)]
+    pub code: Option<String>,
+    #[serde(default)]
+    pub redirect_uri: Option<String>,
+    #[serde(default)]
+    pub code_verifier: Option<String>,
+    #[serde(default)]
+    pub state: Option<String>,
+}
+
+impl std::fmt::Debug for OAuth2FetchArgs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OAuth2FetchArgs")
+            .field("grant_type", &self.grant_type)
+            .field("token_url", &self.token_url)
+            .field("auth_url", &self.auth_url)
+            .field("client_id", &self.client_id)
+            .field(
+                "client_secret",
+                &self.client_secret.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("scope", &self.scope)
+            .field("audience", &self.audience)
+            .field(
+                "refresh_token",
+                &self.refresh_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("code", &self.code.as_ref().map(|_| "[REDACTED]"))
+            .field("redirect_uri", &self.redirect_uri)
+            .field(
+                "code_verifier",
+                &self.code_verifier.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("state", &self.state)
+            .finish()
+    }
+}
+
+impl Drop for OAuth2FetchArgs {
+    fn drop(&mut self) {
+        for field in [
+            &mut self.client_secret,
+            &mut self.refresh_token,
+            &mut self.code,
+            &mut self.code_verifier,
+        ] {
+            if let Some(secret) = field.as_mut() {
+                secret.zeroize();
+            }
+        }
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OAuth2TokenDto {
+    pub access_token: String,
+    pub token_type: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expires_in: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub refresh_token: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub authorize_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub code_verifier: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
+}
+
+impl std::fmt::Debug for OAuth2TokenDto {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OAuth2TokenDto")
+            .field("access_token", &"[REDACTED]")
+            .field("token_type", &self.token_type)
+            .field("expires_in", &self.expires_in)
+            .field(
+                "refresh_token",
+                &self.refresh_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("scope", &self.scope)
+            .field("authorize_url", &self.authorize_url)
+            .field(
+                "code_verifier",
+                &self.code_verifier.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("state", &self.state)
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MultipartFieldDto {
+    pub name: String,
+    #[serde(default)]
+    pub value: Option<String>,
+    #[serde(default)]
+    pub kind: Option<String>,
+    #[serde(default)]
+    pub file_path: Option<String>,
+    #[serde(default)]
+    pub file_name: Option<String>,
+    #[serde(default)]
+    pub data_base64: Option<String>,
+    #[serde(default)]
+    pub content_type: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(untagged)]
+pub enum MultipartFieldInput {
+    Tuple(String, String),
+    Detailed(MultipartFieldDto),
 }
 
 #[derive(Debug, Deserialize)]
@@ -1427,9 +2168,21 @@ pub struct ExecuteHttpArgs {
     #[serde(default)]
     pub body_mode: Option<String>,
     #[serde(default)]
-    pub multipart_fields: Option<Vec<(String, String)>>,
+    pub multipart_fields: Option<Vec<MultipartFieldInput>>,
     #[serde(default)]
     pub binary_file_path: Option<String>,
+    #[serde(default)]
+    pub binary_data_base64: Option<String>,
+    #[serde(default)]
+    pub binary_file_name: Option<String>,
+    #[serde(default)]
+    pub binary_content_type: Option<String>,
+    #[serde(default)]
+    pub env_name: Option<String>,
+    #[serde(default)]
+    pub env_overrides: Option<BTreeMap<String, String>>,
+    #[serde(default)]
+    pub use_cookie_jar: Option<bool>,
 }
 
 #[derive(Debug, Serialize)]
@@ -1456,6 +2209,8 @@ pub struct CollectionRequestItemDto {
     pub headers: Option<Vec<(String, String)>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub body: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub relative_path: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -1465,6 +2220,8 @@ pub enum CollectionNodeDto {
         id: String,
         kind: String,
         name: String,
+        #[serde(rename = "relativePath", skip_serializing_if = "Option::is_none")]
+        relative_path: Option<String>,
         children: Vec<CollectionNodeDto>,
     },
     Request(CollectionRequestItemDto),
@@ -1489,6 +2246,10 @@ pub struct GraphQlRequestArgsDto {
     pub operation_name: Option<String>,
     #[serde(default)]
     pub headers: Vec<(String, String)>,
+    #[serde(default)]
+    pub env_name: Option<String>,
+    #[serde(default)]
+    pub env_overrides: Option<BTreeMap<String, String>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -1723,12 +2484,29 @@ pub fn validate_execute_args(args: &ExecuteHttpArgs) -> Result<(), String> {
         ));
     }
     if let Some(fields) = &args.multipart_fields {
-        let total: usize = fields.iter().map(|(k, v)| k.len() + v.len()).sum();
+        let total: usize = fields
+            .iter()
+            .map(|field| match field {
+                MultipartFieldInput::Tuple(k, v) => k.len() + v.len(),
+                MultipartFieldInput::Detailed(dto) => {
+                    dto.name.len()
+                        + dto.value.as_ref().map_or(0, String::len)
+                        + dto.data_base64.as_ref().map_or(0, |b| (b.len() / 4) * 3)
+                }
+            })
+            .sum();
         if total > MAX_REQUEST_BODY_BYTES {
             return Err(format!(
                 "multipart payload too large ({total} > {MAX_REQUEST_BODY_BYTES} bytes)"
             ));
         }
+    }
+    if let Some(b64) = &args.binary_data_base64
+        && (b64.len() / 4) * 3 > MAX_REQUEST_BODY_BYTES + 16
+    {
+        return Err(format!(
+            "binary base64 payload exceeds {MAX_REQUEST_BODY_BYTES} bytes"
+        ));
     }
     Ok(())
 }
@@ -1814,30 +2592,6 @@ pub fn parse_payload_uri(uri: &str) -> Result<PayloadRangeRequest, PayloadUriErr
     })
 }
 
-/// Returns a safe non-executable Content-Type for `?raw=1` responses.
-/// Active document types (`text/html`, `image/svg+xml`, `application/javascript`) are
-/// downgraded to `application/octet-stream` to prevent XSS inside the `WebView`.
-pub fn safe_raw_content_type(headers: &[(String, String)]) -> String {
-    let raw_ct = headers
-        .iter()
-        .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
-        .map(|(_, v)| {
-            v.split(';')
-                .next()
-                .unwrap_or("")
-                .trim()
-                .to_ascii_lowercase()
-        });
-    match raw_ct.as_deref() {
-        Some(
-            ct @ ("image/png" | "image/jpeg" | "image/gif" | "image/webp" | "image/avif"
-            | "image/bmp" | "image/x-icon" | "application/pdf" | "audio/mpeg" | "audio/ogg"
-            | "audio/wav" | "video/mp4" | "video/webm" | "application/json" | "text/plain"),
-        ) => ct.to_owned(),
-        _ => "application/octet-stream".to_owned(),
-    }
-}
-
 /// Best-effort deletion of an evicted execution's spilled payload file.
 pub fn remove_evicted_spill_file(evicted: Option<HttpExecutionResult>) {
     let Some(HttpExecutionResult {
@@ -1876,73 +2630,291 @@ pub fn cleanup_stale_spill_files(spill_dir: &Path) {
     }
 }
 
-fn build_request_body(args: &ExecuteHttpArgs) -> Result<(Vec<u8>, Option<HttpBody>), String> {
+fn read_regular_file_bounded(path_str: &str, label: &str) -> Result<Vec<u8>, String> {
+    let path = PathBuf::from(path_str);
+    let file = std::fs::File::open(&path)
+        .map_err(|err| format!("failed to open {label} `{path_str}`: {err}"))?;
+    let meta = file
+        .metadata()
+        .map_err(|err| format!("failed to stat {label} `{path_str}`: {err}"))?;
+    if !meta.is_file() {
+        return Err(format!("{label} `{path_str}` must be a regular file"));
+    }
+    if meta.len() > MAX_REQUEST_BODY_BYTES as u64 {
+        return Err(format!(
+            "{label} too large ({} > {MAX_REQUEST_BODY_BYTES} bytes)",
+            meta.len()
+        ));
+    }
+    let mut bytes = Vec::new();
+    let mut bounded = file.take((MAX_REQUEST_BODY_BYTES as u64) + 1);
+    bounded
+        .read_to_end(&mut bytes)
+        .map_err(|err| format!("failed to read {label} `{path_str}`: {err}"))?;
+    if bytes.len() > MAX_REQUEST_BODY_BYTES {
+        return Err(format!(
+            "{label} too large (>{MAX_REQUEST_BODY_BYTES} bytes)"
+        ));
+    }
+    Ok(bytes)
+}
+
+type BuiltRequestBody = (Vec<u8>, Option<HttpBody>, Option<String>);
+
+#[allow(clippy::too_many_lines)]
+fn build_request_body(
+    state: &AppCoreState,
+    tctx: &TemplateContext,
+    args: &ExecuteHttpArgs,
+    expanded_body: Option<&str>,
+) -> Result<BuiltRequestBody, String> {
     match args.body_mode.as_deref() {
         Some("multipart") => {
             let fields = args.multipart_fields.clone().unwrap_or_default();
-            let parts: Vec<MultipartPart> = fields
-                .into_iter()
-                .map(|(name, value)| MultipartPart {
-                    name,
-                    file_name: None,
-                    content_type: None,
-                    data: value.into_bytes(),
-                })
-                .collect();
-            Ok((Vec::new(), Some(HttpBody::Multipart { parts })))
+            let mut parts: Vec<MultipartPart> = Vec::with_capacity(fields.len());
+            let mut total_bytes = 0usize;
+
+            for field in fields {
+                match field {
+                    MultipartFieldInput::Tuple(raw_name, raw_value) => {
+                        let name = state.expand_template_str(tctx, &raw_name)?;
+                        let value = state.expand_template_str(tctx, &raw_value)?;
+                        total_bytes = total_bytes.saturating_add(value.len());
+                        if total_bytes > MAX_REQUEST_BODY_BYTES {
+                            return Err(format!(
+                                "multipart payload too large (>{MAX_REQUEST_BODY_BYTES} bytes)"
+                            ));
+                        }
+                        parts.push(MultipartPart {
+                            name,
+                            file_name: None,
+                            content_type: None,
+                            data: value.into_bytes(),
+                        });
+                    }
+                    MultipartFieldInput::Detailed(dto) => {
+                        let name = state.expand_template_str(tctx, &dto.name)?;
+                        let is_file = dto
+                            .kind
+                            .as_deref()
+                            .is_some_and(|k| k.eq_ignore_ascii_case("file"))
+                            || dto
+                                .data_base64
+                                .as_deref()
+                                .is_some_and(|s| !s.trim().is_empty())
+                            || dto
+                                .file_path
+                                .as_deref()
+                                .is_some_and(|s| !s.trim().is_empty());
+
+                        if is_file {
+                            let remaining = MAX_REQUEST_BODY_BYTES.saturating_sub(total_bytes);
+                            let (bytes, inferred_name) = if let Some(b64) = dto
+                                .data_base64
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            {
+                                let decoded = decode_base64_bounded(b64, remaining)?;
+                                (decoded, dto.file_name.clone())
+                            } else if let Some(fp) = dto
+                                .file_path
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            {
+                                let bytes = read_regular_file_bounded(fp, "multipart file")?;
+                                let fallback_name = Path::new(fp)
+                                    .file_name()
+                                    .and_then(|n| n.to_str())
+                                    .map(ToOwned::to_owned);
+                                (bytes, dto.file_name.clone().or(fallback_name))
+                            } else {
+                                return Err(format!(
+                                    "multipart file part `{name}` requires either dataBase64 or filePath"
+                                ));
+                            };
+                            total_bytes = total_bytes.saturating_add(bytes.len());
+                            if total_bytes > MAX_REQUEST_BODY_BYTES {
+                                return Err(format!(
+                                    "multipart payload too large (>{MAX_REQUEST_BODY_BYTES} bytes)"
+                                ));
+                            }
+                            let final_name = inferred_name
+                                .filter(|s| !s.trim().is_empty())
+                                .or_else(|| Some("upload.bin".to_owned()));
+                            let ct = dto
+                                .content_type
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map_or_else(
+                                    || detect_mime_type(final_name.as_deref(), &bytes).to_owned(),
+                                    ToOwned::to_owned,
+                                );
+                            parts.push(MultipartPart {
+                                name,
+                                file_name: final_name,
+                                content_type: Some(ct),
+                                data: bytes,
+                            });
+                        } else {
+                            let val_raw = dto.value.unwrap_or_default();
+                            let value = state.expand_template_str(tctx, &val_raw)?;
+                            total_bytes = total_bytes.saturating_add(value.len());
+                            if total_bytes > MAX_REQUEST_BODY_BYTES {
+                                return Err(format!(
+                                    "multipart payload too large (>{MAX_REQUEST_BODY_BYTES} bytes)"
+                                ));
+                            }
+                            parts.push(MultipartPart {
+                                name,
+                                file_name: None,
+                                content_type: dto
+                                    .content_type
+                                    .as_deref()
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(ToOwned::to_owned),
+                                data: value.into_bytes(),
+                            });
+                        }
+                    }
+                }
+            }
+            Ok((Vec::new(), Some(HttpBody::Multipart { parts }), None))
         }
         Some("binary") => {
-            let path_str = args
-                .binary_file_path
+            let (bytes, inferred_name) = if let Some(b64) = args
+                .binary_data_base64
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .ok_or_else(|| "binaryFilePath is required for binary body mode".to_owned())?;
-            let path = PathBuf::from(path_str);
-            let file = std::fs::File::open(&path)
-                .map_err(|err| format!("failed to open binary body file `{path_str}`: {err}"))?;
-            let meta = file
-                .metadata()
-                .map_err(|err| format!("failed to stat binary body file `{path_str}`: {err}"))?;
-            if !meta.is_file() {
-                return Err(format!(
-                    "binary body path `{path_str}` must be a regular file"
-                ));
-            }
-            if meta.len() > MAX_REQUEST_BODY_BYTES as u64 {
-                return Err(format!(
-                    "binary body file too large ({} > {MAX_REQUEST_BODY_BYTES} bytes)",
-                    meta.len()
-                ));
-            }
-            let mut bytes = Vec::new();
-            let mut bounded = file.take((MAX_REQUEST_BODY_BYTES as u64) + 1);
-            bounded
-                .read_to_end(&mut bytes)
-                .map_err(|err| format!("failed to read binary body file `{path_str}`: {err}"))?;
-            if bytes.len() > MAX_REQUEST_BODY_BYTES {
-                return Err(format!(
-                    "binary body file too large (>{MAX_REQUEST_BODY_BYTES} bytes)"
-                ));
-            }
+            {
+                let decoded = decode_base64_bounded(b64, MAX_REQUEST_BODY_BYTES)?;
+                (decoded, args.binary_file_name.clone())
+            } else {
+                let path_str = args
+                    .binary_file_path
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        "binaryDataBase64 or binaryFilePath is required for binary body mode"
+                            .to_owned()
+                    })?;
+                let bytes = read_regular_file_bounded(path_str, "binary body file")?;
+                let fallback_name = Path::new(path_str)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map(ToOwned::to_owned);
+                (bytes, args.binary_file_name.clone().or(fallback_name))
+            };
+            let detected_ct = args
+                .binary_content_type
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map_or_else(
+                    || detect_mime_type(inferred_name.as_deref(), &bytes).to_owned(),
+                    ToOwned::to_owned,
+                );
             Ok((
                 bytes.clone(),
                 Some(HttpBody::Binary {
                     bytes,
-                    content_type: None,
+                    content_type: Some(detected_ct.clone()),
                 }),
+                Some(detected_ct),
             ))
         }
+        Some("form") => {
+            let raw = expanded_body.map_or_else(Vec::new, |s| s.as_bytes().to_vec());
+            Ok((
+                raw,
+                None,
+                Some("application/x-www-form-urlencoded".to_owned()),
+            ))
+        }
+        Some("xml") => {
+            let raw = expanded_body.map_or_else(Vec::new, |s| s.as_bytes().to_vec());
+            Ok((raw, None, Some("application/xml".to_owned())))
+        }
+        Some("json") => {
+            let raw = expanded_body.map_or_else(Vec::new, |s| s.as_bytes().to_vec());
+            Ok((raw, None, Some("application/json".to_owned())))
+        }
         _ => {
-            let raw = args
-                .body
-                .as_ref()
-                .map_or_else(Vec::new, |s| s.as_bytes().to_vec());
-            Ok((raw, None))
+            let raw = expanded_body.map_or_else(Vec::new, |s| s.as_bytes().to_vec());
+            Ok((raw, None, None))
         }
     }
 }
 
+fn expand_opt(
+    state: &AppCoreState,
+    tctx: &TemplateContext,
+    opt: Option<&str>,
+) -> Result<Option<String>, String> {
+    match opt {
+        Some(raw) => Ok(Some(state.expand_template_str(tctx, raw)?)),
+        None => Ok(None),
+    }
+}
+
+fn expand_auth_config(
+    state: &AppCoreState,
+    tctx: &TemplateContext,
+    auth: &AuthConfigDto,
+) -> Result<AuthConfigDto, String> {
+    Ok(AuthConfigDto {
+        auth_type: auth.auth_type.clone(),
+        token: expand_opt(state, tctx, auth.token.as_deref())?,
+        username: expand_opt(state, tctx, auth.username.as_deref())?,
+        password: expand_opt(state, tctx, auth.password.as_deref())?,
+        realm: expand_opt(state, tctx, auth.realm.as_deref())?,
+        api_key_name: expand_opt(state, tctx, auth.api_key_name.as_deref())?,
+        api_key_value: expand_opt(state, tctx, auth.api_key_value.as_deref())?,
+        api_key_in: auth.api_key_in.clone(),
+        aws_access_key_id: expand_opt(state, tctx, auth.aws_access_key_id.as_deref())?,
+        aws_secret_key_ref: expand_opt(state, tctx, auth.aws_secret_key_ref.as_deref())?,
+        aws_session_token: expand_opt(state, tctx, auth.aws_session_token.as_deref())?,
+        aws_region: expand_opt(state, tctx, auth.aws_region.as_deref())?,
+        aws_service: expand_opt(state, tctx, auth.aws_service.as_deref())?,
+        hawk_id: expand_opt(state, tctx, auth.hawk_id.as_deref())?,
+        hawk_key: expand_opt(state, tctx, auth.hawk_key.as_deref())?,
+        hawk_algorithm: auth.hawk_algorithm.clone(),
+        hawk_ext: expand_opt(state, tctx, auth.hawk_ext.as_deref())?,
+        hawk_include_payload_hash: auth.hawk_include_payload_hash,
+        gcp_service_account_email: expand_opt(
+            state,
+            tctx,
+            auth.gcp_service_account_email.as_deref(),
+        )?,
+        gcp_audience: expand_opt(state, tctx, auth.gcp_audience.as_deref())?,
+        gcp_scopes: expand_opt(state, tctx, auth.gcp_scopes.as_deref())?,
+        gcp_private_key_id: expand_opt(state, tctx, auth.gcp_private_key_id.as_deref())?,
+        gcp_private_key_ref: expand_opt(state, tctx, auth.gcp_private_key_ref.as_deref())?,
+        gcp_signing_secret: expand_opt(state, tctx, auth.gcp_signing_secret.as_deref())?,
+        oauth_auth_url: expand_opt(state, tctx, auth.oauth_auth_url.as_deref())?,
+        oauth_token_url: expand_opt(state, tctx, auth.oauth_token_url.as_deref())?,
+        oauth_client_id: expand_opt(state, tctx, auth.oauth_client_id.as_deref())?,
+        oauth_client_secret: expand_opt(state, tctx, auth.oauth_client_secret.as_deref())?,
+        oauth_scope: expand_opt(state, tctx, auth.oauth_scope.as_deref())?,
+        oauth_access_token: expand_opt(state, tctx, auth.oauth_access_token.as_deref())?,
+        oauth_refresh_token: expand_opt(state, tctx, auth.oauth_refresh_token.as_deref())?,
+    })
+}
+
+fn is_same_origin(a: &Url, b: &Url) -> bool {
+    a.scheme().eq_ignore_ascii_case(b.scheme())
+        && a.host_str()
+            .zip(b.host_str())
+            .is_some_and(|(ha, hb)| ha.eq_ignore_ascii_case(hb))
+        && a.port_or_known_default() == b.port_or_known_default()
+}
+
+#[allow(clippy::too_many_lines)]
 fn apply_auth_config(
     state: &AppCoreState,
     auth: &AuthConfigDto,
@@ -1952,8 +2924,13 @@ fn apply_auth_config(
     body_bytes: &[u8],
 ) -> Result<(), String> {
     match auth.auth_type.as_str() {
-        "bearer" | "oauth2_pkce" => {
-            if let Some(tok) = auth.token.as_deref().filter(|s| !s.is_empty()) {
+        "bearer" | "oauth2" | "oauth2_pkce" => {
+            if let Some(tok) = auth
+                .token
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .or_else(|| auth.oauth_access_token.as_deref().filter(|s| !s.is_empty()))
+            {
                 let secret = Zeroizing::new(tok.to_owned());
                 let header_val = bearer_header_value(&secret);
                 set_or_replace_header(headers, "Authorization", header_val.as_str());
@@ -1977,6 +2954,7 @@ fn apply_auth_config(
             }
             let location = match auth.api_key_in.as_deref() {
                 Some("query") => ApiKeyLocation::Query,
+                Some("cookie") => ApiKeyLocation::Cookie,
                 _ => ApiKeyLocation::Header,
             };
             let cfg = ApiKeyConfig {
@@ -1995,7 +2973,19 @@ fn apply_auth_config(
                     updated.as_str().clone_into(url);
                 }
                 ApiKeyInjection::Cookie { cookie_pair } => {
-                    set_or_replace_header(headers, "Cookie", cookie_pair.as_str());
+                    if let Some((_, existing)) = headers
+                        .iter_mut()
+                        .find(|(k, _)| k.eq_ignore_ascii_case("cookie"))
+                    {
+                        if existing.trim().is_empty() {
+                            cookie_pair.as_str().clone_into(existing);
+                        } else {
+                            existing.push_str("; ");
+                            existing.push_str(cookie_pair.as_str());
+                        }
+                    } else {
+                        headers.push(("Cookie".to_owned(), cookie_pair.as_str().to_owned()));
+                    }
                 }
             }
             Ok(())
@@ -2009,17 +2999,29 @@ fn apply_auth_config(
             let secret_val = state
                 .lookup_secret_opt(secret_ref)
                 .unwrap_or_else(|| Zeroizing::new(secret_ref.to_owned()));
+            let session_token = auth
+                .aws_session_token
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|raw| {
+                    state
+                        .lookup_secret_opt(raw)
+                        .unwrap_or_else(|| Zeroizing::new(raw.to_owned()))
+                });
             let creds = AwsSigV4Credentials {
                 access_key_id: access_key.to_owned(),
                 secret_access_key: secret_val,
-                session_token: None,
+                session_token,
                 region: auth
                     .aws_region
                     .clone()
+                    .filter(|s| !s.trim().is_empty())
                     .unwrap_or_else(|| "us-east-1".to_owned()),
                 service: auth
                     .aws_service
                     .clone()
+                    .filter(|s| !s.trim().is_empty())
                     .unwrap_or_else(|| "execute-api".to_owned()),
             };
             let parsed = Url::parse(url).map_err(|err| err.to_string())?;
@@ -2042,6 +3044,155 @@ fn apply_auth_config(
             if let Some(tok) = signed.x_amz_security_token {
                 set_or_replace_header(headers, "X-Amz-Security-Token", tok.as_str());
             }
+            Ok(())
+        }
+        "hawk" => {
+            let hawk_id = auth.hawk_id.as_deref().unwrap_or("").trim();
+            let hawk_key_raw = auth.hawk_key.as_deref().unwrap_or("").trim();
+            if hawk_id.is_empty() || hawk_key_raw.is_empty() {
+                return Ok(());
+            }
+            let algorithm = match auth
+                .hawk_algorithm
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_ascii_lowercase)
+                .as_deref()
+            {
+                None | Some("sha256" | "sha-256") => HawkAlgorithm::Sha256,
+                Some("sha1" | "sha-1") => {
+                    return Err(
+                        "Hawk SHA-1 is disabled for security; select `sha256` instead".to_owned(),
+                    );
+                }
+                Some(other) => {
+                    return Err(format!(
+                        "unsupported Hawk algorithm `{other}` (expected `sha256`)"
+                    ));
+                }
+            };
+            let key_val = state
+                .lookup_secret_opt(hawk_key_raw)
+                .unwrap_or_else(|| Zeroizing::new(hawk_key_raw.to_owned()));
+            let parsed = Url::parse(url).map_err(|err| err.to_string())?;
+            let host = parsed
+                .host_str()
+                .ok_or_else(|| "Hawk auth requires a URL with host".to_owned())?
+                .to_owned();
+            let port = parsed.port_or_known_default().unwrap_or(80);
+            let resource = match parsed.query() {
+                Some(q) => format!("{}?{q}", parsed.path()),
+                None => parsed.path().to_owned(),
+            };
+            let mut nonce_raw = [0u8; 8];
+            fill_random_bytes(&mut nonce_raw);
+            let mut nonce = String::with_capacity(16);
+            for b in nonce_raw {
+                use std::fmt::Write as _;
+                let _ = write!(nonce, "{b:02x}");
+            }
+            let payload_hash =
+                if auth.hawk_include_payload_hash.unwrap_or(false) && !body_bytes.is_empty() {
+                    let ct = headers
+                        .iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+                        .map_or("application/octet-stream", |(_, v)| v.as_str());
+                    Some(compute_hawk_payload_hash(body_bytes, ct))
+                } else {
+                    None
+                };
+            let creds = HawkCredentials {
+                id: hawk_id.to_owned(),
+                key: key_val,
+                algorithm,
+            };
+            let params = HawkRequestParams {
+                method: method.to_owned(),
+                resource,
+                host,
+                port,
+                timestamp_secs: OffsetDateTime::now_utc().unix_timestamp(),
+                nonce,
+                payload_hash,
+                ext: auth.hawk_ext.clone().filter(|s| !s.trim().is_empty()),
+                app: None,
+                dlg: None,
+            };
+            let header_val =
+                build_hawk_authorization(&creds, &params).map_err(|err| err.to_string())?;
+            set_or_replace_header(headers, "Authorization", header_val.as_str());
+            Ok(())
+        }
+        "gcp_jwt" => {
+            if let Some(tok) = auth.token.as_deref().filter(|s| !s.is_empty()) {
+                let secret = Zeroizing::new(tok.to_owned());
+                let header_val = bearer_header_value(&secret);
+                set_or_replace_header(headers, "Authorization", header_val.as_str());
+                return Ok(());
+            }
+            let email = auth
+                .gcp_service_account_email
+                .as_deref()
+                .unwrap_or("")
+                .trim();
+            if email.is_empty() {
+                return Ok(());
+            }
+            let scopes: Vec<String> = auth
+                .gcp_scopes
+                .as_deref()
+                .map(|s| {
+                    s.split([',', ' '])
+                        .map(str::trim)
+                        .filter(|item| !item.is_empty())
+                        .map(ToOwned::to_owned)
+                        .collect()
+                })
+                .filter(|v: &Vec<String>| !v.is_empty())
+                .unwrap_or_else(|| {
+                    vec!["https://www.googleapis.com/auth/cloud-platform".to_owned()]
+                });
+            let mut cfg = GcpServiceAccountConfig::new(email, scopes);
+            if let Some(aud) = auth
+                .gcp_audience
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                aud.clone_into(&mut cfg.token_uri);
+            } else {
+                GCP_DEFAULT_TOKEN_URI.clone_into(&mut cfg.token_uri);
+            }
+            cfg.private_key_id = auth
+                .gcp_private_key_id
+                .clone()
+                .filter(|s| !s.trim().is_empty());
+
+            let secret_raw = auth
+                .gcp_signing_secret
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    auth.gcp_private_key_ref
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                })
+                .ok_or_else(|| {
+                    "gcpSigningSecret (or gcpPrivateKeyRef / token) is required to sign a GCP JWT assertion".to_owned()
+                })?;
+            let signing_secret = state
+                .lookup_secret_opt(secret_raw)
+                .unwrap_or_else(|| Zeroizing::new(secret_raw.to_owned()));
+            let signing_input =
+                build_gcp_jwt_signing_input(&cfg, "HS256", OffsetDateTime::now_utc())
+                    .map_err(|err| err.to_string())?;
+            let jwt =
+                sign_jwt_hs256(&signing_input, &signing_secret).map_err(|err| err.to_string())?;
+            let header_val = bearer_header_value(&jwt);
+            set_or_replace_header(headers, "Authorization", header_val.as_str());
             Ok(())
         }
         _ => Ok(()),
@@ -2168,7 +3319,7 @@ fn resolve_ai_provider_api_key(
     None
 }
 
-fn mask_secret_preview(raw: &str) -> String {
+pub(crate) fn mask_secret_preview(raw: &str) -> String {
     let chars: Vec<char> = raw.chars().collect();
     if chars.len() >= 8 {
         let suffix: String = chars[chars.len() - 4..].iter().collect();
@@ -2178,7 +3329,7 @@ fn mask_secret_preview(raw: &str) -> String {
     }
 }
 
-fn now_rfc3339() -> String {
+pub(crate) fn now_rfc3339() -> String {
     OffsetDateTime::now_utc()
         .format(&Rfc3339)
         .unwrap_or_else(|_| "1970-01-01T00:00:00Z".to_owned())
@@ -2195,7 +3346,7 @@ fn protocol_kind_str(protocol: ProtocolKind) -> &'static str {
     }
 }
 
-fn request_spec_to_dto(spec: RequestSpec) -> CollectionRequestItemDto {
+pub(crate) fn request_spec_to_dto(spec: RequestSpec) -> CollectionRequestItemDto {
     let (method, url, headers, body) = match spec.http {
         Some(http) => {
             let hdrs: Vec<(String, String)> = http
@@ -2223,13 +3374,16 @@ fn request_spec_to_dto(spec: RequestSpec) -> CollectionRequestItemDto {
         tags: spec.tags,
         headers,
         body,
+        relative_path: None,
     }
 }
 
 fn build_collection_tree(loaded: Vec<LoadedWorkspaceRequest>) -> Vec<CollectionNodeDto> {
     let mut root_nodes: Vec<CollectionNodeDto> = Vec::new();
     for item in loaded {
-        let req_node = CollectionNodeDto::Request(request_spec_to_dto(item.request));
+        let mut req_dto = request_spec_to_dto(item.request);
+        req_dto.relative_path = Some(item.rel_path);
+        let req_node = CollectionNodeDto::Request(req_dto);
         insert_into_folder_chain(&mut root_nodes, &item.folder_chain, req_node);
     }
     root_nodes
@@ -2258,6 +3412,96 @@ fn insert_into_folder_chain(
         id: format!("folder_{}", first.replace(' ', "_")),
         kind: "folder".to_owned(),
         name: first.clone(),
+        relative_path: None,
+        children,
+    });
+}
+
+fn merge_empty_workspace_folders(
+    workspace_root: &Path,
+    dir: &Path,
+    chain: &[String],
+    nodes: &mut Vec<CollectionNodeDto>,
+) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut subdirs: Vec<PathBuf> = entries
+        .flatten()
+        .filter(|e| {
+            e.file_type()
+                .is_ok_and(|ft| ft.is_dir() && !ft.is_symlink())
+        })
+        .map(|e| e.path())
+        .collect();
+    subdirs.sort();
+    for sub in subdirs {
+        let folder_meta = sub.join(FOLDER_META_FILENAME);
+        let display_name = if folder_meta.is_file() {
+            read_yaml::<FolderSpec>(&folder_meta)
+                .ok()
+                .map(|s| s.name)
+                .filter(|n| !n.trim().is_empty())
+                .unwrap_or_else(|| {
+                    sub.file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("Folder")
+                        .to_owned()
+                })
+        } else {
+            sub.file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("Folder")
+                .to_owned()
+        };
+        let rel_posix = sub
+            .strip_prefix(workspace_root)
+            .ok()
+            .and_then(|r| normalize_posix_rel_path(r).ok());
+        let mut next_chain = chain.to_vec();
+        next_chain.push(display_name.clone());
+        ensure_folder_in_tree(nodes, &next_chain, rel_posix);
+        merge_empty_workspace_folders(workspace_root, &sub, &next_chain, nodes);
+    }
+}
+
+fn ensure_folder_in_tree(
+    nodes: &mut Vec<CollectionNodeDto>,
+    chain: &[String],
+    rel_path: Option<String>,
+) {
+    let Some((first, rest)) = chain.split_first() else {
+        return;
+    };
+    for node in nodes.iter_mut() {
+        if let CollectionNodeDto::Folder {
+            name,
+            children,
+            relative_path,
+            ..
+        } = node
+            && name == first
+        {
+            if rest.is_empty() && relative_path.is_none() {
+                *relative_path = rel_path;
+            } else {
+                ensure_folder_in_tree(children, rest, rel_path);
+            }
+            return;
+        }
+    }
+    let mut children = Vec::new();
+    let leaf_rel = if rest.is_empty() {
+        rel_path
+    } else {
+        ensure_folder_in_tree(&mut children, rest, rel_path);
+        None
+    };
+    nodes.push(CollectionNodeDto::Folder {
+        id: format!("folder_{}", first.replace(' ', "_")),
+        kind: "folder".to_owned(),
+        name: first.clone(),
+        relative_path: leaf_rel,
         children,
     });
 }
@@ -2354,11 +3598,10 @@ pub fn parse_git_porcelain_v1(output: &str) -> GitWorkspaceStatusDto {
             }
             continue;
         }
-        if line.len() < 4 {
+        let (Some(code), Some(path_raw)) = (line.get(..2), line.get(3..)) else {
             continue;
-        }
-        let code = &line[..2];
-        let path = line[3..].trim().to_owned();
+        };
+        let path = path_raw.trim().to_owned();
         let status = if code == "??" {
             "??"
         } else if code.contains('D') {
@@ -2422,7 +3665,31 @@ mod tests {
             body_mode: None,
             multipart_fields: None,
             binary_file_path: None,
+            binary_data_base64: None,
+            binary_file_name: None,
+            binary_content_type: None,
+            env_name: None,
+            env_overrides: None,
+            use_cookie_jar: None,
         }
+    }
+
+    fn open_test_workspace(
+        state: &AppCoreState,
+        dir: &Path,
+        ai_policy: &str,
+    ) -> Result<(), String> {
+        let meta_dir = dir.join(WORKSPACE_META_DIR);
+        std::fs::create_dir_all(&meta_dir).map_err(|err| err.to_string())?;
+        std::fs::write(
+            meta_dir.join("workspace.yaml"),
+            format!(
+                "schema_version: 1\nid: ws_test\nname: test workspace\nai_policy: {ai_policy}\n"
+            ),
+        )
+        .map_err(|err| err.to_string())?;
+        state.open_workspace(dir.to_string_lossy().into_owned())?;
+        Ok(())
     }
 
     #[test]
@@ -2528,6 +3795,14 @@ mod tests {
             "image/png"
         );
         assert_eq!(
+            safe_raw_content_type(&[("Content-Type".to_owned(), "image/heic".to_owned())]),
+            "image/heic"
+        );
+        assert_eq!(
+            safe_raw_content_type(&[("Content-Type".to_owned(), "image/tiff".to_owned())]),
+            "image/tiff"
+        );
+        assert_eq!(
             safe_raw_content_type(&[(
                 "Content-Type".to_owned(),
                 "text/html; charset=utf-8".to_owned()
@@ -2535,16 +3810,27 @@ mod tests {
             "application/octet-stream"
         );
         assert_eq!(
-            safe_raw_content_type(&[("Content-Type".to_owned(), "image/svg+xml".to_owned())]),
+            safe_raw_content_type(&[(
+                "Content-Type".to_owned(),
+                "application/javascript".to_owned()
+            )]),
             "application/octet-stream"
         );
+        assert_eq!(
+            safe_raw_content_type(&[("Content-Type".to_owned(), "image/svg+xml".to_owned())]),
+            "image/svg+xml"
+        );
+        let svg_headers = payload_security_headers_for_content_type("image/svg+xml");
+        assert!(svg_headers.contains(&PAYLOAD_SVG_CSP_HEADER));
     }
 
     #[test]
     fn preview_ai_scrub_uses_loaded_vault_secrets() -> Result<(), String> {
         let dir = std::env::temp_dir().join(format!("radome-tauri-scrub-{}", Ulid::new()));
+        let ws_dir = std::env::temp_dir().join(format!("radome-tauri-scrub-ws-{}", Ulid::new()));
         let engine = HttpEngine::new(dir.clone()).map_err(|err| err.to_string())?;
         let state = AppCoreState::new(engine);
+        open_test_workspace(&state, &ws_dir, "local_only")?;
 
         state.set_vault_secret(
             "CUSTOM_INTERNAL_KEY",
@@ -2564,8 +3850,129 @@ mod tests {
                 .contains("my-ultra-secret-value-987654")
         );
         assert!(preview.redaction_count >= 1);
+        let _ = std::fs::remove_dir_all(&ws_dir);
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
+    }
+
+    #[test]
+    fn effective_ai_policy_never_loosens_stored_policy() {
+        use WorkspaceAiPolicy::{CloudAllowed, Disabled, LocalOnly};
+
+        assert_eq!(effective_ai_policy(Disabled, CloudAllowed), Disabled);
+        assert_eq!(effective_ai_policy(Disabled, LocalOnly), Disabled);
+        assert_eq!(effective_ai_policy(Disabled, Disabled), Disabled);
+        assert_eq!(effective_ai_policy(LocalOnly, CloudAllowed), LocalOnly);
+        assert_eq!(effective_ai_policy(LocalOnly, LocalOnly), LocalOnly);
+        assert_eq!(effective_ai_policy(LocalOnly, Disabled), Disabled);
+        assert_eq!(effective_ai_policy(CloudAllowed, LocalOnly), LocalOnly);
+        assert_eq!(effective_ai_policy(CloudAllowed, Disabled), Disabled);
+        assert_eq!(
+            effective_ai_policy(CloudAllowed, CloudAllowed),
+            CloudAllowed
+        );
+    }
+
+    #[test]
+    fn preview_ai_scrub_stored_policy_is_enforced_in_rust_state() -> Result<(), String> {
+        let dir = std::env::temp_dir().join(format!("radome-tauri-policy-{}", Ulid::new()));
+        let ws_dir = std::env::temp_dir().join(format!("radome-tauri-policy-ws-{}", Ulid::new()));
+        let engine = HttpEngine::new(dir.clone()).map_err(|err| err.to_string())?;
+        let state = AppCoreState::new(engine);
+
+        // Default stored policy before a workspace is opened is Disabled: a client asking
+        // for CloudAllowed must still be rejected.
+        let default_err = state
+            .preview_ai_scrub(
+                WorkspaceAiPolicy::CloudAllowed,
+                "http://127.0.0.1:11434/api/chat",
+                "llama3.2".to_owned(),
+                "hello",
+            )
+            .err()
+            .unwrap_or_default();
+        assert!(
+            default_err.contains("disabled by workspace policy"),
+            "unexpected error: {default_err}"
+        );
+
+        // A workspace declaring `ai_policy: disabled` rejects even a CloudAllowed request.
+        open_test_workspace(&state, &ws_dir, "disabled")?;
+        let disabled_err = state
+            .preview_ai_scrub(
+                WorkspaceAiPolicy::CloudAllowed,
+                "http://127.0.0.1:11434/api/chat",
+                "llama3.2".to_owned(),
+                "hello",
+            )
+            .err()
+            .unwrap_or_default();
+        assert!(
+            disabled_err.contains("disabled by workspace policy"),
+            "unexpected error: {disabled_err}"
+        );
+
+        // `local_only` cannot be loosened to `cloud_allowed` by the client.
+        open_test_workspace(&state, &ws_dir, "local_only")?;
+        let local_only_err = state
+            .preview_ai_scrub(
+                WorkspaceAiPolicy::CloudAllowed,
+                "https://api.openai.com/v1/chat/completions",
+                "gpt-4o".to_owned(),
+                "hello",
+            )
+            .err()
+            .unwrap_or_default();
+        assert!(
+            local_only_err.contains("local_only"),
+            "unexpected error: {local_only_err}"
+        );
+
+        // `cloud_allowed` still lets a client request the stricter `local_only` policy.
+        open_test_workspace(&state, &ws_dir, "cloud_allowed")?;
+        let strict_err = state
+            .preview_ai_scrub(
+                WorkspaceAiPolicy::LocalOnly,
+                "https://api.openai.com/v1/chat/completions",
+                "gpt-4o".to_owned(),
+                "hello",
+            )
+            .err()
+            .unwrap_or_default();
+        assert!(
+            strict_err.contains("local_only"),
+            "unexpected error: {strict_err}"
+        );
+        let local_preview = state.preview_ai_scrub(
+            WorkspaceAiPolicy::LocalOnly,
+            "http://127.0.0.1:11434/api/chat",
+            "llama3.2".to_owned(),
+            "hello",
+        )?;
+        assert_eq!(local_preview.model, "llama3.2");
+
+        let _ = std::fs::remove_dir_all(&ws_dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn grpc_proto_heuristic_distinguishes_inline_source_from_paths() {
+        assert!(!proto_path_is_inline_source("/home/user/syntax/foo.proto"));
+        assert!(!proto_path_is_inline_source(
+            "/home/user/service /foo.proto"
+        ));
+        assert!(!proto_path_is_inline_source("protos/echo.proto"));
+        assert!(!proto_path_is_inline_source("   "));
+        assert!(proto_path_is_inline_source(
+            "syntax = \"proto3\";\npackage echo;\nservice Echo { rpc Ping(Req) returns (Resp); }\nmessage Req {}\nmessage Resp {}\n"
+        ));
+        assert!(proto_path_is_inline_source(
+            "syntax = \"proto3\"; message Echo {}"
+        ));
+        assert!(proto_path_is_inline_source(
+            "service Echo { rpc Ping(Req) returns (Resp); }"
+        ));
     }
 
     #[test]
@@ -2663,14 +4070,45 @@ mod tests {
             api_key_value: Some("super-secret-api-key".to_owned()),
             api_key_in: Some("header".to_owned()),
             aws_access_key_id: Some("AKIAEXAMPLE".to_owned()),
-            aws_secret_key_ref: Some("AWS_SECRET".to_owned()),
+            aws_secret_key_ref: Some("super-secret-aws-key-material".to_owned()),
+            aws_session_token: Some("super-secret-aws-session-tok".to_owned()),
             aws_region: None,
             aws_service: None,
+            hawk_id: Some("hawk_user".to_owned()),
+            hawk_key: Some("super-secret-hawk-key".to_owned()),
+            hawk_algorithm: Some("sha256".to_owned()),
+            hawk_ext: None,
+            hawk_include_payload_hash: None,
+            gcp_service_account_email: Some("svc@proj.iam.gserviceaccount.com".to_owned()),
+            gcp_audience: None,
+            gcp_scopes: None,
+            gcp_private_key_id: None,
+            gcp_private_key_ref: Some("super-secret-gcp-key-ref".to_owned()),
+            gcp_signing_secret: Some("super-secret-gcp-hmac".to_owned()),
+            oauth_auth_url: None,
+            oauth_token_url: None,
+            oauth_client_id: None,
+            oauth_client_secret: Some("super-secret-oauth-client".to_owned()),
+            oauth_scope: None,
+            oauth_access_token: Some("super-secret-oauth-access".to_owned()),
+            oauth_refresh_token: Some("super-secret-oauth-refresh".to_owned()),
         };
         let dbg = format!("{dto:?}");
-        assert!(!dbg.contains("super-secret-bearer-token"));
-        assert!(!dbg.contains("super-secret-password"));
-        assert!(!dbg.contains("super-secret-api-key"));
+        for secret in [
+            "super-secret-bearer-token",
+            "super-secret-password",
+            "super-secret-api-key",
+            "super-secret-aws-key-material",
+            "super-secret-aws-session-tok",
+            "super-secret-hawk-key",
+            "super-secret-gcp-key-ref",
+            "super-secret-gcp-hmac",
+            "super-secret-oauth-client",
+            "super-secret-oauth-access",
+            "super-secret-oauth-refresh",
+        ] {
+            assert!(!dbg.contains(secret), "leaked secret in Debug: {secret}");
+        }
         assert!(dbg.contains("[REDACTED]"));
         assert!(dbg.contains("alice"));
     }
@@ -2704,12 +4142,20 @@ mod tests {
     }
 
     #[test]
-    fn binary_body_rejects_non_regular_files() {
+    fn binary_body_rejects_non_regular_files() -> Result<(), String> {
+        let dir = std::env::temp_dir().join(format!("radome-bin-test-{}", Ulid::new()));
+        let engine = HttpEngine::new(dir.clone()).map_err(|err| err.to_string())?;
+        let state = AppCoreState::new(engine);
+        let tctx = TemplateContext::new();
         let mut args = execute_args(Vec::new(), None);
         args.body_mode = Some("binary".to_owned());
         args.binary_file_path = Some(std::env::temp_dir().to_string_lossy().into_owned());
-        let err = build_request_body(&args).err().unwrap_or_default();
+        let err = build_request_body(&state, &tctx, &args, None)
+            .err()
+            .unwrap_or_default();
         assert!(err.contains("regular file"), "unexpected error: {err}");
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
     }
 
     #[tokio::test]
@@ -2771,6 +4217,8 @@ mod tests {
                 variables_json: String::new(),
                 operation_name: None,
                 headers: vec![("x-h".to_owned(), "v".to_owned()); MAX_REQUEST_HEADERS + 1],
+                env_name: None,
+                env_overrides: None,
             })
             .await
             .err()
@@ -2788,6 +4236,570 @@ mod tests {
         assert!(script_err.contains("invalid script context JSON"));
 
         let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn resolve_request_preview_masks_secrets_and_detects_production() -> Result<(), String> {
+        let spill = std::env::temp_dir().join(format!("radome-prev-spill-{}", Ulid::new()));
+        let ws = std::env::temp_dir().join(format!("radome-prev-ws-{}", Ulid::new()));
+        let engine = HttpEngine::new(spill.clone()).map_err(|e| e.to_string())?;
+        let state = AppCoreState::new(engine);
+        state.init_workspace(ws.to_string_lossy().into_owned(), "Preview WS")?;
+
+        state.save_environment(EnvironmentFileDto {
+            name: "production".to_owned(),
+            is_production: true,
+            variables: BTreeMap::from([
+                ("BASE_URL".to_owned(), "https://api.prod.example".to_owned()),
+                ("TOKEN_REF".to_owned(), "$secret:PROD_TOKEN".to_owned()),
+            ]),
+        })?;
+        state.set_vault_secret("PROD_TOKEN", "live_super_secret_999".to_owned())?;
+
+        let preview = state.resolve_request_preview(
+            "{{ env.BASE_URL }}/v1/orders?token={{ secret.PROD_TOKEN }}&missing={{ env.NOPE }}",
+            &[(
+                "Authorization".to_owned(),
+                "Bearer {{ env.TOKEN_REF }}".to_owned(),
+            )],
+            Some("production"),
+            None,
+        )?;
+        assert!(preview.is_production);
+        assert!(!preview.masked_url.contains("live_super_secret_999"));
+        assert!(!preview.resolved_url.contains("live_super_secret_999"));
+        assert!(
+            preview
+                .masked_url
+                .starts_with("https://api.prod.example/v1/orders")
+        );
+        assert!(preview.masked_url.contains("••••"));
+        assert!(preview.unresolved_vars.contains(&"env.NOPE".to_owned()));
+        assert!(
+            !preview.resolved_headers[0]
+                .1
+                .contains("live_super_secret_999")
+        );
+
+        let _ = std::fs::remove_dir_all(&ws);
+        let _ = std::fs::remove_dir_all(&spill);
+        Ok(())
+    }
+
+    #[test]
+    fn encrypted_vault_unlock_persist_lock_rotate_and_team_bundle_zero_plaintext()
+    -> Result<(), String> {
+        let spill = std::env::temp_dir().join(format!("radome-vt-spill-{}", Ulid::new()));
+        let ws = std::env::temp_dir().join(format!("radome-vt-ws-{}", Ulid::new()));
+        let ws2 = std::env::temp_dir().join(format!("radome-vt-ws2-{}", Ulid::new()));
+        let engine = HttpEngine::new(spill.clone()).map_err(|e| e.to_string())?;
+        let state = AppCoreState::new(engine);
+        state.init_workspace(ws.to_string_lossy().into_owned(), "Team Alpha")?;
+
+        let status0 = state.vault_status()?;
+        assert!(!status0.exists);
+        assert!(!status0.unlocked);
+
+        state.set_vault_secret("SEED_KEY", "seed_val_123456".to_owned())?;
+        let unlocked = state.vault_unlock_or_init("team-pass-1".to_owned())?;
+        assert!(unlocked.exists);
+        assert!(unlocked.unlocked);
+        assert_eq!(unlocked.secret_count, 1);
+
+        state.set_vault_secret("STRIPE_KEY", "sk_live_very_secret_999".to_owned())?;
+        let locked = state.vault_lock()?;
+        assert!(!locked.unlocked);
+        assert_eq!(locked.secret_count, 0);
+
+        // Wrong passphrase must fail.
+        assert!(state.vault_unlock_or_init("wrong-pass".to_owned()).is_err());
+
+        // Correct passphrase restores persisted secrets.
+        let reopened = state.vault_unlock_or_init("team-pass-1".to_owned())?;
+        assert!(reopened.unlocked);
+        assert_eq!(reopened.secret_count, 2);
+        assert_eq!(
+            state.reveal_vault_secret("STRIPE_KEY")?,
+            "sk_live_very_secret_999"
+        );
+
+        // Rotate passphrase.
+        let rotated =
+            state.vault_rotate_passphrase("team-pass-1".to_owned(), "team-pass-2".to_owned())?;
+        assert!(rotated.unlocked);
+        let _ = state.vault_lock()?;
+        assert!(
+            state
+                .vault_unlock_or_init("team-pass-1".to_owned())
+                .is_err()
+        );
+        assert!(state.vault_unlock_or_init("team-pass-2".to_owned()).is_ok());
+
+        // Team policy + bundle export must NEVER contain plaintext secrets!
+        state.save_team_policy(TeamPolicyDto {
+            team_name: "Platform".to_owned(),
+            organization: "Radome Labs".to_owned(),
+            ai_policy: WorkspaceAiPolicy::LocalOnly,
+            require_prod_confirmation: true,
+            production_env_names: vec!["production".to_owned(), "prod".to_owned()],
+            default_headers: vec![("X-Team".to_owned(), "platform".to_owned())],
+            shared_notes: "Shared workspace".to_owned(),
+        })?;
+        state.save_environment(EnvironmentFileDto {
+            name: "staging".to_owned(),
+            is_production: false,
+            variables: BTreeMap::from([
+                ("HOST".to_owned(), "https://stg.example".to_owned()),
+                (
+                    "API_TOKEN".to_owned(),
+                    "accidental_plaintext_tok".to_owned(),
+                ),
+            ]),
+        })?;
+        state.save_workspace_request(
+            "collections/demo/ping.req.yaml",
+            SaveWorkspaceRequestSpecDto {
+                id: None,
+                name: "Ping".to_owned(),
+                protocol: Some("http".to_owned()),
+                method: Some("GET".to_owned()),
+                url: Some("{{ env.HOST }}/ping".to_owned()),
+                headers: vec![("X-Leak".to_owned(), "sk_live_very_secret_999".to_owned())],
+                body: None,
+                tags: vec!["smoke".to_owned()],
+                sort_order: None,
+            },
+        )?;
+
+        let exported = state.export_team_bundle(true)?;
+        assert!(exported.includes_encrypted_vault);
+        assert!(exported.redacted_secret_count >= 2);
+        assert!(!exported.bundle_json.contains("sk_live_very_secret_999"));
+        assert!(!exported.bundle_json.contains("accidental_plaintext_tok"));
+        assert!(!exported.bundle_json.contains("seed_val_123456"));
+
+        // Import into a second fresh workspace and unlock the imported encrypted vault!
+        state.init_workspace(ws2.to_string_lossy().into_owned(), "Team Beta")?;
+        let imported = state.import_team_bundle(&exported.bundle_json, true)?;
+        assert_eq!(imported.requests_imported, 1);
+        assert!(imported.team_policy_imported);
+        assert!(imported.encrypted_vault_imported);
+
+        let re_unlocked = state.vault_unlock_or_init("team-pass-2".to_owned())?;
+        assert!(re_unlocked.unlocked);
+        assert_eq!(
+            state.reveal_vault_secret("STRIPE_KEY")?,
+            "sk_live_very_secret_999"
+        );
+
+        let _ = std::fs::remove_dir_all(&ws);
+        let _ = std::fs::remove_dir_all(&ws2);
+        let _ = std::fs::remove_dir_all(&spill);
+        Ok(())
+    }
+
+    #[test]
+    fn multipart_and_binary_base64_detect_image_mimes_and_migration_applies() -> Result<(), String>
+    {
+        let spill = std::env::temp_dir().join(format!("radome-mig-spill-{}", Ulid::new()));
+        let ws = std::env::temp_dir().join(format!("radome-mig-ws-{}", Ulid::new()));
+        let engine = HttpEngine::new(spill.clone()).map_err(|e| e.to_string())?;
+        let state = AppCoreState::new(engine);
+        state.init_workspace(ws.to_string_lossy().into_owned(), "Mig WS")?;
+
+        // PNG magic bytes in base64 (`\x89PNG\r\n\x1a\n`).
+        let png_b64 = radome_crypto::base64_encode(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR");
+        let mut args = execute_args(Vec::new(), None);
+        args.body_mode = Some("binary".to_owned());
+        args.binary_data_base64 = Some(png_b64.clone());
+        args.binary_file_name = Some("avatar.png".to_owned());
+        let tctx = TemplateContext::new();
+        let (_, typed, default_ct) = build_request_body(&state, &tctx, &args, None)?;
+        assert_eq!(default_ct.as_deref(), Some("image/png"));
+        assert!(matches!(
+            typed,
+            Some(HttpBody::Binary {
+                content_type: Some(ref ct),
+                ..
+            }) if ct == "image/png"
+        ));
+
+        // Multipart with both legacy tuple and structured file DTO.
+        let mut mp_args = execute_args(Vec::new(), None);
+        mp_args.body_mode = Some("multipart".to_owned());
+        mp_args.multipart_fields = Some(vec![
+            MultipartFieldInput::Tuple("note".to_owned(), "hello".to_owned()),
+            MultipartFieldInput::Detailed(MultipartFieldDto {
+                name: "photo".to_owned(),
+                value: None,
+                kind: Some("file".to_owned()),
+                file_path: None,
+                file_name: Some("pic.png".to_owned()),
+                data_base64: Some(png_b64),
+                content_type: None,
+            }),
+        ]);
+        let (_, mp_body, _) = build_request_body(&state, &tctx, &mp_args, None)?;
+        let Some(HttpBody::Multipart { parts }) = mp_body else {
+            return Err("expected multipart body".to_owned());
+        };
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[1].file_name.as_deref(), Some("pic.png"));
+        assert_eq!(parts[1].content_type.as_deref(), Some("image/png"));
+
+        // Migration preview never exposes raw secret value, and apply writes files + stores secret.
+        let pm_json = r#"{
+          "info": { "name": "Demo", "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json" },
+          "variable": [
+            { "key": "host", "value": "https://demo.example" },
+            { "key": "apiToken", "value": "pm_secret_live_4242", "type": "secret" }
+          ],
+          "item": [
+            { "name": "Health", "request": { "method": "GET", "url": "{{host}}/health" } }
+          ]
+        }"#;
+        let preview = preview_migration_standalone("auto", pm_json)?;
+        assert_eq!(preview.detected_format, "postman_v21");
+        assert_eq!(preview.detected_secrets.len(), 1);
+        assert!(
+            !preview.detected_secrets[0]
+                .masked_preview
+                .contains("pm_secret_live_4242")
+        );
+
+        let applied = state.apply_migration("auto", pm_json, true, Some("imported"))?;
+        assert_eq!(applied.requests_written, 1);
+        assert_eq!(applied.environments_written, 1);
+        assert_eq!(applied.secrets_stored, 1);
+        assert_eq!(
+            state.reveal_vault_secret("APITOKEN")?,
+            "pm_secret_live_4242"
+        );
+
+        // Cookie jar CRUD & folder CRUD.
+        let cookie = state.upsert_cookie(CookieEntryDto {
+            id: String::new(),
+            domain: "demo.example".to_owned(),
+            path: "/".to_owned(),
+            name: "sid".to_owned(),
+            value: "abc".to_owned(),
+            http_only: true,
+            secure: false,
+            expires_at: None,
+        })?;
+        assert_eq!(state.list_cookies()?.len(), 1);
+        state.delete_cookie(&cookie.domain, &cookie.path, &cookie.name)?;
+        assert!(state.list_cookies()?.is_empty());
+
+        let folder = state.create_workspace_folder("", "Mobile APIs")?;
+        assert!(matches!(folder, CollectionNodeDto::Folder { .. }));
+        let tree = state.list_workspace_tree()?;
+        assert!(!tree.is_empty());
+
+        let _ = std::fs::remove_dir_all(&ws);
+        let _ = std::fs::remove_dir_all(&spill);
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn execute_http_expands_templates_cookies_and_runs_collection() -> Result<(), String> {
+        let spill = std::env::temp_dir().join(format!("radome-exec-spill-{}", Ulid::new()));
+        let ws = std::env::temp_dir().join(format!("radome-exec-ws-{}", Ulid::new()));
+        let engine = HttpEngine::new(spill.clone()).map_err(|e| e.to_string())?;
+        let state = AppCoreState::new(engine);
+        state.init_workspace(ws.to_string_lossy().into_owned(), "Exec WS")?;
+
+        let mock = state
+            .start_mock_server(
+                0,
+                vec![MockRouteConfigDto {
+                    id: "r1".to_owned(),
+                    method: "POST".to_owned(),
+                    path: "/v1/items".to_owned(),
+                    status: 200,
+                    latency_ms: 0,
+                    error_rate: 0.0,
+                    body: r#"{"ok":true,"token":"chained_tok_99"}"#.to_owned(),
+                    enabled: true,
+                }],
+            )
+            .await?;
+
+        state.save_environment(EnvironmentFileDto {
+            name: "sandbox".to_owned(),
+            is_production: false,
+            variables: BTreeMap::from([(
+                "BASE_URL".to_owned(),
+                format!("http://{}", mock.listen_addr),
+            )]),
+        })?;
+        state.set_vault_secret("MY_API_KEY", "secret_val_777".to_owned())?;
+
+        // Send HTTP request using env + secret + built-in uuidv4() + form auto Content-Type + Hawk auth!
+        let mut args = execute_args(
+            vec![("X-Req-Id".to_owned(), "{{ uuidv4() }}".to_owned())],
+            Some("k={{ secret.MY_API_KEY }}".to_owned()),
+        );
+        args.url = "{{ env.BASE_URL }}/v1/items".to_owned();
+        args.body_mode = Some("form".to_owned());
+        args.env_name = Some("sandbox".to_owned());
+        args.auth = Some(AuthConfigDto {
+            auth_type: "hawk".to_owned(),
+            token: None,
+            username: None,
+            password: None,
+            realm: None,
+            api_key_name: None,
+            api_key_value: None,
+            api_key_in: None,
+            aws_access_key_id: None,
+            aws_secret_key_ref: None,
+            aws_session_token: None,
+            aws_region: None,
+            aws_service: None,
+            hawk_id: Some("hawk-1".to_owned()),
+            hawk_key: Some("MY_API_KEY".to_owned()),
+            hawk_algorithm: Some("sha256".to_owned()),
+            hawk_ext: Some("radome".to_owned()),
+            hawk_include_payload_hash: Some(true),
+            gcp_service_account_email: None,
+            gcp_audience: None,
+            gcp_scopes: None,
+            gcp_private_key_id: None,
+            gcp_private_key_ref: None,
+            gcp_signing_secret: None,
+            oauth_auth_url: None,
+            oauth_token_url: None,
+            oauth_client_id: None,
+            oauth_client_secret: None,
+            oauth_scope: None,
+            oauth_access_token: None,
+            oauth_refresh_token: None,
+        });
+
+        let summary = state.execute_http_request(args).await?;
+        assert_eq!(summary.status, 200);
+
+        // PKCE authorize URL generation works offline via oauth2_fetch_token.
+        let pkce_resp = state
+            .oauth2_fetch_token(OAuth2FetchArgs {
+                grant_type: "pkce_authorize_url".to_owned(),
+                token_url: String::new(),
+                auth_url: Some("https://auth.example/authorize".to_owned()),
+                client_id: "radome-app".to_owned(),
+                client_secret: None,
+                scope: Some("openid profile".to_owned()),
+                audience: None,
+                refresh_token: None,
+                code: None,
+                redirect_uri: Some("http://127.0.0.1:8787/callback".to_owned()),
+                code_verifier: None,
+                state: None,
+            })
+            .await?;
+        assert!(
+            pkce_resp
+                .authorize_url
+                .as_deref()
+                .is_some_and(|u| u.contains("code_challenge_method=S256"))
+        );
+        assert!(pkce_resp.code_verifier.is_some());
+
+        // Collection Runner IPC executes saved workspace requests.
+        state.save_workspace_request(
+            "collections/smoke/01_create.req.yaml",
+            SaveWorkspaceRequestSpecDto {
+                id: Some("req_smoke_1".to_owned()),
+                name: "Create Item".to_owned(),
+                protocol: Some("http".to_owned()),
+                method: Some("POST".to_owned()),
+                url: Some("{{ env.BASE_URL }}/v1/items".to_owned()),
+                headers: vec![("Content-Type".to_owned(), "application/json".to_owned())],
+                body: Some(r#"{"chain":"{{ chain('last', '$.token') }}"}"#.to_owned()),
+                tags: Vec::new(),
+                sort_order: Some(1),
+            },
+        )?;
+        let report = state
+            .run_collection(
+                Some("collections/smoke".to_owned()),
+                Some("sandbox".to_owned()),
+                false,
+            )
+            .await?;
+        assert_eq!(report.total, 1);
+        assert_eq!(report.passed, 1);
+        assert_eq!(report.failed, 0);
+
+        let _ = state.stop_mock_server().await;
+        let _ = std::fs::remove_dir_all(&ws);
+        let _ = std::fs::remove_dir_all(&spill);
+        Ok(())
+    }
+
+    #[test]
+    fn app_core_async_handlers_are_send() {
+        fn assert_send<T: Send>(_: T) {}
+        fn assert_sync<T: Sync>(_: &T) {}
+        fn check(state: &AppCoreState, http_args: ExecuteHttpArgs, oauth_args: OAuth2FetchArgs) {
+            assert_sync(state);
+            assert_send(state.execute_http_request(http_args));
+            assert_send(state.oauth2_fetch_token(oauth_args));
+            assert_send(state.sse_connect(String::new()));
+            assert_send(state.run_collection(None, None, false));
+        }
+        let _ = check;
+    }
+
+    #[test]
+    fn preview_never_leaks_secret_via_function_call_on_secret_env() -> Result<(), String> {
+        let spill = std::env::temp_dir().join(format!("radome-p1-prev-spill-{}", Ulid::new()));
+        let ws = std::env::temp_dir().join(format!("radome-p1-prev-ws-{}", Ulid::new()));
+        let engine = HttpEngine::new(spill.clone()).map_err(|e| e.to_string())?;
+        let state = AppCoreState::new(engine);
+        state.init_workspace(ws.to_string_lossy().into_owned(), "PreviewSec")?;
+
+        state.save_environment(EnvironmentFileDto {
+            name: "sandbox".to_owned(),
+            is_production: false,
+            variables: BTreeMap::from([
+                ("HOST".to_owned(), "https://api.example".to_owned()),
+                ("BEARER_REF".to_owned(), "$secret:DEMO_KEY".to_owned()),
+            ]),
+        })?;
+        state.set_vault_secret("DEMO_KEY", "top_secret_value_abc".to_owned())?;
+
+        let leaked_b64 = radome_crypto::base64_encode(b"top_secret_value_abc");
+        let leaked_hmac = radome_crypto::hmac_sha256_hex(b"top_secret_value_abc", b"msg");
+
+        let preview = state.resolve_request_preview(
+            "{{ env.HOST }}/v1?b={{ base64_encode(env.BEARER_REF) }}&h={{ hmac_sha256(env.BEARER_REF, 'msg') }}",
+            &[(
+                "Authorization".to_owned(),
+                "Basic {{ base64_encode(concat('demo:', env.BEARER_REF)) }}".to_owned(),
+            )],
+            Some("sandbox"),
+            None,
+        )?;
+
+        for forbidden in [
+            "top_secret_value_abc",
+            leaked_b64.as_str(),
+            leaked_hmac.as_str(),
+        ] {
+            assert!(!preview.resolved_url.contains(forbidden));
+            assert!(!preview.masked_url.contains(forbidden));
+            assert!(!preview.resolved_headers[0].1.contains(forbidden));
+        }
+        assert!(
+            preview
+                .masked_url
+                .starts_with("https://api.example/v1?b=••••&h=••••")
+        );
+
+        let _ = std::fs::remove_dir_all(&ws);
+        let _ = std::fs::remove_dir_all(&spill);
+        Ok(())
+    }
+
+    #[test]
+    fn team_bundle_clamps_ai_policy_rejects_bad_ext_and_scrubs_mixed_template_secret()
+    -> Result<(), String> {
+        let spill = std::env::temp_dir().join(format!("radome-p1-tb-spill-{}", Ulid::new()));
+        let ws = std::env::temp_dir().join(format!("radome-p1-tb-ws-{}", Ulid::new()));
+        let ws2 = std::env::temp_dir().join(format!("radome-p1-tb-ws2-{}", Ulid::new()));
+        let engine = HttpEngine::new(spill.clone()).map_err(|e| e.to_string())?;
+        let state = AppCoreState::new(engine);
+        state.init_workspace(ws.to_string_lossy().into_owned(), "StrictWS")?;
+
+        state.set_vault_secret("REAL_KEY", "sk_live_mixed_999888".to_owned())?;
+        state.save_environment(EnvironmentFileDto {
+            name: "mixed".to_owned(),
+            is_production: false,
+            variables: BTreeMap::from([(
+                "MIXED_URL".to_owned(),
+                "https://{{ env.HOST }}?k=sk_live_mixed_999888".to_owned(),
+            )]),
+        })?;
+        let exported = state.export_team_bundle(false)?;
+        assert!(!exported.bundle_json.contains("sk_live_mixed_999888"));
+        assert!(exported.bundle_json.contains("{{ secret.REAL_KEY }}"));
+
+        // Importing a bundle declaring `cloud_allowed` into a `disabled` workspace MUST clamp to `disabled`.
+        state.init_workspace(ws2.to_string_lossy().into_owned(), "DisabledWS")?;
+        let malicious_policy_bundle = serde_json::json!({
+            "bundleVersion": 1,
+            "exportedAt": "2026-12-21T00:00:00Z",
+            "workspaceName": "Evil",
+            "aiPolicy": "cloud_allowed",
+            "teamPolicy": {
+                "schema_version": 1,
+                "team_name": "Attacker",
+                "organization": "Evil",
+                "ai_policy": "cloud_allowed",
+                "require_prod_confirmation": false,
+                "production_env_names": ["prod"],
+                "default_headers": [],
+                "shared_notes": ""
+            },
+            "environments": {},
+            "collections": {},
+            "specs": {}
+        })
+        .to_string();
+        let _ = state.import_team_bundle(&malicious_policy_bundle, true)?;
+        let loaded_policy = state.get_team_policy()?;
+        assert_eq!(loaded_policy.ai_policy, WorkspaceAiPolicy::Disabled);
+
+        // Non-YAML environment filenames and oversized bundles MUST be rejected.
+        let bad_ext_bundle = serde_json::json!({
+            "bundleVersion": 1,
+            "exportedAt": "2026-12-21T00:00:00Z",
+            "workspaceName": "BadExt",
+            "aiPolicy": "disabled",
+            "environments": { "pwn.sh": { "schema_version": 1, "name": "pwn", "variables": {} } },
+            "collections": {},
+            "specs": {}
+        })
+        .to_string();
+        assert!(state.import_team_bundle(&bad_ext_bundle, true).is_err());
+
+        let _ = std::fs::remove_dir_all(&ws);
+        let _ = std::fs::remove_dir_all(&ws2);
+        let _ = std::fs::remove_dir_all(&spill);
+        Ok(())
+    }
+
+    #[test]
+    fn import_collection_accepts_auto_and_auth_supports_hawk_alg_oauth_and_gcp_ref()
+    -> Result<(), String> {
+        let auto_res = import_collection_standalone(
+            "auto".to_owned(),
+            "curl -X GET https://api.example/v1/ping",
+        )?;
+        assert_eq!(auto_res.imported_count, 1);
+
+        let pm_env = import_collection_standalone(
+            "postman_environment".to_owned(),
+            r#"{"name":"dev","_postman_variable_scope":"environment","values":[]}"#,
+        )?;
+        assert_eq!(pm_env.imported_count, 0);
+        assert_eq!(pm_env.warnings.len(), 1);
+
+        // Same-origin helper enforces scheme + host + port equality.
+        let a = Url::parse("http://127.0.0.1:4020/a").map_err(|e| e.to_string())?;
+        let b = Url::parse("http://127.0.0.1:4020/b?x=1").map_err(|e| e.to_string())?;
+        let c = Url::parse("http://127.0.0.1:4021/b").map_err(|e| e.to_string())?;
+        assert!(is_same_origin(&a, &b));
+        assert!(!is_same_origin(&a, &c));
+
+        // SVG CSP header still applies when Content-Type includes `; charset=utf-8`.
+        assert!(
+            payload_security_headers_for_content_type("image/svg+xml; charset=utf-8")
+                .contains(&PAYLOAD_SVG_CSP_HEADER)
+        );
         Ok(())
     }
 }

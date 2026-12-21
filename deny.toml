@@ -1,10 +1,11 @@
 # cargo-deny configuration for Radome (https://embarkstudios.github.io/cargo-deny/)
-# Checked in CI by the `cargo-deny` job (`cargo deny check`), both for the root
-# Cargo workspace and for `apps/desktop/src-tauri` (excluded from the workspace,
-# checked via `--manifest-path apps/desktop/src-tauri/Cargo.toml`).
+# Enforces commercial-safe licensing, security advisories, banned crates, and
+# trusted crate sources for BOTH:
+#   1. Root Cargo workspace: `cargo deny --locked check`
+#   2. Tauri desktop crate:  `cargo deny --locked --manifest-path apps/desktop/src-tauri/Cargo.toml check`
 
 [advisories]
-# Fail on yanked crate versions.
+# Fail on yanked crate versions (vulnerabilities are denied by default).
 yanked = "deny"
 # No advisories are ignored. Add entries only with a documented reason.
 ignore = []
@@ -12,8 +13,8 @@ ignore = []
 [licenses]
 # Require high confidence when inferring a license from license text.
 confidence-threshold = 0.9
-# Permissive / common OSS licenses covering the current dependency tree.
-# A new dependency must use a license from this allow list.
+# Strictly commercial-safe permissive SPDX license allowlist.
+# Explicitly excludes GPL, AGPL, LGPL, SSPL, BUSL, CC-BY-NC, and UNLICENSED.
 allow = [
     "MIT",
     "Apache-2.0",
@@ -22,15 +23,25 @@ allow = [
     "BSD-3-Clause",
     "ISC",
     "Unicode-3.0",
-    "Unicode-DFS-2016",
     "Zlib",
-    "MPL-2.0",
+    # Boost Software License 1.0 (permissive; NOT Business Source License BUSL-1.1).
+    # Used by `ryu` (Apache-2.0 OR BSL-1.0) and Windows clipboard deps (`clipboard-win`, `error-code`).
     "BSL-1.0",
     "CC0-1.0",
     "Unlicense",
     "0BSD",
-    "CDLA-Permissive-2.0",
-    "OpenSSL",
+]
+
+# Weak file-level copyleft (MPL-2.0) is permitted ONLY for audited, unmodified
+# transitive Tauri desktop dependencies so no new MPL-2.0 crate can enter the
+# workspace or desktop binary without explicit review and attribution in
+# THIRD_PARTY_NOTICES.md.
+exceptions = [
+    { allow = ["MPL-2.0"], crate = "cssparser" },
+    { allow = ["MPL-2.0"], crate = "cssparser-macros" },
+    { allow = ["MPL-2.0"], crate = "dtoa-short" },
+    { allow = ["MPL-2.0"], crate = "option-ext" },
+    { allow = ["MPL-2.0"], crate = "selectors" },
 ]
 
 [bans]
@@ -38,8 +49,18 @@ allow = [
 multiple-versions = "warn"
 # Warn on wildcard version requirements (e.g. `*`) instead of allowing them.
 wildcards = "warn"
+# Explicitly block unwanted or deprecated/unmaintained crates.
+deny = [
+    { crate = "openssl-sys", reason = "Radome uses pure-Rust TLS (rustls + ring) to avoid OpenSSL native linkage and licensing complexity" },
+    { crate = "native-tls", reason = "Radome uses pure-Rust TLS (rustls + ring) for consistent cross-platform security and licensing" },
+    { crate = "serde_yaml", reason = "Deprecated and unmaintained; use serde_yaml_ng instead" },
+    { crate = "failure", reason = "Deprecated and unmaintained; use thiserror instead" },
+    { crate = "error-chain", reason = "Deprecated and unmaintained; use thiserror instead" },
+]
 
 [sources]
-# Only crates.io (the default allowed registry) is permitted as a crate source.
+# Only crates.io is permitted as a crate source.
 unknown-registry = "deny"
 unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []
