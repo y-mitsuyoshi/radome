@@ -2632,11 +2632,8 @@ pub fn cleanup_stale_spill_files(spill_dir: &Path) {
 
 fn read_regular_file_bounded(path_str: &str, label: &str) -> Result<Vec<u8>, String> {
     let path = PathBuf::from(path_str);
-    let file = std::fs::File::open(&path)
+    let meta = std::fs::metadata(&path)
         .map_err(|err| format!("failed to open {label} `{path_str}`: {err}"))?;
-    let meta = file
-        .metadata()
-        .map_err(|err| format!("failed to stat {label} `{path_str}`: {err}"))?;
     if !meta.is_file() {
         return Err(format!("{label} `{path_str}` must be a regular file"));
     }
@@ -2646,6 +2643,8 @@ fn read_regular_file_bounded(path_str: &str, label: &str) -> Result<Vec<u8>, Str
             meta.len()
         ));
     }
+    let file = std::fs::File::open(&path)
+        .map_err(|err| format!("failed to open {label} `{path_str}`: {err}"))?;
     let mut bytes = Vec::new();
     let mut bounded = file.take((MAX_REQUEST_BODY_BYTES as u64) + 1);
     bounded
