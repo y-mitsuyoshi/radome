@@ -773,4 +773,50 @@ describe("Radome V3 UX, Bugfixes & Full Parity", () => {
     expect(container.querySelector('[data-testid="json-tree-depth-capped"]')).not.toBeNull();
     expect(container.querySelector('[data-testid="json-tree-truncated"]')).not.toBeNull();
   });
+
+  it("closes Save-to-Folder popover on Escape and triggers inline workspace export from WorkspaceManagerModal", async () => {
+    const exportSpy = vi.spyOn(tauri, "exportWorkspaceCollection");
+    const origCreateObjectUrl = URL.createObjectURL;
+    const origRevokeObjectUrl = URL.revokeObjectURL;
+    URL.createObjectURL = vi.fn(() => "blob:mock-export");
+    URL.revokeObjectURL = vi.fn();
+    const clickSpy = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
+
+    try {
+      const container = mountApp();
+      await flushAsync();
+
+      // 1. Open Save-to-Folder popover and press Escape -> closes cleanly
+      act(() => {
+        (container.querySelector('[data-testid="save-folder-toggle"]') as HTMLButtonElement).click();
+      });
+      expect(container.querySelector('[data-testid="save-folder-popover"]')).not.toBeNull();
+      act(() => {
+        window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+      });
+      expect(container.querySelector('[data-testid="save-folder-popover"]')).toBeNull();
+
+      // 2. Open WorkspaceManagerModal and trigger inline export
+      act(() => {
+        useWorkspaceStore.setState({ workspaceManagerOpen: true });
+      });
+      await flushAsync();
+      const formatSel = container.querySelector(
+        '[data-testid="ws-modal-export-format"]',
+      ) as HTMLSelectElement;
+      setSelectValue(formatSel, "postman_v21");
+      await act(async () => {
+        (container.querySelector('[data-testid="ws-modal-export-btn"]') as HTMLButtonElement).click();
+        await Promise.resolve();
+      });
+      await flushAsync();
+
+      expect(exportSpy).toHaveBeenCalledWith("postman_v21", true);
+      expect(clickSpy).toHaveBeenCalled();
+    } finally {
+      URL.createObjectURL = origCreateObjectUrl;
+      URL.revokeObjectURL = origRevokeObjectUrl;
+      clickSpy.mockRestore();
+    }
+  });
 });

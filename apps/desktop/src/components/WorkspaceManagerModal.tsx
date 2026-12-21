@@ -1,9 +1,14 @@
 import { useEffect, useState } from "react";
+import { triggerTextDownload } from "../lib/responseUtils";
 import { pickWorkspaceDirectory } from "../lib/tauri";
 import { useI18n } from "../lib/useI18n";
 import { useWorkspaceStore } from "../store/useWorkspaceStore";
 import type { TranslationKey } from "../lib/i18n";
-import type { WorkspaceAiPolicy, WorkspaceTemplateKind } from "../lib/types";
+import type {
+  WorkspaceAiPolicy,
+  WorkspaceExportFormat,
+  WorkspaceTemplateKind,
+} from "../lib/types";
 
 type ModalTab = "config" | "create" | "open" | "list";
 
@@ -36,6 +41,7 @@ export function WorkspaceManagerModal() {
     switchWorkspace,
     removeWorkspace,
     refreshWorkspaces,
+    runExportWorkspace,
   } = useWorkspaceStore();
   const { t } = useI18n();
 
@@ -47,6 +53,7 @@ export function WorkspaceManagerModal() {
   const [createName, setCreateName] = useState("");
   const [template, setTemplate] = useState<WorkspaceTemplateKind>("rest");
   const [openPath, setOpenPath] = useState("");
+  const [exportFormat, setExportFormat] = useState<WorkspaceExportFormat>("insomnia_v4");
   const [busy, setBusy] = useState(false);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -120,6 +127,31 @@ export function WorkspaceManagerModal() {
       await openWorkspace(cleanPath);
       setOpenPath("");
       setWorkspaceManagerOpen(false);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleExportInline = async () => {
+    setBusy(true);
+    setErrorMsg(null);
+    setStatusMsg(null);
+    try {
+      const exported = await runExportWorkspace(exportFormat, true);
+      triggerTextDownload(
+        exported.filename,
+        exported.content,
+        exported.format === "openapi_31" ? "application/yaml" : "application/json",
+      );
+      setStatusMsg(
+        `${exported.filename} — ${t("tools.exportSummary", {
+          reqs: exported.requestCount,
+          envs: exported.environmentCount,
+          masked: exported.maskedSecretCount,
+        })}`,
+      );
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : String(err));
     } finally {
@@ -245,6 +277,33 @@ export function WorkspaceManagerModal() {
                 >
                   {t("wsModal.saveConfig")}
                 </button>
+              </div>
+
+              <div className="space-y-2 border-t border-[#1F2B42] pt-3">
+                <div className="font-medium text-slate-300">{t("tools.exportHeading")}</div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <select
+                    aria-label={t("tools.exportFormat")}
+                    data-testid="ws-modal-export-format"
+                    value={exportFormat}
+                    onChange={(e) => setExportFormat(e.target.value as WorkspaceExportFormat)}
+                    className="radome-input min-w-0 flex-1 rounded border border-[#1F2B42] bg-[#0B1120] px-2.5 py-1.5 text-slate-100"
+                  >
+                    <option value="insomnia_v4">Insomnia v4 JSON</option>
+                    <option value="postman_v21">Postman v2.1 JSON</option>
+                    <option value="openapi_31">OpenAPI 3.1 YAML</option>
+                    <option value="har_12">HAR 1.2 JSON</option>
+                  </select>
+                  <button
+                    type="button"
+                    data-testid="ws-modal-export-btn"
+                    disabled={busy}
+                    onClick={() => void handleExportInline()}
+                    className="shrink-0 whitespace-nowrap rounded border border-[#1F2B42] bg-[#141E33] px-3 py-1.5 font-medium text-[#22D3EE] hover:border-[#22D3EE] disabled:opacity-50"
+                  >
+                    {t("tools.exportBtn")}
+                  </button>
+                </div>
               </div>
             </div>
           )}

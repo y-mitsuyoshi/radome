@@ -76,6 +76,15 @@ body,
   font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
 }
 
+.radome-tab-strip {
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+
+.radome-tab-strip::-webkit-scrollbar {
+  display: none;
+}
+
 .cm-editor {
   height: 100%;
   font-size: 13px;

@@ -316,6 +316,17 @@ export function App() {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [protocol, sendRequest, setCommandPaletteOpen, handleSaveActiveRequest]);
 
+  useEffect(() => {
+    if (!saveAsOpen) return;
+    const onEscape = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        setSaveAsOpen(false);
+      }
+    };
+    window.addEventListener("keydown", onEscape);
+    return () => window.removeEventListener("keydown", onEscape);
+  }, [saveAsOpen]);
+
   const vaultUnlocked = vaultStatus ? vaultStatus.unlocked : true;
 
   return (
@@ -499,7 +510,7 @@ export function App() {
             <div
               role="tablist"
               aria-label={t("header.openTabs")}
-              className="flex min-w-0 flex-1 flex-nowrap items-center gap-1 overflow-x-auto"
+              className="radome-tab-strip flex min-w-0 flex-1 flex-nowrap items-center gap-1 overflow-x-auto"
             >
               {tabs.map((tab) => {
                 const isActive = tab.id === activeTabId;

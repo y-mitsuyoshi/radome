@@ -370,7 +370,7 @@ export function RequestPane() {
       <div
         role="tablist"
         aria-label={t("req.protocolSwitcher")}
-        className="mb-2 flex shrink-0 flex-nowrap items-center gap-1 overflow-x-auto border-b border-[#1F2B42] pb-2 text-xs"
+        className="radome-tab-strip mb-2 flex shrink-0 flex-nowrap items-center gap-0.5 overflow-x-auto border-b border-[#1F2B42] pb-1.5 text-[12px]"
       >
         {PROTOCOLS.map((p) => (
           <button
@@ -379,7 +379,7 @@ export function RequestPane() {
             role="tab"
             aria-selected={protocol === p.id}
             onClick={() => setProtocol(p.id)}
-            className={`shrink-0 whitespace-nowrap rounded px-2.5 py-1 font-medium transition-colors ${
+            className={`shrink-0 whitespace-nowrap rounded px-2 py-1 font-medium transition-colors ${
               protocol === p.id
                 ? "border-b-2 border-[#22D3EE] bg-[#141E33] text-white"
                 : "text-slate-400 hover:bg-[#141E33] hover:text-slate-200"
@@ -553,8 +553,8 @@ export function RequestPane() {
             </div>
           )}
 
-          {/* Request Sub-Tabs: single-row scrollable */}
-          <div className="mb-2 flex shrink-0 flex-nowrap items-center gap-1 overflow-x-auto border-b border-[#1F2B42] pb-2 text-xs">
+          {/* Request Sub-Tabs: single-row scrollable, compact padding & hidden scrollbar */}
+          <div className="radome-tab-strip mb-2 flex shrink-0 flex-nowrap items-center gap-0.5 overflow-x-auto border-b border-[#1F2B42] pb-1.5 text-[12px]">
             {(
               [
                 ["params", t("req.tab.params", { count: queryParams.length + pathParams.length })],
@@ -582,7 +582,7 @@ export function RequestPane() {
                     void refreshCookies();
                   }
                 }}
-                className={`shrink-0 whitespace-nowrap rounded px-2.5 py-1 font-medium transition-colors ${
+                className={`shrink-0 whitespace-nowrap rounded px-1.5 py-1 font-medium transition-colors ${
                   reqTab === id
                     ? "border-b-2 border-[#22D3EE] bg-[#141E33] text-white"
                     : "text-slate-400 hover:bg-[#0F1626] hover:text-slate-200"

@@ -173,14 +173,14 @@ export function JsonTreeViewer({ jsonText, onSelectJsonPath }: JsonTreeViewerPro
 
       return (
         <div key={path} className={depth > 0 ? "border-l border-[#1F2B42] pl-3" : ""}>
-          <div className="group flex items-center gap-1.5 rounded px-1 py-0.5 hover:bg-[#141E33]">
+          <div className="group relative flex items-center gap-1.5 rounded px-1 py-0.5 hover:bg-[#141E33]">
             <button
               type="button"
               onClick={() => togglePath(path)}
               aria-expanded={isOpen}
-              className="flex items-center gap-1 text-left"
+              className="flex shrink-0 items-center gap-1 whitespace-nowrap text-left"
             >
-              <span className="w-3 text-center text-slate-500">{isOpen ? "▾" : "▸"}</span>
+              <span className="w-3 shrink-0 text-center text-slate-500">{isOpen ? "▾" : "▸"}</span>
               {label !== null && <span className="text-[#22D3EE]">{label}:</span>}
               <span className="text-slate-400">{summary}</span>
             </button>
@@ -189,7 +189,7 @@ export function JsonTreeViewer({ jsonText, onSelectJsonPath }: JsonTreeViewerPro
               title={t("res.tree.copyPath")}
               data-testid={`copy-jsonpath-${path}`}
               onClick={() => void handleCopyPath(path)}
-              className="ml-auto hidden rounded border border-[#1F2B42] bg-[#0B1120] px-1.5 py-0.2 text-[11px] text-slate-400 hover:border-[#22D3EE] hover:text-[#22D3EE] group-hover:inline-block"
+              className="ml-2 hidden shrink-0 rounded border border-[#1F2B42] bg-[#0B1120] px-1.5 py-0.2 text-[11px] text-slate-400 hover:border-[#22D3EE] hover:text-[#22D3EE] group-hover:inline-block focus:inline-block"
             >
               {path}
             </button>
@@ -230,19 +230,19 @@ export function JsonTreeViewer({ jsonText, onSelectJsonPath }: JsonTreeViewerPro
     return (
       <div
         key={path}
-        className={`group flex items-center gap-1.5 rounded px-1 py-0.5 hover:bg-[#141E33] ${
+        className={`group flex items-center gap-1.5 whitespace-nowrap rounded px-1 py-0.5 hover:bg-[#141E33] ${
           depth > 0 ? "border-l border-[#1F2B42] pl-3" : ""
         }`}
       >
         <span className="w-3 shrink-0" />
         {label !== null && <span className="shrink-0 text-[#22D3EE]">{label}:</span>}
-        <span className={`min-w-0 break-all ${valClass}`}>{formatted}</span>
+        <span className={`shrink-0 ${valClass}`}>{formatted}</span>
         <button
           type="button"
           title={t("res.tree.copyPath")}
           data-testid={`copy-jsonpath-${path}`}
           onClick={() => void handleCopyPath(path)}
-          className="ml-auto shrink-0 rounded border border-transparent px-1.5 py-0.2 text-[11px] text-slate-500 opacity-0 hover:border-[#22D3EE] hover:text-[#22D3EE] group-hover:opacity-100 focus:opacity-100"
+          className="ml-2 hidden shrink-0 rounded border border-[#1F2B42] bg-[#0B1120] px-1.5 py-0.2 text-[11px] text-slate-400 hover:border-[#22D3EE] hover:text-[#22D3EE] group-hover:inline-block focus:inline-block"
         >
           {path}
         </button>
@@ -278,7 +278,9 @@ export function JsonTreeViewer({ jsonText, onSelectJsonPath }: JsonTreeViewerPro
           </span>
         )}
       </div>
-      <div className="min-h-0 flex-1 overflow-auto p-2">{renderNode(parsed.value, "$", null, 0)}</div>
+      <div className="min-h-0 flex-1 overflow-auto p-2">
+        <div className="min-w-max">{renderNode(parsed.value, "$", null, 0)}</div>
+      </div>
     </div>
   );
 }

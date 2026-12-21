@@ -356,8 +356,8 @@ export function ResponsePane() {
 
   return (
     <section className="radome-surface-canvas flex min-h-0 min-w-0 flex-col overflow-hidden bg-[#0B1120] p-3">
-      <div className="mb-2 flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[#1F2B42] pb-2 text-xs">
-        <div className="flex min-w-0 flex-nowrap items-center gap-1 overflow-x-auto">
+      <div className="mb-2 flex shrink-0 flex-wrap items-center justify-between gap-1.5 border-b border-[#1F2B42] pb-1.5 text-[12px]">
+        <div className="radome-tab-strip flex min-w-0 flex-nowrap items-center gap-0.5 overflow-x-auto">
           {(
             [
               ["body", t("res.tab.body")],
@@ -376,7 +376,7 @@ export function ResponsePane() {
               type="button"
               aria-pressed={resTab === id}
               onClick={() => setResTab(id)}
-              className={`shrink-0 whitespace-nowrap rounded px-2.5 py-1 font-medium transition-colors ${
+              className={`shrink-0 whitespace-nowrap rounded px-2 py-1 font-medium transition-colors ${
                 resTab === id
                   ? "border-b-2 border-[#22D3EE] bg-[#141E33] text-white"
                   : "text-slate-400 hover:bg-[#0F1626] hover:text-slate-200"
@@ -532,7 +532,7 @@ export function ResponsePane() {
           <div className="flex min-h-0 flex-1 flex-col gap-1.5 overflow-hidden">
             {/* Row 1: View modes + Copy/Download/Save Example */}
             <div className="flex shrink-0 flex-wrap items-center justify-between gap-1.5 text-xs">
-              <div className="flex flex-nowrap items-center gap-1 overflow-x-auto">
+              <div className="radome-tab-strip flex flex-nowrap items-center gap-1 overflow-x-auto">
                 {(["pretty", "tree", "raw", "hex", "html", "image"] as BodyViewMode[]).map(
                   (mode) => (
                     <button
@@ -753,7 +753,7 @@ export function ResponsePane() {
               ) : bodyView === "hex" ? (
                 <pre
                   data-testid="response-hex-dump"
-                  className="h-full overflow-auto whitespace-pre rounded border border-[#1F2B42] bg-[#0F1626] p-2.5 font-mono text-[12px] leading-5 text-slate-200"
+                  className="h-full overflow-auto whitespace-pre rounded border border-[#1F2B42] bg-[#0F1626] p-2 font-mono text-[10px] leading-4 tracking-[-0.015em] text-slate-200"
                 >
                   {hexDumpText}
                 </pre>
