@@ -14,6 +14,7 @@ use crate::{AppCoreState, WorkspaceConfigDto};
 const REGISTRY_SCHEMA_VERSION: u32 = 1;
 const MAX_REGISTRY_ENTRIES: usize = 20;
 const REGISTRY_ENV_VAR: &str = "RADOME_WORKSPACE_REGISTRY";
+const GLOBAL_ENV_PATH_VAR: &str = "RADOME_GLOBAL_ENV_PATH";
 
 /// One workspace entry returned to the frontend.
 #[derive(Debug, Clone, Serialize)]
@@ -73,6 +74,21 @@ pub fn default_workspace_registry_path() -> Option<PathBuf> {
         return Some(PathBuf::from(value));
     }
     platform_default_workspace_registry_path()
+}
+
+/// Returns the default persistent global environment file path (`<data_dir>/global-env.yaml`).
+///
+/// `RADOME_GLOBAL_ENV_PATH` overrides the platform location.
+pub fn default_global_env_path() -> Option<PathBuf> {
+    if let Some(value) = std::env::var_os(GLOBAL_ENV_PATH_VAR)
+        && !value.is_empty()
+    {
+        return Some(PathBuf::from(value));
+    }
+    let parent = platform_default_workspace_registry_path()?
+        .parent()?
+        .to_path_buf();
+    Some(parent.join("global-env.yaml"))
 }
 
 #[cfg(target_os = "windows")]
@@ -351,6 +367,7 @@ impl AppCoreState {
                     id: config.id,
                     name: config.name,
                     ai_policy: config.ai_policy,
+                    description: config.description,
                     path: Some(root_path),
                 });
             }

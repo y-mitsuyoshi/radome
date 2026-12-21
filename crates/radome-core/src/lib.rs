@@ -22,8 +22,8 @@ pub use template::{
     extract_request_chain_dependencies,
 };
 pub use workspace::{
-    FOLDER_META_FILENAME, FolderAuthConfig, FolderSpec, LoadedWorkspaceRequest,
-    load_workspace_requests,
+    FOLDER_META_FILENAME, FolderAuthConfig, FolderInheritance, FolderSpec, LoadedWorkspaceRequest,
+    load_workspace_requests, resolve_folder_inheritance,
 };
 
 /// Directory name inside a Git-tracked workspace storing Radome metadata.
@@ -81,6 +81,8 @@ pub struct WorkspaceConfig {
     pub name: String,
     #[serde(default)]
     pub ai_policy: WorkspaceAiPolicy,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
 }
 
 impl WorkspaceConfig {
@@ -90,6 +92,33 @@ impl WorkspaceConfig {
             id: format!("ws_{}", Ulid::new()),
             name: name.into(),
             ai_policy: WorkspaceAiPolicy::Disabled,
+            description: None,
+        }
+    }
+}
+
+/// Starter template used when initializing a new Radome workspace.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkspaceTemplate {
+    #[default]
+    Empty,
+    Rest,
+    Graphql,
+    Sandbox,
+}
+
+impl WorkspaceTemplate {
+    /// Parses a template name (`empty`, `rest`, `graphql`, `sandbox`).
+    pub fn parse(raw: &str) -> Result<Self, CoreError> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "empty" => Ok(Self::Empty),
+            "rest" => Ok(Self::Rest),
+            "graphql" => Ok(Self::Graphql),
+            "sandbox" => Ok(Self::Sandbox),
+            other => Err(CoreError::InvalidPath(format!(
+                "unsupported workspace template `{other}` (expected empty, rest, graphql, or sandbox)"
+            ))),
         }
     }
 }
@@ -164,6 +193,377 @@ impl Default for TeamPolicy {
     }
 }
 
+/// Key-value query parameter entry persisted in a request definition.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueryParamItem {
+    pub name: String,
+    pub value: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+/// Key-value URL-encoded form field persisted in a request definition.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FormFieldItem {
+    pub name: String,
+    pub value: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+/// Persisted multipart field metadata (never stores raw large base64 payloads).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct MultipartFieldSpec {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_type: Option<String>,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+/// Returns `true` when `value` is a pure template expression (e.g. `{{ secret.API_KEY }}`,
+/// `Bearer {{ secret.TOKEN }}`, `{{ env.USER }}:{{ secret.PASS }}`), a `$secret:<KEY>`
+/// reference, or (only for explicit `*_ref` fields) an uppercase vault key identifier.
+///
+/// Rejects mixed plaintext + template values such as `"sk_live_REAL_{{ env.X }}"` or
+/// `"{{ }}raw_secret"` so plaintext credentials can never slip into Git-tracked YAML.
+pub fn is_safe_persisted_secret_ref(value: &str, allow_vault_key_name: bool) -> bool {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if let Some(secret_key) = trimmed.strip_prefix("$secret:") {
+        let key = secret_key.trim();
+        return !key.is_empty()
+            && key.len() <= 128
+            && key
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'));
+    }
+    if is_pure_template_secret_ref(trimmed) {
+        return true;
+    }
+    allow_vault_key_name
+        && trimmed.len() <= 64
+        && trimmed
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+}
+
+fn is_pure_template_secret_ref(input: &str) -> bool {
+    let mut rest = input.trim();
+    // Allow an optional well-known auth scheme prefix followed by whitespace before templates.
+    for prefix in ["bearer ", "basic ", "token ", "apikey ", "digest ", "hawk "] {
+        if rest.len() > prefix.len() && rest[..prefix.len()].eq_ignore_ascii_case(prefix) {
+            rest = rest[prefix.len()..].trim_start();
+            break;
+        }
+    }
+    let mut saw_placeholder = false;
+    while !rest.is_empty() {
+        if let Some(after_open) = rest.strip_prefix("{{") {
+            let Some(close_idx) = after_open.find("}}") else {
+                return false;
+            };
+            let expr = after_open[..close_idx].trim();
+            if expr.is_empty() || expr.contains("{{") {
+                return false;
+            }
+            saw_placeholder = true;
+            rest = &after_open[close_idx + 2..];
+        } else {
+            // Only whitespace or `:` (e.g. `{{ env.USER }}:{{ secret.PASS }}`) allowed between placeholders.
+            let Some(ch) = rest.chars().next() else {
+                break;
+            };
+            if ch.is_whitespace() || ch == ':' {
+                rest = &rest[ch.len_utf8()..];
+            } else {
+                return false;
+            }
+        }
+    }
+    saw_placeholder
+}
+
+fn sanitize_secret_opt(opt: Option<&str>, allow_vault_key_name: bool) -> Option<String> {
+    opt.map(str::trim)
+        .filter(|val| is_safe_persisted_secret_ref(val, allow_vault_key_name))
+        .map(ToOwned::to_owned)
+}
+
+/// Request-level authentication configuration persisted in `.req.yaml`.
+///
+/// Secret-bearing fields are sanitized on save so plaintext credentials are never
+/// written to Git-tracked YAML while `{{ secret.* }}` and `{{ env.* }}` references
+/// are preserved verbatim.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct RequestAuthSpec {
+    #[serde(rename = "type", default)]
+    pub auth_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub realm: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hawk_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hawk_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hawk_algorithm: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hawk_ext: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hawk_include_payload_hash: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key_value: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key_in: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oauth_grant_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oauth_auth_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oauth_token_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oauth_client_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oauth_client_secret: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oauth_scope: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oauth_redirect_uri: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oauth_refresh_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oauth_access_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aws_access_key_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aws_secret_key_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aws_session_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aws_region: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aws_service: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gcp_service_account_email: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gcp_audience: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gcp_scopes: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gcp_private_key_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gcp_signing_secret: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gcp_private_key_ref: Option<String>,
+}
+
+impl RequestAuthSpec {
+    /// Returns a copy safe for persisting to Git-tracked `.req.yaml` files:
+    /// all secret fields drop raw plaintext values while preserving `{{ secret.* }}` /
+    /// `{{ env.* }}` / `$secret:*` references.
+    #[must_use]
+    pub fn sanitized_for_persistence(&self) -> Self {
+        Self {
+            auth_type: self.auth_type.trim().to_ascii_lowercase(),
+            token: sanitize_secret_opt(self.token.as_deref(), false),
+            username: self.username.clone(),
+            password: sanitize_secret_opt(self.password.as_deref(), false),
+            realm: self.realm.clone(),
+            hawk_id: self.hawk_id.clone(),
+            hawk_key: sanitize_secret_opt(self.hawk_key.as_deref(), false),
+            hawk_algorithm: self.hawk_algorithm.clone(),
+            hawk_ext: self.hawk_ext.clone(),
+            hawk_include_payload_hash: self.hawk_include_payload_hash,
+            api_key_name: self.api_key_name.clone(),
+            api_key_value: sanitize_secret_opt(self.api_key_value.as_deref(), false),
+            api_key_in: self.api_key_in.clone(),
+            oauth_grant_type: self.oauth_grant_type.clone(),
+            oauth_auth_url: self.oauth_auth_url.clone(),
+            oauth_token_url: self.oauth_token_url.clone(),
+            oauth_client_id: self.oauth_client_id.clone(),
+            oauth_client_secret: sanitize_secret_opt(self.oauth_client_secret.as_deref(), false),
+            oauth_scope: self.oauth_scope.clone(),
+            oauth_redirect_uri: self.oauth_redirect_uri.clone(),
+            oauth_refresh_token: sanitize_secret_opt(self.oauth_refresh_token.as_deref(), false),
+            oauth_access_token: sanitize_secret_opt(self.oauth_access_token.as_deref(), false),
+            aws_access_key_id: self.aws_access_key_id.clone(),
+            aws_secret_key_ref: sanitize_secret_opt(self.aws_secret_key_ref.as_deref(), true),
+            aws_session_token: sanitize_secret_opt(self.aws_session_token.as_deref(), false),
+            aws_region: self.aws_region.clone(),
+            aws_service: self.aws_service.clone(),
+            gcp_service_account_email: self.gcp_service_account_email.clone(),
+            gcp_audience: self.gcp_audience.clone(),
+            gcp_scopes: self.gcp_scopes.clone(),
+            gcp_private_key_id: self.gcp_private_key_id.clone(),
+            gcp_signing_secret: sanitize_secret_opt(self.gcp_signing_secret.as_deref(), false),
+            gcp_private_key_ref: sanitize_secret_opt(self.gcp_private_key_ref.as_deref(), true),
+        }
+    }
+}
+
+fn deserialize_scalar_to_string<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let val = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(match val {
+        None | Some(serde_json::Value::Null) => String::new(),
+        Some(serde_json::Value::String(s)) => s,
+        Some(other) => other.to_string(),
+    })
+}
+
+/// Declarative response assertion persisted in `.req.yaml`.
+///
+/// Backward-compatible with both UI assertions (`target`/`expression`/`operator`/`expected`)
+/// and legacy CLI assertions (`target: status_eq`, `expected: 200`, `path: "$.token"`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct RequestAssertionSpec {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub target: String,
+    #[serde(default, alias = "path")]
+    pub expression: String,
+    #[serde(default)]
+    pub operator: String,
+    #[serde(default, deserialize_with = "deserialize_scalar_to_string")]
+    pub expected: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+/// Response-chaining variable extraction rule persisted in `.req.yaml`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ChainRuleSpec {
+    #[serde(default)]
+    pub id: String,
+    pub variable_name: String,
+    #[serde(default)]
+    pub source_request_id: String,
+    pub json_path: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+/// Per-request execution settings persisted in `.req.yaml`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct RequestSettingsSpec {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub follow_redirects: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_redirects: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub use_cookie_jar: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_skip_verify_host: Option<String>,
+}
+
+/// Saved response example persisted inside `.req.yaml` and usable as a mock route source.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct SavedResponseExample {
+    pub id: String,
+    pub name: String,
+    pub status: u16,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub headers: Vec<(String, String)>,
+    #[serde(default)]
+    pub body: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_type: Option<String>,
+    #[serde(default)]
+    pub created_at: String,
+}
+
+/// GraphQL protocol configuration persisted in `.req.yaml`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct GraphqlSpec {
+    #[serde(default)]
+    pub endpoint: String,
+    #[serde(default)]
+    pub query: String,
+    #[serde(default)]
+    pub variables_json: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub headers: Vec<HeaderItem>,
+}
+
+/// gRPC protocol configuration persisted in `.req.yaml`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct GrpcSpec {
+    #[serde(default)]
+    pub endpoint: String,
+    #[serde(default)]
+    pub proto_path: String,
+    #[serde(default)]
+    pub service: String,
+    #[serde(default)]
+    pub method: String,
+    #[serde(default)]
+    pub stream_mode: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub metadata: Vec<HeaderItem>,
+    #[serde(default)]
+    pub payload_json: String,
+}
+
+/// WebSocket protocol configuration persisted in `.req.yaml`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct WebsocketSpec {
+    #[serde(default)]
+    pub url: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub headers: Vec<HeaderItem>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub subprotocols: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_message: Option<String>,
+}
+
+/// Server-Sent Events protocol configuration persisted in `.req.yaml`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct SseSpec {
+    #[serde(default)]
+    pub url: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub headers: Vec<HeaderItem>,
+}
+
+/// Model Context Protocol (MCP) configuration persisted in `.req.yaml`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct McpSpec {
+    #[serde(default)]
+    pub transport: String,
+    #[serde(default)]
+    pub endpoint: String,
+    #[serde(default)]
+    pub command: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub args: Vec<String>,
+}
+
 /// HTTP-specific request configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HttpSpec {
@@ -173,6 +573,20 @@ pub struct HttpSpec {
     pub headers: Vec<HeaderItem>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub query_params: Vec<QueryParamItem>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub form_fields: Vec<FormFieldItem>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub multipart_fields: Vec<MultipartFieldSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binary_file_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binary_file_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binary_content_type: Option<String>,
 }
 
 /// Git-tracked request definition stored as `*.req.yaml`.
@@ -187,7 +601,33 @@ pub struct RequestSpec {
     #[serde(default)]
     pub tags: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth: Option<RequestAuthSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub http: Option<HttpSpec>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub assertions: Vec<RequestAssertionSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pre_script: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub post_script: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub chain_rules: Vec<ChainRuleSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settings: Option<RequestSettingsSpec>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub examples: Vec<SavedResponseExample>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub graphql: Option<GraphqlSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grpc: Option<GrpcSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub websocket: Option<WebsocketSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sse: Option<SseSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp: Option<McpSpec>,
 }
 
 impl RequestSpec {
@@ -203,12 +643,32 @@ impl RequestSpec {
             protocol: ProtocolKind::Http,
             sort_order: 0,
             tags: Vec::new(),
+            description: None,
+            auth: None,
             http: Some(HttpSpec {
                 method: method.into(),
                 url: url.into(),
                 headers: Vec::new(),
                 body: None,
+                body_mode: None,
+                query_params: Vec::new(),
+                form_fields: Vec::new(),
+                multipart_fields: Vec::new(),
+                binary_file_path: None,
+                binary_file_name: None,
+                binary_content_type: None,
             }),
+            assertions: Vec::new(),
+            pre_script: None,
+            post_script: None,
+            chain_rules: Vec::new(),
+            settings: None,
+            examples: Vec::new(),
+            graphql: None,
+            grpc: None,
+            websocket: None,
+            sse: None,
+            mcp: None,
         }
     }
 }
@@ -437,6 +897,17 @@ pub fn read_yaml<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<T, CoreErr
 
 /// Initializes a new Git-friendly Radome workspace directory structure on disk.
 pub fn init_workspace_dir(root: &Path, name: &str) -> Result<WorkspaceConfig, CoreError> {
+    init_workspace_dir_with_template(root, name, WorkspaceTemplate::Empty)
+}
+
+/// Initializes a new Git-friendly Radome workspace directory structure on disk,
+/// optionally seeding starter requests and environments from `template`.
+#[allow(clippy::too_many_lines)]
+pub fn init_workspace_dir_with_template(
+    root: &Path,
+    name: &str,
+    template: WorkspaceTemplate,
+) -> Result<WorkspaceConfig, CoreError> {
     let meta_dir = root.join(WORKSPACE_META_DIR);
     fs::create_dir_all(&meta_dir)?;
     fs::create_dir_all(root.join("environments"))?;
@@ -446,8 +917,215 @@ pub fn init_workspace_dir(root: &Path, name: &str) -> Result<WorkspaceConfig, Co
     let config = WorkspaceConfig::new(name);
     write_yaml_lf(&meta_dir.join("workspace.yaml"), &config)?;
 
-    let base_env = EnvironmentFile::new("base");
-    write_yaml_lf(&root.join("environments").join("base.yaml"), &base_env)?;
+    let mut base_env = EnvironmentFile::new("base");
+    match template {
+        WorkspaceTemplate::Empty => {
+            write_yaml_lf(&root.join("environments").join("base.yaml"), &base_env)?;
+        }
+        WorkspaceTemplate::Rest => {
+            base_env
+                .variables
+                .insert("BASE_URL".to_owned(), "https://httpbin.org".to_owned());
+            write_yaml_lf(&root.join("environments").join("base.yaml"), &base_env)?;
+
+            let mut sandbox_env = EnvironmentFile::new("sandbox");
+            sandbox_env
+                .variables
+                .insert("BASE_URL".to_owned(), "http://127.0.0.1:4010".to_owned());
+            write_yaml_lf(
+                &root.join("environments").join("sandbox.yaml"),
+                &sandbox_env,
+            )?;
+
+            let mut prod_env = EnvironmentFile::new("production");
+            prod_env.is_production = true;
+            prod_env
+                .variables
+                .insert("BASE_URL".to_owned(), "https://api.example.com".to_owned());
+            write_yaml_lf(
+                &root.join("environments").join("production.yaml"),
+                &prod_env,
+            )?;
+
+            let starter_dir = root.join("collections").join("starter");
+            fs::create_dir_all(&starter_dir)?;
+            let folder = FolderSpec {
+                schema_version: SCHEMA_VERSION,
+                name: "REST Starter".to_owned(),
+                sort_order: 1,
+                headers: vec![HeaderItem {
+                    name: "Accept".to_owned(),
+                    value: "application/json".to_owned(),
+                    enabled: true,
+                }],
+                auth: None,
+                variables: BTreeMap::from([("API_VERSION".to_owned(), "v1".to_owned())]),
+            };
+            write_yaml_lf(&starter_dir.join(FOLDER_META_FILENAME), &folder)?;
+
+            let mut get_req =
+                RequestSpec::new_http("Health Check", "GET", "{{ env.BASE_URL }}/get");
+            get_req.sort_order = 1;
+            get_req.description = Some("Starter GET request using workspace BASE_URL.".to_owned());
+            get_req.assertions = vec![RequestAssertionSpec {
+                id: format!("asrt_{}", Ulid::new()),
+                target: "status".to_owned(),
+                expression: String::new(),
+                operator: "eq".to_owned(),
+                expected: "200".to_owned(),
+                enabled: true,
+            }];
+            write_yaml_lf(&starter_dir.join("01_health_check.req.yaml"), &get_req)?;
+
+            let mut post_req =
+                RequestSpec::new_http("Create Resource", "POST", "{{ env.BASE_URL }}/post");
+            post_req.sort_order = 2;
+            post_req.description = Some("Starter JSON POST request.".to_owned());
+            if let Some(http) = post_req.http.as_mut() {
+                http.body_mode = Some("json".to_owned());
+                http.body = Some("{\n  \"hello\": \"radome\"\n}".to_owned());
+            }
+            write_yaml_lf(&starter_dir.join("02_create_resource.req.yaml"), &post_req)?;
+        }
+        WorkspaceTemplate::Graphql => {
+            base_env.variables.insert(
+                "GRAPHQL_ENDPOINT".to_owned(),
+                "http://127.0.0.1:4010/graphql".to_owned(),
+            );
+            write_yaml_lf(&root.join("environments").join("base.yaml"), &base_env)?;
+
+            let mut sandbox_env = EnvironmentFile::new("sandbox");
+            sandbox_env.variables.insert(
+                "GRAPHQL_ENDPOINT".to_owned(),
+                "http://127.0.0.1:4010/graphql".to_owned(),
+            );
+            write_yaml_lf(
+                &root.join("environments").join("sandbox.yaml"),
+                &sandbox_env,
+            )?;
+
+            let mut prod_env = EnvironmentFile::new("production");
+            prod_env.is_production = true;
+            prod_env.variables.insert(
+                "GRAPHQL_ENDPOINT".to_owned(),
+                "https://api.example.com/graphql".to_owned(),
+            );
+            write_yaml_lf(
+                &root.join("environments").join("production.yaml"),
+                &prod_env,
+            )?;
+
+            let gql_dir = root.join("collections").join("graphql");
+            fs::create_dir_all(&gql_dir)?;
+            let folder = FolderSpec {
+                schema_version: SCHEMA_VERSION,
+                name: "GraphQL".to_owned(),
+                sort_order: 1,
+                headers: vec![HeaderItem {
+                    name: "Content-Type".to_owned(),
+                    value: "application/json".to_owned(),
+                    enabled: true,
+                }],
+                auth: None,
+                variables: BTreeMap::new(),
+            };
+            write_yaml_lf(&gql_dir.join(FOLDER_META_FILENAME), &folder)?;
+
+            let mut gql_req =
+                RequestSpec::new_http("Introspect Schema", "POST", "{{ env.GRAPHQL_ENDPOINT }}");
+            gql_req.protocol = ProtocolKind::Graphql;
+            gql_req.sort_order = 1;
+            gql_req.description = Some("Starter GraphQL query.".to_owned());
+            gql_req.graphql = Some(GraphqlSpec {
+                endpoint: "{{ env.GRAPHQL_ENDPOINT }}".to_owned(),
+                query: "query HealthQuery {\n  __typename\n}".to_owned(),
+                variables_json: "{}".to_owned(),
+                operation_name: Some("HealthQuery".to_owned()),
+                headers: Vec::new(),
+            });
+            write_yaml_lf(&gql_dir.join("01_health_query.req.yaml"), &gql_req)?;
+        }
+        WorkspaceTemplate::Sandbox => {
+            base_env
+                .variables
+                .insert("BASE_URL".to_owned(), "http://127.0.0.1:4010".to_owned());
+            base_env
+                .variables
+                .insert("WS_URL".to_owned(), "ws://127.0.0.1:4010/ws".to_owned());
+            write_yaml_lf(&root.join("environments").join("base.yaml"), &base_env)?;
+
+            let mut sandbox_env = EnvironmentFile::new("sandbox");
+            sandbox_env
+                .variables
+                .insert("BASE_URL".to_owned(), "http://127.0.0.1:4010".to_owned());
+            write_yaml_lf(
+                &root.join("environments").join("sandbox.yaml"),
+                &sandbox_env,
+            )?;
+
+            let mut prod_env = EnvironmentFile::new("production");
+            prod_env.is_production = true;
+            prod_env
+                .variables
+                .insert("BASE_URL".to_owned(), "https://api.example.com".to_owned());
+            write_yaml_lf(
+                &root.join("environments").join("production.yaml"),
+                &prod_env,
+            )?;
+
+            let sandbox_dir = root.join("collections").join("sandbox");
+            fs::create_dir_all(&sandbox_dir)?;
+            let folder = FolderSpec {
+                schema_version: SCHEMA_VERSION,
+                name: "Local Sandbox".to_owned(),
+                sort_order: 1,
+                headers: vec![HeaderItem {
+                    name: "X-Radome-Workspace".to_owned(),
+                    value: name.to_owned(),
+                    enabled: true,
+                }],
+                auth: Some(FolderAuthConfig {
+                    scheme: "bearer".to_owned(),
+                    params: BTreeMap::from([(
+                        "token".to_owned(),
+                        "{{ secret.DEMO_API_KEY }}".to_owned(),
+                    )]),
+                }),
+                variables: BTreeMap::from([("ENV_TIER".to_owned(), "sandbox".to_owned())]),
+            };
+            write_yaml_lf(&sandbox_dir.join(FOLDER_META_FILENAME), &folder)?;
+
+            let mut echo_req =
+                RequestSpec::new_http("Echo Request", "POST", "{{ env.BASE_URL }}/echo");
+            echo_req.sort_order = 1;
+            if let Some(http) = echo_req.http.as_mut() {
+                http.body_mode = Some("json".to_owned());
+                http.body = Some("{\n  \"tier\": \"{{ env.ENV_TIER }}\"\n}".to_owned());
+            }
+            write_yaml_lf(&sandbox_dir.join("01_echo.req.yaml"), &echo_req)?;
+
+            let mut sse_req =
+                RequestSpec::new_http("Event Stream", "GET", "{{ env.BASE_URL }}/sse");
+            sse_req.protocol = ProtocolKind::Sse;
+            sse_req.sort_order = 2;
+            sse_req.sse = Some(SseSpec {
+                url: "{{ env.BASE_URL }}/sse".to_owned(),
+                headers: Vec::new(),
+            });
+            write_yaml_lf(&sandbox_dir.join("02_sse_stream.req.yaml"), &sse_req)?;
+
+            let mut ws_req = RequestSpec::new_http("WebSocket Echo", "GET", "{{ env.WS_URL }}");
+            ws_req.protocol = ProtocolKind::Websocket;
+            ws_req.sort_order = 3;
+            ws_req.websocket = Some(WebsocketSpec {
+                url: "{{ env.WS_URL }}".to_owned(),
+                headers: Vec::new(),
+                subprotocols: Vec::new(),
+                initial_message: Some("{\"ping\":true}".to_owned()),
+            });
+            write_yaml_lf(&sandbox_dir.join("03_ws_echo.req.yaml"), &ws_req)?;
+        }
+    }
 
     Ok(config)
 }
@@ -1071,5 +1749,143 @@ mod tests {
             db.recent_execution_ids("ws1", "req1", 0).unwrap(),
             Vec::<String>::new()
         );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn v3_request_spec_full_roundtrip_and_auth_secret_sanitization() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut req = RequestSpec::new_http("Full V3", "POST", "{{ env.BASE_URL }}/items");
+        req.description = Some("Full V3 spec persistence test".to_owned());
+        req.auth = Some(
+            RequestAuthSpec {
+                auth_type: "bearer".to_owned(),
+                token: Some("{{ secret.API_TOKEN }}".to_owned()),
+                password: Some("plaintext_password_must_drop".to_owned()),
+                api_key_value: Some("raw_key_must_drop".to_owned()),
+                aws_secret_key_ref: Some("AWS_SECRET_KEY".to_owned()),
+                ..RequestAuthSpec::default()
+            }
+            .sanitized_for_persistence(),
+        );
+        if let Some(http) = req.http.as_mut() {
+            http.body_mode = Some("json".to_owned());
+            http.headers.push(HeaderItem {
+                name: "X-Disabled".to_owned(),
+                value: "off".to_owned(),
+                enabled: false,
+            });
+            http.query_params.push(QueryParamItem {
+                name: "limit".to_owned(),
+                value: "10".to_owned(),
+                enabled: true,
+            });
+            http.multipart_fields.push(MultipartFieldSpec {
+                name: "avatar".to_owned(),
+                kind: Some("file".to_owned()),
+                file_path: Some("/tmp/a.png".to_owned()),
+                file_name: Some("a.png".to_owned()),
+                enabled: true,
+                ..MultipartFieldSpec::default()
+            });
+        }
+        req.assertions.push(RequestAssertionSpec {
+            id: "a1".to_owned(),
+            target: "status".to_owned(),
+            expression: String::new(),
+            operator: "eq".to_owned(),
+            expected: "200".to_owned(),
+            enabled: true,
+        });
+        req.pre_script = Some("console.log('pre');".to_owned());
+        req.post_script = Some("console.log('post');".to_owned());
+        req.chain_rules.push(ChainRuleSpec {
+            id: "c1".to_owned(),
+            variable_name: "TOKEN".to_owned(),
+            source_request_id: req.id.clone(),
+            json_path: "$.token".to_owned(),
+            enabled: true,
+        });
+        req.settings = Some(RequestSettingsSpec {
+            follow_redirects: Some(false),
+            max_redirects: Some(3),
+            timeout_ms: Some(5_000),
+            use_cookie_jar: Some(true),
+            tls_skip_verify_host: Some("localhost".to_owned()),
+        });
+        req.examples.push(SavedResponseExample {
+            id: "ex_1".to_owned(),
+            name: "200 OK".to_owned(),
+            status: 200,
+            headers: vec![("content-type".to_owned(), "application/json".to_owned())],
+            body: r#"{"ok":true}"#.to_owned(),
+            content_type: Some("application/json".to_owned()),
+            created_at: "2026-12-21T00:00:00Z".to_owned(),
+        });
+
+        let path = dir.path().join("v3.req.yaml");
+        write_yaml_lf(&path, &req).unwrap();
+        let raw = fs::read_to_string(&path).unwrap();
+        assert!(!raw.contains("plaintext_password_must_drop"));
+        assert!(!raw.contains("raw_key_must_drop"));
+        assert!(raw.contains("{{ secret.API_TOKEN }}"));
+        assert!(raw.contains("AWS_SECRET_KEY"));
+
+        let loaded: RequestSpec = read_yaml(&path).unwrap();
+        assert_eq!(loaded, req);
+
+        // Minimal V1 YAML still deserializes cleanly with defaults.
+        let v1_yaml = "schema_version: 1\nid: req_legacy\nname: Legacy\nprotocol: http\nhttp:\n  method: GET\n  url: https://example.test\n";
+        let legacy: RequestSpec = serde_yaml_ng::from_str(v1_yaml).unwrap();
+        assert_eq!(legacy.id, "req_legacy");
+        assert_eq!(legacy.assertions, Vec::<RequestAssertionSpec>::new());
+        assert_eq!(legacy.examples, Vec::<SavedResponseExample>::new());
+
+        // Legacy CLI assertion format (`target: status_eq`, unquoted int `expected: 200`, `path: $.token`).
+        let cli_yaml = "schema_version: 1\nid: req_cli\nname: CLI\nprotocol: http\nhttp:\n  method: GET\n  url: https://example.test\nassertions:\n  - target: status_eq\n    expected: 200\n  - target: json_path_not_empty\n    path: '$.token'\n";
+        let cli_spec: RequestSpec = serde_yaml_ng::from_str(cli_yaml).unwrap();
+        assert_eq!(cli_spec.assertions.len(), 2);
+        assert_eq!(cli_spec.assertions[0].expected, "200");
+        assert_eq!(cli_spec.assertions[1].expression, "$.token");
+
+        // Mixed plaintext + template secret strings MUST be rejected!
+        assert!(!is_safe_persisted_secret_ref(
+            "sk_live_REAL_{{ env.X }}",
+            false
+        ));
+        assert!(!is_safe_persisted_secret_ref("{{ }}raw_secret", false));
+        assert!(!is_safe_persisted_secret_ref(
+            "{{ env.X }}trailing_secret",
+            false
+        ));
+        assert!(!is_safe_persisted_secret_ref("MY_RAW_HAWK_KEY", false));
+        assert!(is_safe_persisted_secret_ref(
+            "{{ secret.API_TOKEN }}",
+            false
+        ));
+        assert!(is_safe_persisted_secret_ref(
+            "Bearer {{ secret.API_TOKEN }}",
+            false
+        ));
+        assert!(is_safe_persisted_secret_ref("$secret:API_TOKEN", false));
+        assert!(is_safe_persisted_secret_ref("AWS_SECRET_KEY", true));
+    }
+
+    #[test]
+    fn workspace_templates_seed_expected_environments_and_requests() {
+        for (tpl, expected_min_reqs) in [
+            (WorkspaceTemplate::Rest, 2usize),
+            (WorkspaceTemplate::Graphql, 1usize),
+            (WorkspaceTemplate::Sandbox, 3usize),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let cfg = init_workspace_dir_with_template(dir.path(), "Tpl WS", tpl).unwrap();
+            assert_eq!(cfg.name, "Tpl WS");
+            assert!(dir.path().join("environments/base.yaml").is_file());
+            assert!(dir.path().join("environments/sandbox.yaml").is_file());
+            assert!(dir.path().join("environments/production.yaml").is_file());
+            let loaded = load_workspace_requests(dir.path()).unwrap();
+            assert!(loaded.len() >= expected_min_reqs);
+        }
     }
 }

@@ -15,6 +15,7 @@ interface VirtualizedResponseViewerProps {
   summary: ExecutionSummary;
   searchQuery?: string;
   prettyPrint?: boolean;
+  activeMatchLine?: number | null;
 }
 
 type PageState =
@@ -58,6 +59,7 @@ export function VirtualizedResponseViewer({
   summary,
   searchQuery = "",
   prettyPrint = false,
+  activeMatchLine = null,
 }: VirtualizedResponseViewerProps) {
   const { t } = useI18n();
   const scrollRef = useRef<HTMLDivElement | null>(null);
@@ -90,6 +92,16 @@ export function VirtualizedResponseViewer({
     estimateSize: () => 20,
     overscan: 25,
   });
+
+  useEffect(() => {
+    if (
+      activeMatchLine !== null &&
+      activeMatchLine >= 0 &&
+      activeMatchLine < effectiveTotalLines
+    ) {
+      rowVirtualizer.scrollToIndex(activeMatchLine, { align: "center" });
+    }
+  }, [activeMatchLine, effectiveTotalLines, rowVirtualizer]);
 
   const virtualItems = rowVirtualizer.getVirtualItems();
 
@@ -203,6 +215,7 @@ export function VirtualizedResponseViewer({
             }
             const isMatch =
               normalizedQuery.length > 0 && lineText.toLowerCase().includes(normalizedQuery);
+            const isActiveMatch = isMatch && activeMatchLine === row.index;
 
             return (
               <div
@@ -216,7 +229,11 @@ export function VirtualizedResponseViewer({
                   transform: `translateY(${row.start}px)`,
                 }}
                 className={`flex items-center whitespace-pre px-2 leading-5 ${
-                  isMatch ? "bg-amber-500/15" : "hover:bg-[#141E33]/70"
+                  isActiveMatch
+                    ? "bg-[#22D3EE]/25"
+                    : isMatch
+                      ? "bg-amber-500/15"
+                      : "hover:bg-[#141E33]/70"
                 }`}
               >
                 <span className="mr-3 inline-block w-14 shrink-0 select-none text-right text-slate-500">

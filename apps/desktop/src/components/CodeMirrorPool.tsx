@@ -16,6 +16,36 @@ export interface CodeMirrorPoolProps {
   ariaLabel?: string;
 }
 
+const radomeCmTheme = EditorView.theme({
+  "&": {
+    height: "100%",
+    backgroundColor: "var(--radome-canvas)",
+    color: "var(--radome-text)",
+    fontSize: "13px",
+  },
+  ".cm-content": {
+    caretColor: "var(--radome-accent)",
+  },
+  ".cm-cursor, .cm-dropCursor": {
+    borderLeftColor: "var(--radome-accent)",
+  },
+  ".cm-gutters": {
+    backgroundColor: "var(--radome-surface)",
+    color: "var(--radome-muted)",
+    borderRight: "1px solid var(--radome-border)",
+  },
+  ".cm-activeLineGutter": {
+    backgroundColor: "var(--radome-elevated)",
+    color: "var(--radome-text)",
+  },
+  ".cm-activeLine": {
+    backgroundColor: "transparent",
+  },
+  "&.cm-focused .cm-selectionBackground, ::selection": {
+    backgroundColor: "rgba(34, 211, 238, 0.22)",
+  },
+});
+
 /**
  * Single pooled CodeMirror 6 instance reused across body/script/protocol panes.
  * Never mount per-row editors for headers or query tables, and never destroy
@@ -34,6 +64,7 @@ export function CodeMirrorPool({
   const statesRef = useRef<Map<string, EditorState>>(new Map());
   const compartmentsRef = useRef<Map<string, Compartment>>(new Map());
   const activeSlotRef = useRef<string>(slotKey);
+  const isExternalSyncRef = useRef<boolean>(false);
   const onChangeRef = useRef(onChange);
   onChangeRef.current = onChange;
 
@@ -54,13 +85,14 @@ export function CodeMirrorPool({
   ): EditorState => {
     const langComp = getLanguageCompartment(slot);
     const extensions: Extension[] = [
+      radomeCmTheme,
       lineNumbers(),
       history(),
       keymap.of([...defaultKeymap, ...historyKeymap]),
       langComp.of(lang === "json" ? json() : []),
       EditorView.contentAttributes.of({ "aria-label": label }),
       EditorView.updateListener.of((update) => {
-        if (update.docChanged) {
+        if (update.docChanged && !isExternalSyncRef.current) {
           onChangeRef.current(update.state.doc.toString());
         }
       }),
@@ -124,9 +156,14 @@ export function CodeMirrorPool({
     }
     const current = view.state.doc.toString();
     if (current !== value) {
-      view.dispatch({
-        changes: { from: 0, to: current.length, insert: value },
-      });
+      isExternalSyncRef.current = true;
+      try {
+        view.dispatch({
+          changes: { from: 0, to: current.length, insert: value },
+        });
+      } finally {
+        isExternalSyncRef.current = false;
+      }
     }
   }, [value, slotKey]);
 

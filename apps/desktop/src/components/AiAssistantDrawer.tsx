@@ -179,32 +179,34 @@ export function AiAssistantDrawer() {
             )}
           </div>
 
-          <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
-            <label className="flex flex-col gap-1">
-              <span className="text-[13px] text-slate-400">{t("ai.provider")}</span>
-              <select
-                aria-label={t("ai.providerAria")}
-                value={aiProvider}
-                onChange={(e) => setAiProvider(e.target.value as AiProviderKind)}
-                className="radome-input rounded border border-[#1F2B42] bg-[#0B1120] px-2 py-1.5"
-              >
-                <option value="ollama">{t("ai.provider.ollama")}</option>
-                <option value="open_ai">{t("ai.provider.openai")}</option>
-                <option value="anthropic">{t("ai.provider.anthropic")}</option>
-                <option value="gemini">{t("ai.provider.gemini")}</option>
-                <option value="open_ai_compatible">{t("ai.provider.compat")}</option>
-              </select>
-            </label>
-            <label className="flex flex-col gap-1">
-              <span className="text-[13px] text-slate-400">{t("ai.model")}</span>
-              <input
-                type="text"
-                aria-label="AI Model"
-                value={aiModel}
-                onChange={(e) => setAiModel(e.target.value)}
-                className="radome-input rounded border border-[#1F2B42] bg-[#0B1120] px-2 py-1.5 font-mono"
-              />
-            </label>
+          <div className="space-y-2">
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+              <label className="flex flex-col gap-1">
+                <span className="text-[13px] text-slate-400">{t("ai.provider")}</span>
+                <select
+                  aria-label={t("ai.providerAria")}
+                  value={aiProvider}
+                  onChange={(e) => setAiProvider(e.target.value as AiProviderKind)}
+                  className="radome-input rounded border border-[#1F2B42] bg-[#0B1120] px-2 py-1.5"
+                >
+                  <option value="ollama">{t("ai.provider.ollama")}</option>
+                  <option value="open_ai">{t("ai.provider.openai")}</option>
+                  <option value="anthropic">{t("ai.provider.anthropic")}</option>
+                  <option value="gemini">{t("ai.provider.gemini")}</option>
+                  <option value="open_ai_compatible">{t("ai.provider.compat")}</option>
+                </select>
+              </label>
+              <label className="flex flex-col gap-1">
+                <span className="text-[13px] text-slate-400">{t("ai.model")}</span>
+                <input
+                  type="text"
+                  aria-label="AI Model"
+                  value={aiModel}
+                  onChange={(e) => setAiModel(e.target.value)}
+                  className="radome-input rounded border border-[#1F2B42] bg-[#0B1120] px-2 py-1.5 font-mono"
+                />
+              </label>
+            </div>
             <label className="flex flex-col gap-1">
               <span className="text-[13px] text-slate-400">{t("ai.endpoint")}</span>
               <input
@@ -212,7 +214,7 @@ export function AiAssistantDrawer() {
                 aria-label="AI Endpoint URL"
                 value={aiEndpoint}
                 onChange={(e) => setAiEndpoint(e.target.value)}
-                className="radome-input rounded border border-[#1F2B42] bg-[#0B1120] px-2 py-1.5 font-mono"
+                className="radome-input w-full rounded border border-[#1F2B42] bg-[#0B1120] px-2.5 py-1.5 font-mono"
               />
             </label>
           </div>
@@ -236,13 +238,15 @@ export function AiAssistantDrawer() {
           <div className="space-y-1.5">
             <div className="font-semibold text-slate-200">{t("ai.workflowHeading")}</div>
             <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
-              {AI_WORKFLOWS.map((wf) => (
+              {AI_WORKFLOWS.map((wf, idx) => (
                 <button
                   key={wf.id}
                   type="button"
                   aria-pressed={aiWorkflow === wf.id}
                   onClick={() => setAiWorkflow(wf.id)}
                   className={`rounded border p-2 text-left ${
+                    idx === AI_WORKFLOWS.length - 1 ? "sm:col-span-2" : ""
+                  } ${
                     aiWorkflow === wf.id
                       ? "border-[#22D3EE] bg-[#141E33] text-white"
                       : "border-[#1F2B42] bg-[#0B1120]/50 text-slate-300 hover:bg-[#141E33]"

@@ -13,6 +13,7 @@ import {
   detectMimeFromFileName,
   extractHostFromUrl,
   extractPathParams,
+  folderPathFromRequestPath,
   isTlsBypassActiveForUrl,
   previewResolvedUrlLocally,
   tryPrettyJson,
@@ -42,7 +43,15 @@ const PROTOCOLS: Array<{ id: ProtocolKind; label: string }> = [
   { id: "mcp", label: "MCP" },
 ];
 
-type HttpTab = "params" | "headers" | "auth" | "body" | "cookies" | "chain" | "scripts";
+type HttpTab =
+  | "params"
+  | "headers"
+  | "auth"
+  | "body"
+  | "cookies"
+  | "chain"
+  | "scripts"
+  | "settings";
 
 function readFileAsBase64(
   file: File,
@@ -76,6 +85,9 @@ export function RequestPane() {
     auth,
     tls,
     proxy,
+    settings,
+    activeRelativePath,
+    inheritedFromFolder,
     cookies,
     useCookieJar,
     assertions,
@@ -97,6 +109,7 @@ export function RequestPane() {
     setAuth,
     setTls,
     setProxy,
+    setRequestSettings,
     setUseCookieJar,
     setToastMessage,
     applyHeaderPreset,
@@ -145,6 +158,7 @@ export function RequestPane() {
   const [oauthStatus, setOauthStatus] = useState<string | null>(null);
   const [binaryDragActive, setBinaryDragActive] = useState(false);
   const [backendPreview, setBackendPreview] = useState<ResolvedPreviewDto | null>(null);
+  const [varsPopoverOpen, setVarsPopoverOpen] = useState(false);
 
   const pathParams = useMemo(() => extractPathParams(url), [url]);
   const activeHost = useMemo(() => extractHostFromUrl(url), [url]);
@@ -174,13 +188,16 @@ export function RequestPane() {
     let cancelled = false;
     const timer = setTimeout(() => {
       if (typeof resolveRequestPreview !== "function") return;
+      const hasRuntimeOverrides = Object.keys(runtimeEnvOverrides).length > 0;
       void resolveRequestPreview({
         url,
         headers: headers
           .filter((h) => h.enabled && h.name.trim())
           .map((h) => [h.name.trim(), h.value]),
         envName: activeEnv,
-        envOverrides: effectiveEnvMap,
+        envOverrides: hasRuntimeOverrides ? runtimeEnvOverrides : undefined,
+        relativePath: activeRelativePath ?? undefined,
+        folderPath: folderPathFromRequestPath(activeRelativePath) || undefined,
       })
         .then((res) => {
           if (!cancelled) setBackendPreview(res);
@@ -193,7 +210,7 @@ export function RequestPane() {
       cancelled = true;
       clearTimeout(timer);
     };
-  }, [url, headers, activeEnv, effectiveEnvMap]);
+  }, [url, headers, activeEnv, runtimeEnvOverrides, activeRelativePath]);
 
   useEffect(() => {
     if (!toastMessage) return;
@@ -316,13 +333,44 @@ export function RequestPane() {
 
   const resolvedPreviewUrl = backendPreview?.maskedUrl ?? localUrlPreview.maskedUrl;
   const unresolvedPreviewVars = backendPreview?.unresolvedVars ?? localUrlPreview.unresolvedVars;
+  const inspectedVariables = useMemo(() => {
+    if (backendPreview?.variables && backendPreview.variables.length > 0) {
+      return backendPreview.variables;
+    }
+    const list: Array<{
+      key: string;
+      maskedValue: string;
+      layer: "global" | "base" | "env" | "folder" | "runtime" | "vault";
+      isSecret: boolean;
+    }> = Object.entries(effectiveEnvMap).map(([key, val]) => ({
+      key,
+      maskedValue: val,
+      layer: "env",
+      isSecret: false,
+    }));
+    for (const s of vaultSecrets) {
+      list.push({
+        key: `secret.${s.name}`,
+        maskedValue: s.maskedPreview,
+        layer: "vault",
+        isSecret: true,
+      });
+    }
+    return list;
+  }, [backendPreview, effectiveEnvMap, vaultSecrets]);
+
+  const hasFolderInheritance =
+    inheritedFromFolder !== null &&
+    (inheritedFromFolder.headers.length > 0 ||
+      Boolean(inheritedFromFolder.auth && inheritedFromFolder.auth.scheme !== "none") ||
+      Object.keys(inheritedFromFolder.variables).length > 0);
 
   return (
-    <section className="radome-surface-canvas flex min-h-0 flex-col bg-[#0B1120] p-3">
+    <section className="radome-surface-canvas flex min-h-0 min-w-0 flex-col overflow-hidden bg-[#0B1120] p-3">
       <div
         role="tablist"
         aria-label={t("req.protocolSwitcher")}
-        className="mb-2 flex flex-wrap items-center gap-1 border-b border-[#1F2B42] pb-2 text-xs"
+        className="mb-2 flex shrink-0 flex-nowrap items-center gap-1 overflow-x-auto border-b border-[#1F2B42] pb-2 text-xs"
       >
         {PROTOCOLS.map((p) => (
           <button
@@ -331,7 +379,7 @@ export function RequestPane() {
             role="tab"
             aria-selected={protocol === p.id}
             onClick={() => setProtocol(p.id)}
-            className={`whitespace-nowrap rounded px-2.5 py-1 font-medium transition-colors ${
+            className={`shrink-0 whitespace-nowrap rounded px-2.5 py-1 font-medium transition-colors ${
               protocol === p.id
                 ? "border-b-2 border-[#22D3EE] bg-[#141E33] text-white"
                 : "text-slate-400 hover:bg-[#141E33] hover:text-slate-200"
@@ -341,11 +389,31 @@ export function RequestPane() {
           </button>
         ))}
 
+        {hasFolderInheritance && inheritedFromFolder && (
+          <span
+            data-testid="folder-inheritance-badge"
+            className="ml-auto shrink-0 whitespace-nowrap rounded border border-[#1F2B42] bg-[#141E33] px-2 py-0.5 font-mono text-[11px] text-[#22D3EE]"
+            title={[
+              t("req.inheritedHeaders", { count: inheritedFromFolder.headers.length }),
+              inheritedFromFolder.auth && inheritedFromFolder.auth.scheme !== "none"
+                ? t("req.inheritedAuth", { scheme: inheritedFromFolder.auth.scheme })
+                : null,
+              t("req.inheritedVars", {
+                count: Object.keys(inheritedFromFolder.variables).length,
+              }),
+            ]
+              .filter(Boolean)
+              .join(" | ")}
+          >
+            {t("req.inheritedBadge", { folder: inheritedFromFolder.folderPath })}
+          </span>
+        )}
+
         {tlsBypassActive && (
           <span
             role="status"
             data-testid="tls-warning-badge"
-            className="ml-auto rounded border border-rose-700 bg-rose-950/80 px-2 py-0.5 font-mono text-[12px] font-semibold text-rose-200"
+            className={`${hasFolderInheritance ? "" : "ml-auto"} shrink-0 whitespace-nowrap rounded border border-rose-700 bg-rose-950/80 px-2 py-0.5 font-mono text-[12px] font-semibold text-rose-200`}
           >
             ⚠ {t("req.tlsWarning", { host: tls.dangerSkipVerifyForHost ?? "" })}
           </span>
@@ -416,23 +484,61 @@ export function RequestPane() {
           </div>
 
           {localUrlPreview.hasTemplates && (
-            <div
-              data-testid="resolved-url-preview"
-              className="mb-2 flex flex-wrap items-center gap-2 rounded border border-[#1F2B42] bg-[#0F1626] px-2.5 py-1 font-mono text-[13px]"
-            >
-              <span className="shrink-0 text-[12px] text-slate-400">
-                {t("req.resolved", { env: activeEnv })}
-              </span>
-              <span className="min-w-0 flex-1 truncate text-[#22D3EE]" title={resolvedPreviewUrl}>
-                {resolvedPreviewUrl}
-              </span>
-              {unresolvedPreviewVars.length > 0 && (
-                <span
-                  data-testid="unresolved-vars-badge"
-                  className="shrink-0 rounded bg-amber-950/70 px-1.5 py-0.5 text-[12px] text-amber-300"
-                >
-                  {t("req.unresolved", { vars: unresolvedPreviewVars.join(", ") })}
+            <div className="relative mb-2">
+              <div
+                data-testid="resolved-url-preview"
+                className="flex flex-wrap items-center gap-2 rounded border border-[#1F2B42] bg-[#0F1626] px-2.5 py-1 font-mono text-[13px]"
+              >
+                <span className="shrink-0 text-[12px] text-slate-400">
+                  {t("req.resolved", { env: activeEnv })}
                 </span>
+                <span className="min-w-0 flex-1 truncate text-[#22D3EE]" title={resolvedPreviewUrl}>
+                  {resolvedPreviewUrl}
+                </span>
+                {unresolvedPreviewVars.length > 0 && (
+                  <span
+                    data-testid="unresolved-vars-badge"
+                    className="shrink-0 rounded bg-amber-950/70 px-1.5 py-0.5 text-[12px] text-amber-300"
+                  >
+                    {t("req.unresolved", { vars: unresolvedPreviewVars.join(", ") })}
+                  </span>
+                )}
+                <button
+                  type="button"
+                  data-testid="vars-inspect-toggle"
+                  aria-expanded={varsPopoverOpen}
+                  onClick={() => setVarsPopoverOpen((v) => !v)}
+                  className="shrink-0 whitespace-nowrap rounded border border-[#1F2B42] bg-[#141E33] px-1.5 py-0.5 text-[11px] text-slate-200 hover:border-[#22D3EE] hover:text-[#22D3EE]"
+                >
+                  {"{{ }}"} {t("req.varsInspect", { count: inspectedVariables.length })}
+                </button>
+              </div>
+              {varsPopoverOpen && (
+                <div
+                  role="region"
+                  aria-label={t("req.varsPopoverAria")}
+                  data-testid="vars-inspect-popover"
+                  className="radome-surface-panel absolute right-0 top-8 z-30 max-h-56 w-80 overflow-auto rounded border border-[#1F2B42] bg-[#0F1626] p-2.5 font-mono text-[12px] shadow-xl"
+                >
+                  {inspectedVariables.length === 0 ? (
+                    <div className="text-slate-500">{t("req.varsEmpty")}</div>
+                  ) : (
+                    <div className="space-y-1">
+                      {inspectedVariables.map((v) => (
+                        <div
+                          key={`${v.layer}-${v.key}`}
+                          className="flex items-center justify-between gap-2 border-b border-[#1F2B42] pb-1 last:border-b-0"
+                        >
+                          <span className="shrink-0 text-[#22D3EE]">{v.key}</span>
+                          <span className="min-w-0 truncate text-slate-300">{v.maskedValue}</span>
+                          <span className="shrink-0 rounded bg-[#141E33] px-1.5 py-0.2 text-[10px] uppercase text-slate-400">
+                            {v.layer}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
               )}
             </div>
           )}
@@ -447,8 +553,8 @@ export function RequestPane() {
             </div>
           )}
 
-          {/* Request Sub-Tabs */}
-          <div className="mb-2 flex flex-wrap items-center gap-1 border-b border-[#1F2B42] pb-2 text-xs">
+          {/* Request Sub-Tabs: single-row scrollable */}
+          <div className="mb-2 flex shrink-0 flex-nowrap items-center gap-1 overflow-x-auto border-b border-[#1F2B42] pb-2 text-xs">
             {(
               [
                 ["params", t("req.tab.params", { count: queryParams.length + pathParams.length })],
@@ -463,6 +569,7 @@ export function RequestPane() {
                 ["cookies", t("req.tab.cookies", { count: cookies.length })],
                 ["chain", t("req.tab.chain", { count: assertions.length })],
                 ["scripts", t("req.tab.scripts")],
+                ["settings", t("req.tab.settings")],
               ] as Array<[HttpTab, string]>
             ).map(([id, label]) => (
               <button
@@ -475,7 +582,7 @@ export function RequestPane() {
                     void refreshCookies();
                   }
                 }}
-                className={`whitespace-nowrap rounded px-2.5 py-1 font-medium transition-colors ${
+                className={`shrink-0 whitespace-nowrap rounded px-2.5 py-1 font-medium transition-colors ${
                   reqTab === id
                     ? "border-b-2 border-[#22D3EE] bg-[#141E33] text-white"
                     : "text-slate-400 hover:bg-[#0F1626] hover:text-slate-200"
@@ -572,7 +679,7 @@ export function RequestPane() {
                       }
                       e.target.value = "";
                     }}
-                    className="radome-input rounded border border-[#1F2B42] bg-[#141E33] px-2 py-1 text-xs text-slate-100"
+                    className="radome-input min-w-48 max-w-full rounded border border-[#1F2B42] bg-[#141E33] px-2 py-1 text-xs text-slate-100"
                   >
                     <option value="" disabled>
                       {t("req.headers.presetPlaceholder")}
@@ -1638,6 +1745,88 @@ export function RequestPane() {
                   >
                     {scriptBusy ? t("req.scripts.running") : t("req.scripts.testRun")}
                   </button>
+                </div>
+              </div>
+            )}
+
+            {reqTab === "settings" && (
+              <div
+                data-testid="request-settings-panel"
+                className="flex min-h-0 flex-1 flex-col gap-3 overflow-auto text-xs"
+              >
+                <div className="space-y-3 rounded border border-[#1F2B42] bg-[#0F1626] p-3">
+                  <div className="font-semibold text-slate-200">{t("req.settings.heading")}</div>
+                  <label className="flex items-center gap-2 text-slate-200">
+                    <input
+                      type="checkbox"
+                      aria-label={t("req.settings.followRedirects")}
+                      checked={settings.followRedirects !== false}
+                      onChange={(e) => setRequestSettings({ followRedirects: e.target.checked })}
+                      className="accent-[#22D3EE]"
+                    />
+                    <span>{t("req.settings.followRedirects")}</span>
+                  </label>
+
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                    <label className="flex flex-col gap-1">
+                      <span className="text-slate-400">{t("req.settings.maxRedirects")}</span>
+                      <input
+                        type="number"
+                        min={0}
+                        max={50}
+                        aria-label={t("req.settings.maxRedirects")}
+                        value={settings.maxRedirects ?? 10}
+                        onChange={(e) =>
+                          setRequestSettings({
+                            maxRedirects: Math.max(0, Number(e.target.value) || 0),
+                          })
+                        }
+                        className="radome-input rounded border border-[#1F2B42] bg-[#0B1120] px-2.5 py-1.5 font-mono text-slate-100"
+                      />
+                    </label>
+                    <label className="flex flex-col gap-1">
+                      <span className="text-slate-400">{t("req.settings.timeoutMs")}</span>
+                      <input
+                        type="number"
+                        min={100}
+                        max={300000}
+                        step={500}
+                        aria-label={t("req.settings.timeoutMs")}
+                        value={settings.timeoutMs ?? 30000}
+                        onChange={(e) =>
+                          setRequestSettings({
+                            timeoutMs: Math.max(100, Number(e.target.value) || 30000),
+                          })
+                        }
+                        className="radome-input rounded border border-[#1F2B42] bg-[#0B1120] px-2.5 py-1.5 font-mono text-slate-100"
+                      />
+                    </label>
+                  </div>
+
+                  <label className="flex items-center gap-2 text-slate-200">
+                    <input
+                      type="checkbox"
+                      aria-label={t("req.settings.useCookieJar")}
+                      checked={useCookieJar}
+                      onChange={(e) => setRequestSettings({ useCookieJar: e.target.checked })}
+                      className="accent-[#22D3EE]"
+                    />
+                    <span>{t("req.settings.useCookieJar")}</span>
+                  </label>
+
+                  <label className="flex flex-col gap-1">
+                    <span className="text-slate-400">{t("req.settings.tlsHost")}</span>
+                    <input
+                      type="text"
+                      aria-label={t("req.settings.tlsHost")}
+                      value={tls.dangerSkipVerifyForHost ?? ""}
+                      onChange={(e) =>
+                        setRequestSettings({ tlsSkipVerifyHost: e.target.value })
+                      }
+                      placeholder={t("req.settings.tlsHostPlaceholder")}
+                      className="radome-input rounded border border-[#1F2B42] bg-[#0B1120] px-2.5 py-1.5 font-mono text-slate-100"
+                    />
+                  </label>
                 </div>
               </div>
             )}

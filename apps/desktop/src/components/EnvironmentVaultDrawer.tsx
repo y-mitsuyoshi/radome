@@ -4,7 +4,7 @@ import { useI18n } from "../lib/useI18n";
 import { useWorkspaceStore } from "../store/useWorkspaceStore";
 import type { TeamPolicyDto, WorkspaceAiPolicy } from "../lib/types";
 
-type DrawerTab = "env" | "vault" | "team";
+type DrawerTab = "env" | "global" | "vault" | "team";
 
 function envPillClasses(name: string, isProd: boolean, active: boolean): string {
   const lower = name.toLowerCase();
@@ -36,6 +36,9 @@ export function EnvironmentVaultDrawer() {
     setActiveEnv,
     environments,
     envVariables,
+    globalVariables,
+    refreshGlobalVariables,
+    persistGlobalVariables,
     addEnvVariable,
     updateEnvVariable,
     removeEnvVariable,
@@ -70,6 +73,10 @@ export function EnvironmentVaultDrawer() {
   const [newEnvName, setNewEnvName] = useState("");
   const [newEnvProd, setNewEnvProd] = useState(false);
   const [envSaveStatus, setEnvSaveStatus] = useState<string | null>(null);
+  const [globalRows, setGlobalRows] = useState<Array<{ id: string; key: string; value: string }>>(
+    [],
+  );
+  const [globalSaveStatus, setGlobalSaveStatus] = useState<string | null>(null);
 
   const [newSecretName, setNewSecretName] = useState("");
   const [newSecretValue, setNewSecretValue] = useState("");
@@ -90,12 +97,23 @@ export function EnvironmentVaultDrawer() {
   }, [teamPolicy]);
 
   useEffect(() => {
+    setGlobalRows(
+      Object.entries(globalVariables).map(([key, value], idx) => ({
+        id: `gv-${idx}-${key}`,
+        key,
+        value,
+      })),
+    );
+  }, [globalVariables]);
+
+  useEffect(() => {
     if (envDrawerOpen) {
       void refreshVaultSecrets();
       void refreshVaultStatus();
       void refreshTeamPolicy();
+      void refreshGlobalVariables();
     }
-  }, [envDrawerOpen, refreshVaultSecrets, refreshVaultStatus, refreshTeamPolicy]);
+  }, [envDrawerOpen, refreshVaultSecrets, refreshVaultStatus, refreshTeamPolicy, refreshGlobalVariables]);
 
   useEffect(() => {
     if (!envDrawerOpen) return;
@@ -116,13 +134,30 @@ export function EnvironmentVaultDrawer() {
   const activeIsProd = activeEnvMeta?.isProduction ?? isProductionEnvName(activeEnv);
 
   const resolvedPreview = new Map<string, { value: string; source: string }>();
-  for (const layer of ["base", activeEnv]) {
+  for (const [k, val] of Object.entries(globalVariables)) {
+    if (k.trim()) {
+      resolvedPreview.set(k.trim(), { value: val, source: "global" });
+    }
+  }
+  for (const layer of activeEnv === "base" ? ["base"] : ["base", activeEnv]) {
     for (const v of envVariables) {
       if (v.enabled && v.layer === layer && v.key.trim()) {
         resolvedPreview.set(v.key.trim(), { value: v.value, source: layer });
       }
     }
   }
+
+  const handleSaveGlobals = async () => {
+    const next: Record<string, string> = {};
+    for (const row of globalRows) {
+      if (row.key.trim()) {
+        next[row.key.trim()] = row.value;
+      }
+    }
+    await persistGlobalVariables(next);
+    setGlobalSaveStatus(t("env.global.saved"));
+    setTimeout(() => setGlobalSaveStatus(null), 2000);
+  };
 
   const handleAddSecret = async () => {
     if (!newSecretName.trim() || !newSecretValue) {
@@ -188,8 +223,10 @@ export function EnvironmentVaultDrawer() {
         <div className="flex items-center justify-between border-b border-[#1F2B42] px-4 py-3">
           <div>
             <h2 className="text-sm font-semibold text-slate-100">{t("env.title")}</h2>
-            <p className="text-[13px] text-slate-400">
-              {t("env.precedence", { env: activeEnv })}
+            <p data-testid="env-precedence-text" className="text-[13px] text-slate-400">
+              {activeEnv === "base"
+                ? t("env.precedenceBase")
+                : t("env.precedence", { env: activeEnv })}
             </p>
           </div>
           <button
@@ -214,6 +251,19 @@ export function EnvironmentVaultDrawer() {
               }`}
             >
               {t("env.tab.envs", { count: environments.length })}
+            </button>
+            <button
+              type="button"
+              data-testid="env-global-tab-btn"
+              aria-pressed={tab === "global"}
+              onClick={() => setTab("global")}
+              className={`whitespace-nowrap rounded px-2.5 py-1 font-medium ${
+                tab === "global"
+                  ? "border-b-2 border-[#22D3EE] bg-[#141E33] text-white"
+                  : "text-slate-400 hover:text-slate-200"
+              }`}
+            >
+              {t("env.tab.global", { count: Object.keys(globalVariables).length })}
             </button>
             <button
               type="button"
@@ -391,6 +441,76 @@ export function EnvironmentVaultDrawer() {
                     </div>
                   ))}
                 </div>
+              </div>
+            </div>
+          )}
+
+          {tab === "global" && (
+            <div data-testid="global-variables-panel" className="space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-[13px] text-slate-400">{t("env.global.desc")}</span>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setGlobalRows((prev) => [
+                        ...prev,
+                        { id: `gv-new-${Date.now()}-${prev.length}`, key: "", value: "" },
+                      ])
+                    }
+                    className="whitespace-nowrap rounded border border-[#1F2B42] px-2 py-0.5 text-[13px] text-slate-200 hover:bg-[#141E33]"
+                  >
+                    {t("env.addVar")}
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="save-globals-btn"
+                    onClick={() => void handleSaveGlobals()}
+                    className="whitespace-nowrap rounded bg-[#22D3EE] px-2.5 py-0.5 text-[13px] font-semibold text-[#0B1120] hover:bg-cyan-300"
+                  >
+                    {t("env.global.save")}
+                  </button>
+                </div>
+              </div>
+              {globalSaveStatus && (
+                <div className="font-mono text-[13px] text-emerald-300">{globalSaveStatus}</div>
+              )}
+              <div className="space-y-2">
+                {globalRows.map((row) => (
+                  <div key={row.id} className="flex items-center gap-2">
+                    <input
+                      type="text"
+                      aria-label="Global variable key"
+                      value={row.key}
+                      onChange={(e) =>
+                        setGlobalRows((prev) =>
+                          prev.map((r) => (r.id === row.id ? { ...r, key: e.target.value } : r)),
+                        )
+                      }
+                      placeholder="GLOBAL_KEY"
+                      className="radome-input w-1/3 rounded border border-[#1F2B42] bg-[#0B1120] px-2 py-1 font-mono text-xs text-slate-100"
+                    />
+                    <input
+                      type="text"
+                      aria-label="Global variable value"
+                      value={row.value}
+                      onChange={(e) =>
+                        setGlobalRows((prev) =>
+                          prev.map((r) => (r.id === row.id ? { ...r, value: e.target.value } : r)),
+                        )
+                      }
+                      placeholder="value"
+                      className="radome-input flex-1 rounded border border-[#1F2B42] bg-[#0B1120] px-2 py-1 font-mono text-xs text-slate-100"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setGlobalRows((prev) => prev.filter((r) => r.id !== row.id))}
+                      className="whitespace-nowrap rounded px-2 py-1 text-slate-400 hover:bg-[#141E33] hover:text-slate-200"
+                    >
+                      {t("common.remove")}
+                    </button>
+                  </div>
+                ))}
               </div>
             </div>
           )}

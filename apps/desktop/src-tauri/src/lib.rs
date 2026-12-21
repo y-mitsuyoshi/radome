@@ -11,16 +11,19 @@ use std::path::PathBuf;
 
 use radome_app_core::{
     AiSendArgsDto, AiSendResultDto, AppCoreState, CollectionNodeDto, CollectionRunReportDto,
-    CookieEntryDto, EnvironmentFileDto, ExecuteHttpArgs, ExecutionSummaryDto,
-    GitWorkspaceStatusDto, GraphQlRequestArgsDto, GraphQlSchemaSummaryDto, GrpcExecutionResultDto,
-    GrpcReflectedServiceDto, GrpcRequestArgsDto, ImportCollectionResultDto, McpServerConfigDto,
-    McpToolCallResultDto, McpToolInfoDto, McpTrustStatusDto, MigrationApplyResult,
-    MigrationPreviewDto, MockRouteConfigDto, MockServerStateDto, OAuth2FetchArgs, OAuth2TokenDto,
-    OpenApiLintIssueDto, PayloadUriError, ResolvedPreviewDto, SaveWorkspaceRequestSpecDto,
+    CookieEntryDto, EnvironmentFileDto, ExecuteHttpArgs, ExecutionSummaryDto, ExportWorkspaceDto,
+    FolderAuthConfigDto, GitWorkspaceStatusDto, GraphQlRequestArgsDto, GraphQlSchemaSummaryDto,
+    GrpcExecutionResultDto, GrpcReflectedServiceDto, GrpcRequestArgsDto, HeaderItemDto,
+    ImportCollectionResultDto, McpServerConfigDto, McpToolCallResultDto, McpToolInfoDto,
+    McpTrustStatusDto, MigrationApplyResult, MigrationPreviewDto, MockRouteConfigDto,
+    MockServerStateDto, OAuth2FetchArgs, OAuth2TokenDto, OpenApiCollectionSyncDto,
+    OpenApiLintIssueDto, PayloadUriError, ResolvedPreviewDto, RunCollectionOptionsDto,
+    SaveFolderMetaArgsDto, SaveResponseExampleInputDto, SaveWorkspaceRequestSpecDto,
     ScriptExecutionReportDto, ScriptRunArgsDto, ScrubPreviewDto, SseEventItemDto,
-    TeamBundleExportDto, TeamBundleImportResult, TeamPolicyDto, VaultSecretEntryDto,
-    VaultStatusDto, WorkspaceConfigDto, WorkspaceListDto, WsMessageItemDto,
-    cleanup_stale_spill_files, default_workspace_registry_path, execute_grpc_request_standalone,
+    TeamBundleExportDto, TeamBundleImportResult, TeamPolicyDto, UpdateWorkspaceConfigArgsDto,
+    VaultSecretEntryDto, VaultStatusDto, WorkspaceConfigDto, WorkspaceListDto, WsMessageItemDto,
+    cleanup_stale_spill_files, default_global_env_path, default_workspace_registry_path,
+    execute_grpc_request_standalone, generate_mock_routes_from_openapi_standalone,
     import_collection_standalone, lint_openapi_spec_standalone, parse_payload_uri,
     payload_security_headers_for_content_type, preview_migration_standalone,
     reflect_grpc_services_standalone, run_quickjs_script_standalone,
@@ -54,12 +57,45 @@ fn read_payload_lines(
 }
 
 #[tauri::command]
+fn read_payload_raw_slice(
+    state: State<'_, AppState>,
+    execution_id: String,
+    offset: u64,
+    length: usize,
+) -> Result<tauri::ipc::Response, String> {
+    let bytes = state
+        .0
+        .read_raw_slice(&execution_id, offset, length)
+        .map_err(PayloadUriError::into_message)?;
+    Ok(tauri::ipc::Response::new(bytes))
+}
+
+#[tauri::command]
 fn init_radome_workspace(
     state: State<'_, AppState>,
     path: String,
     name: String,
+    template: Option<String>,
 ) -> Result<String, String> {
-    state.0.init_workspace(path, &name)
+    state
+        .0
+        .init_workspace_with_template(path, &name, template.as_deref())
+}
+
+#[tauri::command]
+fn update_workspace_config(
+    state: State<'_, AppState>,
+    name: Option<String>,
+    ai_policy: Option<WorkspaceAiPolicy>,
+    description: Option<String>,
+) -> Result<WorkspaceConfigDto, String> {
+    state
+        .0
+        .update_workspace_config(UpdateWorkspaceConfigArgsDto {
+            name,
+            ai_policy,
+            description,
+        })
 }
 
 #[tauri::command]
@@ -259,11 +295,17 @@ fn resolve_request_preview(
     headers: Option<Vec<(String, String)>>,
     env_name: Option<String>,
     env_overrides: Option<BTreeMap<String, String>>,
+    folder_path: Option<String>,
+    relative_path: Option<String>,
 ) -> Result<ResolvedPreviewDto, String> {
     let hdrs = headers.unwrap_or_default();
-    state
-        .0
-        .resolve_request_preview(&url, &hdrs, env_name.as_deref(), env_overrides.as_ref())
+    state.0.resolve_request_preview_with_folder(
+        &url,
+        &hdrs,
+        env_name.as_deref(),
+        env_overrides.as_ref(),
+        relative_path.as_deref().or(folder_path.as_deref()),
+    )
 }
 
 #[tauri::command]
@@ -436,16 +478,160 @@ fn create_workspace_folder(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 async fn run_collection(
     state: State<'_, AppState>,
     folder_path: Option<String>,
     env_name: Option<String>,
     stop_on_error: Option<bool>,
+    iterations: Option<usize>,
+    delay_ms: Option<u64>,
+    data_csv: Option<String>,
+    data_json: Option<String>,
 ) -> Result<CollectionRunReportDto, String> {
     state
         .0
-        .run_collection(folder_path, env_name, stop_on_error.unwrap_or(false))
+        .run_collection_with_options(RunCollectionOptionsDto {
+            folder_path,
+            env_name,
+            stop_on_error: stop_on_error.unwrap_or(false),
+            iterations,
+            delay_ms,
+            data_csv,
+            data_json,
+        })
         .await
+}
+
+#[tauri::command]
+fn move_workspace_node(
+    state: State<'_, AppState>,
+    source_path: String,
+    target_folder_path: Option<String>,
+) -> Result<CollectionNodeDto, String> {
+    state
+        .0
+        .move_workspace_node(&source_path, target_folder_path.as_deref().unwrap_or(""))
+}
+
+#[tauri::command]
+fn rename_workspace_node(
+    state: State<'_, AppState>,
+    relative_path: String,
+    new_name: String,
+) -> Result<CollectionNodeDto, String> {
+    state.0.rename_workspace_node(&relative_path, &new_name)
+}
+
+#[tauri::command]
+fn duplicate_workspace_request(
+    state: State<'_, AppState>,
+    relative_path: String,
+) -> Result<CollectionNodeDto, String> {
+    state.0.duplicate_workspace_request(&relative_path)
+}
+
+#[tauri::command]
+fn delete_workspace_folder(
+    state: State<'_, AppState>,
+    relative_path: String,
+) -> Result<(), String> {
+    state.0.delete_workspace_folder(&relative_path)
+}
+
+#[tauri::command]
+fn save_folder_meta(
+    state: State<'_, AppState>,
+    relative_path: String,
+    name: Option<String>,
+    headers: Option<Vec<HeaderItemDto>>,
+    auth: Option<FolderAuthConfigDto>,
+    variables: Option<BTreeMap<String, String>>,
+) -> Result<CollectionNodeDto, String> {
+    state.0.save_folder_meta(SaveFolderMetaArgsDto {
+        relative_path,
+        name,
+        headers,
+        auth,
+        variables,
+    })
+}
+
+#[tauri::command]
+fn get_global_variables(state: State<'_, AppState>) -> Result<BTreeMap<String, String>, String> {
+    state.0.get_global_variables()
+}
+
+#[tauri::command]
+fn save_global_variables(
+    state: State<'_, AppState>,
+    variables: BTreeMap<String, String>,
+) -> Result<BTreeMap<String, String>, String> {
+    state.0.save_global_variables(variables)
+}
+
+#[tauri::command]
+fn save_response_example(
+    state: State<'_, AppState>,
+    relative_path: String,
+    example: SaveResponseExampleInputDto,
+) -> Result<CollectionNodeDto, String> {
+    state.0.save_response_example(&relative_path, example)
+}
+
+#[tauri::command]
+fn delete_response_example(
+    state: State<'_, AppState>,
+    relative_path: String,
+    example_id: String,
+) -> Result<(), String> {
+    state.0.delete_response_example(&relative_path, &example_id)
+}
+
+#[tauri::command]
+async fn serve_examples_in_mock(
+    state: State<'_, AppState>,
+    port: Option<u16>,
+) -> Result<MockServerStateDto, String> {
+    state.0.serve_examples_in_mock(port).await
+}
+
+#[tauri::command]
+fn export_workspace_collection(
+    state: State<'_, AppState>,
+    format: String,
+    mask_secrets: Option<bool>,
+) -> Result<ExportWorkspaceDto, String> {
+    state
+        .0
+        .export_workspace_collection(&format, mask_secrets.unwrap_or(true))
+}
+
+#[tauri::command]
+fn generate_collection_from_openapi(
+    state: State<'_, AppState>,
+    spec_yaml: String,
+    target_folder: Option<String>,
+) -> Result<OpenApiCollectionSyncDto, String> {
+    state
+        .0
+        .generate_collection_from_openapi(&spec_yaml, target_folder.as_deref())
+}
+
+#[tauri::command]
+fn generate_openapi_from_workspace(
+    state: State<'_, AppState>,
+    title: Option<String>,
+    version: Option<String>,
+) -> Result<String, String> {
+    state
+        .0
+        .generate_openapi_from_workspace(title.as_deref(), version.as_deref())
+}
+
+#[tauri::command]
+fn generate_mock_routes_from_openapi(spec_yaml: String) -> Result<Vec<MockRouteConfigDto>, String> {
+    generate_mock_routes_from_openapi_standalone(&spec_yaml)
 }
 
 fn handle_payload_protocol(
@@ -521,6 +707,7 @@ pub fn run() {
                 .map_err(|err| format!("failed to initialize payload spill directory: {err}"))?;
             let core = AppCoreState::new(http_engine);
             let _ = core.set_workspace_registry_path(default_workspace_registry_path());
+            let _ = core.set_global_env_path(default_global_env_path());
             let _ = core.restore_last_workspace();
             app.manage(AppState(core));
             Ok(())
@@ -531,7 +718,9 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             execute_http_request,
             read_payload_lines,
+            read_payload_raw_slice,
             init_radome_workspace,
+            update_workspace_config,
             open_radome_workspace,
             list_workspaces,
             remove_workspace_entry,
@@ -582,6 +771,20 @@ pub fn run() {
             delete_workspace_request,
             create_workspace_folder,
             run_collection,
+            move_workspace_node,
+            rename_workspace_node,
+            duplicate_workspace_request,
+            delete_workspace_folder,
+            save_folder_meta,
+            get_global_variables,
+            save_global_variables,
+            save_response_example,
+            delete_response_example,
+            serve_examples_in_mock,
+            export_workspace_collection,
+            generate_collection_from_openapi,
+            generate_openapi_from_workspace,
+            generate_mock_routes_from_openapi,
         ]);
 
     if let Err(err) = builder.run(tauri::generate_context!()) {

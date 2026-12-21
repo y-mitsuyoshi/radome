@@ -1,9 +1,15 @@
-import { useEffect, useState } from "react";
-import { useI18n } from "../lib/useI18n";
+import { useEffect, useMemo, useState } from "react";
+import { flattenFolders } from "../lib/responseUtils";
 import { pickWorkspaceDirectory } from "../lib/tauri";
+import { useI18n } from "../lib/useI18n";
 import { useRadomeStore } from "../store/useRadomeStore";
 import { useWorkspaceStore } from "../store/useWorkspaceStore";
-import type { CollectionNode, CollectionRequestItem, ProtocolKind } from "../lib/types";
+import type {
+  CollectionFolderItem,
+  CollectionNode,
+  CollectionRequestItem,
+  ProtocolKind,
+} from "../lib/types";
 
 function protocolBadgeClass(protocol: ProtocolKind, method: string): string {
   if (protocol === "graphql") return "text-pink-400";
@@ -32,7 +38,8 @@ function filterTree(nodes: readonly CollectionNode[], query: string): Collection
   const out: CollectionNode[] = [];
   for (const node of nodes) {
     if (node.kind === "request") {
-      const hay = `${node.name} ${node.method} ${node.protocol} ${node.url} ${node.tags.join(" ")}`.toLowerCase();
+      const hay =
+        `${node.name} ${node.method} ${node.protocol} ${node.url} ${node.tags.join(" ")}`.toLowerCase();
       if (hay.includes(q)) {
         out.push(node);
       }
@@ -56,6 +63,12 @@ function sameWorkspacePath(a: string, b: string): boolean {
   return normalizeWorkspacePath(a) === normalizeWorkspacePath(b);
 }
 
+interface ActiveMenuState {
+  nodeId: string;
+  kind: "folder" | "request";
+  showMovePicker?: boolean;
+}
+
 export function Sidebar() {
   const {
     workspace,
@@ -66,16 +79,21 @@ export function Sidebar() {
     setSidebarFilter,
     setRunnerDrawerOpen,
     setRunnerFolderPath,
+    setWorkspaceManagerOpen,
+    setFolderSettingsTarget,
     initWorkspace,
     openWorkspace,
     switchWorkspace,
     removeWorkspace,
     refreshWorkspaces,
     addCollectionRequest,
+    saveRequestToWorkspace,
     createFolderInWorkspace,
     deleteRequestFromWorkspace,
-    renameCollectionNode,
-    duplicateCollectionRequest,
+    deleteFolderFromWorkspace,
+    renameNodeInWorkspace,
+    moveNodeInWorkspace,
+    duplicateRequestInWorkspace,
   } = useWorkspaceStore();
   const {
     loadFromCollectionRequest,
@@ -83,6 +101,7 @@ export function Sidebar() {
     history,
     inspectHistoryEntry,
     setDiffBaselineId,
+    setToastMessage,
   } = useRadomeStore();
   const { t } = useI18n();
 
@@ -94,16 +113,34 @@ export function Sidebar() {
   const [wsSwitcherOpen, setWsSwitcherOpen] = useState(false);
   const [wsBusy, setWsBusy] = useState(false);
   const [section, setSection] = useState<"collections" | "history">("collections");
-  const [creatingFolder, setCreatingFolder] = useState(false);
+  const [creatingFolderParent, setCreatingFolderParent] = useState<string | null>(null);
   const [newFolderName, setNewFolderName] = useState("");
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState("");
+  const [activeMenu, setActiveMenu] = useState<ActiveMenuState | null>(null);
+  const [draggingSourcePath, setDraggingSourcePath] = useState<string | null>(null);
+  const [dropTargetPath, setDropTargetPath] = useState<string | null>(null);
 
-  const filteredTree = filterTree(tree, sidebarFilter);
+  const filteredTree = useMemo(() => filterTree(tree, sidebarFilter), [tree, sidebarFilter]);
+  const allFolderOptions = useMemo(() => flattenFolders(tree), [tree]);
 
   useEffect(() => {
     void refreshWorkspaces();
   }, [refreshWorkspaces]);
+
+  useEffect(() => {
+    if (!activeMenu) return;
+    const closeMenu = () => setActiveMenu(null);
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setActiveMenu(null);
+    };
+    window.addEventListener("click", closeMenu);
+    window.addEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("click", closeMenu);
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [activeMenu]);
 
   const toggleFolder = (id: string) => {
     setCollapsedFolders((prev) => {
@@ -150,11 +187,86 @@ export function Sidebar() {
     loadFromCollectionRequest(item);
   };
 
+  const handleCreateRequestInFolder = async (folder: CollectionFolderItem) => {
+    const folderRel = (folder.relativePath ?? folder.name).trim().replace(/^\/+|\/+$/g, "");
+    const cleanPrefix = folderRel.startsWith("collections/")
+      ? folderRel
+      : folderRel === "collections"
+        ? "collections"
+        : `collections/${folderRel}`;
+    const stamp = Date.now();
+    const relPath = `${cleanPrefix}/new_request_${stamp}.req.yaml`;
+    const reqName = t("sidebar.newRequestName");
+    setCollapsedFolders((prev) => {
+      const next = new Set(prev);
+      next.delete(folder.id);
+      return next;
+    });
+    try {
+      const saved = await saveRequestToWorkspace(relPath, {
+        name: reqName,
+        protocol: "http",
+        method: "GET",
+        url: "{{ env.BASE_URL }}/v1/resource",
+        headers: [["Accept", "application/json"]],
+      });
+      if (saved.kind === "request") {
+        openNewTab({
+          title: saved.name,
+          relativePath: saved.relativePath ?? relPath,
+          protocol: saved.protocol,
+          method: saved.method,
+          url: saved.url,
+        });
+        loadFromCollectionRequest(saved);
+      }
+    } catch {
+      const fallback: CollectionRequestItem = {
+        id: `req-new-${stamp}`,
+        kind: "request",
+        name: reqName,
+        protocol: "http",
+        method: "GET",
+        url: "{{ env.BASE_URL }}/v1/resource",
+        tags: ["draft"],
+        headers: [["Accept", "application/json"]],
+      };
+      addCollectionRequest(fallback, folderRel);
+      openNewTab({ title: fallback.name, method: fallback.method, url: fallback.url });
+      loadFromCollectionRequest(fallback);
+    }
+  };
+
   const handleCreateFolder = async () => {
     if (!newFolderName.trim()) return;
-    await createFolderInWorkspace(newFolderName.trim());
+    const parent = creatingFolderParent ?? "";
+    await createFolderInWorkspace(newFolderName.trim(), parent);
     setNewFolderName("");
-    setCreatingFolder(false);
+    setCreatingFolderParent(null);
+  };
+
+  const handleCommitRename = async (node: CollectionNode) => {
+    const nextName = renameDraft.trim();
+    setRenamingId(null);
+    if (!nextName || nextName === node.name) return;
+    try {
+      await renameNodeInWorkspace(node.id, node.relativePath, nextName);
+    } catch (err) {
+      setToastMessage(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleMoveNode = async (sourcePath: string | undefined, targetFolderPath: string) => {
+    if (!sourcePath) return;
+    if (sourcePath === targetFolderPath) return;
+    try {
+      await moveNodeInWorkspace(sourcePath, targetFolderPath);
+    } catch (err) {
+      setToastMessage(err instanceof Error ? err.message : String(err));
+    } finally {
+      setDraggingSourcePath(null);
+      setDropTargetPath(null);
+    }
   };
 
   const handleWorkspaceAction = async () => {
@@ -226,35 +338,229 @@ export function Sidebar() {
   const renderNode = (node: CollectionNode, depth = 0) => {
     if (node.kind === "folder") {
       const isCollapsed = collapsedFolders.has(node.id);
+      const folderRel = node.relativePath ?? node.name;
+      const isRenaming = renamingId === node.id;
+      const isDropOver = dropTargetPath === folderRel;
+      const menuOpen = activeMenu?.nodeId === node.id;
+      const creatingSubHere = creatingFolderParent === folderRel;
+
       return (
-        <div key={node.id}>
+        <div key={node.id} className="relative">
           <div
-            style={{ paddingLeft: `${8 + depth * 12}px` }}
-            className="group flex w-full items-center gap-1 rounded px-2 py-1 text-left text-xs font-medium text-slate-300 hover:bg-[#141E33]"
+            draggable={Boolean(node.relativePath)}
+            onDragStart={(e) => {
+              if (!node.relativePath) return;
+              e.stopPropagation();
+              e.dataTransfer.setData("text/plain", node.relativePath);
+              e.dataTransfer.effectAllowed = "move";
+              setDraggingSourcePath(node.relativePath);
+            }}
+            onDragEnd={() => {
+              setDraggingSourcePath(null);
+              setDropTargetPath(null);
+            }}
+            onDragOver={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              if (dropTargetPath !== folderRel) {
+                setDropTargetPath(folderRel);
+              }
+            }}
+            onDragLeave={(e) => {
+              e.stopPropagation();
+              if (dropTargetPath === folderRel) {
+                setDropTargetPath(null);
+              }
+            }}
+            onDrop={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              const src = e.dataTransfer.getData("text/plain") || draggingSourcePath || undefined;
+              void handleMoveNode(src, folderRel);
+            }}
+            onContextMenu={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              setActiveMenu({ nodeId: node.id, kind: "folder" });
+            }}
+            data-testid={`folder-row-${node.id}`}
+            className={`group flex w-full items-center gap-1 rounded px-1.5 py-1 text-left text-xs font-medium text-slate-200 transition-colors ${
+              isDropOver
+                ? "bg-[#141E33] ring-1 ring-[#22D3EE]"
+                : "hover:bg-[#141E33]"
+            }`}
           >
-            <button
-              type="button"
-              onClick={() => toggleFolder(node.id)}
-              className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
-            >
-              <span className="text-[12px] text-slate-500">{isCollapsed ? "▸" : "▾"}</span>
-              <span className="truncate">{node.name}</span>
-              <span className="ml-auto text-[12px] text-slate-500">{node.children.length}</span>
-            </button>
-            <button
-              type="button"
-              title={t("sidebar.runFolderTitle", { name: node.name })}
-              onClick={() => {
-                setRunnerFolderPath(node.relativePath ?? node.name);
-                setRunnerDrawerOpen(true);
-              }}
-              className="hidden whitespace-nowrap rounded bg-[#141E33] px-1.5 py-0.5 text-[12px] text-slate-200 hover:text-[#22D3EE] group-hover:inline-block"
-            >
-              {t("common.run")}
-            </button>
+            {isRenaming ? (
+              <input
+                type="text"
+                aria-label={t("sidebar.renameAria")}
+                value={renameDraft}
+                onChange={(e) => setRenameDraft(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") void handleCommitRename(node);
+                  else if (e.key === "Escape") setRenamingId(null);
+                }}
+                onBlur={() => void handleCommitRename(node)}
+                className="min-w-0 flex-1 rounded border border-[#22D3EE] bg-[#0B1120] px-1.5 py-0.5 text-xs text-slate-100"
+              />
+            ) : (
+              <button
+                type="button"
+                onClick={() => toggleFolder(node.id)}
+                className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
+              >
+                <span className="w-3 shrink-0 text-[11px] text-slate-500">
+                  {isCollapsed ? "▸" : "▾"}
+                </span>
+                <span className="truncate">{node.name}</span>
+                <span className="ml-auto shrink-0 font-mono text-[11px] text-slate-500">
+                  {node.children.length}
+                </span>
+              </button>
+            )}
+
+            {!isRenaming && (
+              <div className="flex shrink-0 items-center gap-0.5">
+                <button
+                  type="button"
+                  data-testid={`folder-add-request-${node.id}`}
+                  aria-label={t("sidebar.addRequestInFolder", { name: node.name })}
+                  title={t("sidebar.addRequestInFolder", { name: node.name })}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    void handleCreateRequestInFolder(node);
+                  }}
+                  className="rounded px-1.5 py-0.5 font-mono text-xs text-slate-400 hover:bg-[#1F2B42] hover:text-[#22D3EE]"
+                >
+                  +
+                </button>
+                <button
+                  type="button"
+                  data-testid={`folder-menu-${node.id}`}
+                  aria-label={t("sidebar.nodeMenuAria", { name: node.name })}
+                  title={t("sidebar.nodeMenuAria", { name: node.name })}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setActiveMenu(menuOpen ? null : { nodeId: node.id, kind: "folder" });
+                  }}
+                  className="rounded px-1 py-0.5 text-xs text-slate-400 hover:bg-[#1F2B42] hover:text-slate-100"
+                >
+                  ⋯
+                </button>
+              </div>
+            )}
           </div>
+
+          {menuOpen && (
+            <div
+              role="menu"
+              data-testid={`node-context-menu-${node.id}`}
+              onClick={(e) => e.stopPropagation()}
+              className="radome-surface-elevated absolute right-1 top-7 z-30 w-48 rounded border border-[#1F2B42] bg-[#141E33] py-1 text-xs shadow-lg"
+            >
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  setActiveMenu(null);
+                  void handleCreateRequestInFolder(node);
+                }}
+                className="block w-full px-3 py-1.5 text-left text-slate-200 hover:bg-[#1F2B42]"
+              >
+                {t("sidebar.newRequestMenu")}
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  setActiveMenu(null);
+                  setCollapsedFolders((prev) => {
+                    const next = new Set(prev);
+                    next.delete(node.id);
+                    return next;
+                  });
+                  setCreatingFolderParent(folderRel);
+                  setNewFolderName("");
+                }}
+                className="block w-full px-3 py-1.5 text-left text-slate-200 hover:bg-[#1F2B42]"
+              >
+                {t("sidebar.newSubfolderMenu")}
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  setActiveMenu(null);
+                  setFolderSettingsTarget(node);
+                }}
+                className="block w-full px-3 py-1.5 text-left text-slate-200 hover:bg-[#1F2B42]"
+              >
+                {t("sidebar.folderSettings")}
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  setActiveMenu(null);
+                  setRunnerFolderPath(folderRel);
+                  setRunnerDrawerOpen(true);
+                }}
+                className="block w-full px-3 py-1.5 text-left text-slate-200 hover:bg-[#1F2B42]"
+              >
+                {t("sidebar.runFolderTitle", { name: node.name })}
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  setActiveMenu(null);
+                  setRenamingId(node.id);
+                  setRenameDraft(node.name);
+                }}
+                className="block w-full px-3 py-1.5 text-left text-slate-200 hover:bg-[#1F2B42]"
+              >
+                {t("sidebar.rename")}
+              </button>
+              <div className="my-1 border-t border-[#1F2B42]" />
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  setActiveMenu(null);
+                  void deleteFolderFromWorkspace(node.id, node.relativePath);
+                }}
+                className="block w-full px-3 py-1.5 text-left text-rose-300 hover:bg-rose-950/60"
+              >
+                {t("common.delete")}
+              </button>
+            </div>
+          )}
+
           {!isCollapsed && (
-            <div className="space-y-0.5">
+            <div className="ml-2.5 space-y-0.5 border-l border-[#1F2B42] pl-2">
+              {creatingSubHere && (
+                <div className="my-1 flex items-center gap-1">
+                  <input
+                    type="text"
+                    aria-label={t("sidebar.folderNameAria")}
+                    value={newFolderName}
+                    onChange={(e) => setNewFolderName(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") void handleCreateFolder();
+                      if (e.key === "Escape") setCreatingFolderParent(null);
+                    }}
+                    placeholder={t("sidebar.folderNamePlaceholder")}
+                    className="radome-input min-w-0 flex-1 rounded border border-[#22D3EE] bg-[#0B1120] px-2 py-0.5 text-xs"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => void handleCreateFolder()}
+                    className="shrink-0 rounded bg-[#22D3EE] px-2 py-0.5 text-[11px] font-semibold text-[#0B1120]"
+                  >
+                    {t("common.add")}
+                  </button>
+                </div>
+              )}
               {node.children.map((child) => renderNode(child, depth + 1))}
             </div>
           )}
@@ -264,11 +570,30 @@ export function Sidebar() {
 
     const badge = node.protocol === "http" ? node.method : node.protocol.toUpperCase();
     const isRenaming = renamingId === node.id;
+    const menuOpen = activeMenu?.nodeId === node.id;
+
     return (
       <div
         key={node.id}
-        style={{ paddingLeft: `${10 + depth * 12}px` }}
-        className="group flex w-full items-center gap-1 rounded px-1.5 py-1 text-xs text-slate-300 hover:bg-[#141E33] hover:text-white"
+        draggable={Boolean(node.relativePath)}
+        onDragStart={(e) => {
+          if (!node.relativePath) return;
+          e.stopPropagation();
+          e.dataTransfer.setData("text/plain", node.relativePath);
+          e.dataTransfer.effectAllowed = "move";
+          setDraggingSourcePath(node.relativePath);
+        }}
+        onDragEnd={() => {
+          setDraggingSourcePath(null);
+          setDropTargetPath(null);
+        }}
+        onContextMenu={(e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          setActiveMenu({ nodeId: node.id, kind: "request" });
+        }}
+        data-testid={`request-row-${node.id}`}
+        className="group relative flex w-full items-center gap-1 rounded px-1.5 py-1 text-xs text-slate-300 hover:bg-[#141E33] hover:text-white"
       >
         {isRenaming ? (
           <input
@@ -277,27 +602,20 @@ export function Sidebar() {
             value={renameDraft}
             onChange={(e) => setRenameDraft(e.target.value)}
             onKeyDown={(e) => {
-              if (e.key === "Enter") {
-                renameCollectionNode(node.id, renameDraft);
-                setRenamingId(null);
-              } else if (e.key === "Escape") {
-                setRenamingId(null);
-              }
+              if (e.key === "Enter") void handleCommitRename(node);
+              else if (e.key === "Escape") setRenamingId(null);
             }}
-            onBlur={() => {
-              renameCollectionNode(node.id, renameDraft);
-              setRenamingId(null);
-            }}
+            onBlur={() => void handleCommitRename(node)}
             className="min-w-0 flex-1 rounded border border-[#22D3EE] bg-[#0B1120] px-1.5 py-0.5 text-xs text-slate-100"
           />
         ) : (
           <button
             type="button"
             onClick={() => handleSelectRequest(node)}
-            className="flex min-w-0 flex-1 items-center gap-2 text-left"
+            className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
           >
             <span
-              className={`w-10 shrink-0 font-mono text-[12px] font-semibold ${protocolBadgeClass(
+              className={`w-10 shrink-0 font-mono text-[11px] font-semibold ${protocolBadgeClass(
                 node.protocol,
                 node.method,
               )}`}
@@ -307,45 +625,120 @@ export function Sidebar() {
             <span className="min-w-0 flex-1 truncate">{node.name}</span>
           </button>
         )}
+
         {!isRenaming && (
-          <div className="hidden shrink-0 items-center gap-0.5 group-hover:flex">
+          <button
+            type="button"
+            data-testid={`request-menu-${node.id}`}
+            aria-label={t("sidebar.nodeMenuAria", { name: node.name })}
+            title={t("sidebar.nodeMenuAria", { name: node.name })}
+            onClick={(e) => {
+              e.stopPropagation();
+              setActiveMenu(menuOpen ? null : { nodeId: node.id, kind: "request" });
+            }}
+            className="shrink-0 rounded px-1 py-0.5 text-xs text-slate-400 opacity-0 hover:bg-[#1F2B42] hover:text-slate-100 group-hover:opacity-100 focus:opacity-100"
+          >
+            ⋯
+          </button>
+        )}
+
+        {menuOpen && (
+          <div
+            role="menu"
+            data-testid={`node-context-menu-${node.id}`}
+            onClick={(e) => e.stopPropagation()}
+            className="radome-surface-elevated absolute right-1 top-7 z-30 w-48 rounded border border-[#1F2B42] bg-[#141E33] py-1 text-xs shadow-lg"
+          >
             <button
               type="button"
-              title={t("sidebar.openInTab")}
-              onClick={() => handleOpenInTab(node)}
-              className="rounded px-1 text-[12px] text-slate-300 hover:bg-[#1F2B42]"
-            >
-              ↗
-            </button>
-            <button
-              type="button"
-              title={t("sidebar.rename")}
+              role="menuitem"
               onClick={() => {
+                setActiveMenu(null);
+                handleOpenInTab(node);
+              }}
+              className="block w-full px-3 py-1.5 text-left text-slate-200 hover:bg-[#1F2B42]"
+            >
+              {t("sidebar.openInTab")}
+            </button>
+            {node.relativePath && (
+              <>
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() =>
+                    setActiveMenu({
+                      nodeId: node.id,
+                      kind: "request",
+                      showMovePicker: !activeMenu?.showMovePicker,
+                    })
+                  }
+                  className="block w-full px-3 py-1.5 text-left text-slate-200 hover:bg-[#1F2B42]"
+                >
+                  {t("sidebar.moveToFolder")}
+                </button>
+                {activeMenu?.showMovePicker && (
+                  <div className="mx-2 mb-1 max-h-32 space-y-0.5 overflow-auto rounded border border-[#1F2B42] bg-[#0B1120] p-1">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setActiveMenu(null);
+                        void handleMoveNode(node.relativePath, "");
+                      }}
+                      className="block w-full truncate rounded px-2 py-1 text-left text-[12px] text-slate-300 hover:bg-[#141E33]"
+                    >
+                      {t("sidebar.moveToRoot")}
+                    </button>
+                    {allFolderOptions.map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => {
+                          setActiveMenu(null);
+                          void handleMoveNode(node.relativePath, opt.relativePath);
+                        }}
+                        className="block w-full truncate rounded px-2 py-1 text-left text-[12px] text-slate-300 hover:bg-[#141E33]"
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </>
+            )}
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                setActiveMenu(null);
                 setRenamingId(node.id);
                 setRenameDraft(node.name);
               }}
-              className="rounded px-1 text-[12px] text-slate-400 hover:bg-[#1F2B42] hover:text-slate-100"
+              className="block w-full px-3 py-1.5 text-left text-slate-200 hover:bg-[#1F2B42]"
             >
-              ✎
+              {t("sidebar.rename")}
             </button>
             <button
               type="button"
-              title={t("sidebar.duplicate")}
+              role="menuitem"
               onClick={() => {
-                const dup = duplicateCollectionRequest(node);
-                handleOpenInTab(dup);
+                setActiveMenu(null);
+                void duplicateRequestInWorkspace(node).then((dup) => handleOpenInTab(dup));
               }}
-              className="rounded px-1 text-[12px] text-slate-400 hover:bg-[#1F2B42] hover:text-slate-100"
+              className="block w-full px-3 py-1.5 text-left text-slate-200 hover:bg-[#1F2B42]"
             >
-              ⧉
+              {t("sidebar.duplicate")}
             </button>
+            <div className="my-1 border-t border-[#1F2B42]" />
             <button
               type="button"
-              title={t("common.delete")}
-              onClick={() => void deleteRequestFromWorkspace(node.id, node.relativePath)}
-              className="rounded px-1 text-[12px] text-rose-400 hover:bg-rose-950/60"
+              role="menuitem"
+              onClick={() => {
+                setActiveMenu(null);
+                void deleteRequestFromWorkspace(node.id, node.relativePath);
+              }}
+              className="block w-full px-3 py-1.5 text-left text-rose-300 hover:bg-rose-950/60"
             >
-              ×
+              {t("common.delete")}
             </button>
           </div>
         )}
@@ -461,6 +854,17 @@ export function Sidebar() {
               </div>
             )}
             <div className="flex flex-col gap-1 border-t border-[#1F2B42] pt-1.5">
+              <button
+                type="button"
+                data-testid="workspace-manage-btn"
+                onClick={() => {
+                  setWsSwitcherOpen(false);
+                  setWorkspaceManagerOpen(true);
+                }}
+                className="w-full whitespace-nowrap rounded border border-[#1F2B42] bg-[#0B1120] px-1.5 py-0.5 text-[12px] text-[#22D3EE] hover:bg-[#1F2B42]"
+              >
+                {t("sidebar.workspaceManage")}
+              </button>
               <button
                 type="button"
                 data-testid="workspace-open"
@@ -613,7 +1017,9 @@ export function Sidebar() {
               </button>
               <button
                 type="button"
-                onClick={() => setCreatingFolder((v) => !v)}
+                onClick={() =>
+                  setCreatingFolderParent((curr) => (curr === "" ? null : ""))
+                }
                 className="whitespace-nowrap rounded border border-dashed border-[#1F2B42] px-2 py-1 text-[13px] text-slate-400 hover:border-[#22D3EE]/60 hover:bg-[#141E33] hover:text-slate-200"
                 title={t("sidebar.createFolderTitle")}
               >
@@ -621,7 +1027,7 @@ export function Sidebar() {
               </button>
             </div>
 
-            {creatingFolder && (
+            {creatingFolderParent === "" && (
               <div className="mb-1 flex items-center gap-1">
                 <input
                   type="text"
@@ -630,7 +1036,7 @@ export function Sidebar() {
                   onChange={(e) => setNewFolderName(e.target.value)}
                   onKeyDown={(e) => {
                     if (e.key === "Enter") void handleCreateFolder();
-                    if (e.key === "Escape") setCreatingFolder(false);
+                    if (e.key === "Escape") setCreatingFolderParent(null);
                   }}
                   placeholder={t("sidebar.folderNamePlaceholder")}
                   className="radome-input min-w-0 flex-1 rounded border border-[#1F2B42] bg-[#0B1120] px-2 py-1 text-[13px]"
@@ -652,6 +1058,32 @@ export function Sidebar() {
             ) : (
               filteredTree.map((node) => renderNode(node))
             )}
+
+            {/* Root drag-and-drop dropzone */}
+            <div
+              data-testid="sidebar-root-dropzone"
+              onDragOver={(e) => {
+                e.preventDefault();
+                if (dropTargetPath !== "__root__") setDropTargetPath("__root__");
+              }}
+              onDragLeave={() => {
+                if (dropTargetPath === "__root__") setDropTargetPath(null);
+              }}
+              onDrop={(e) => {
+                e.preventDefault();
+                const src = e.dataTransfer.getData("text/plain") || draggingSourcePath || undefined;
+                void handleMoveNode(src, "");
+              }}
+              className={`mt-2 rounded border border-dashed px-2 py-1.5 text-center text-[11px] transition-colors ${
+                dropTargetPath === "__root__"
+                  ? "border-[#22D3EE] bg-[#141E33] text-[#22D3EE]"
+                  : draggingSourcePath
+                    ? "border-[#1F2B42] text-slate-400"
+                    : "border-transparent text-transparent"
+              }`}
+            >
+              {t("sidebar.rootDropHint")}
+            </div>
           </div>
         ) : history.length === 0 ? (
           <div className="px-2 py-4 text-center text-xs text-slate-500">

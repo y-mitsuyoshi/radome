@@ -1,5 +1,7 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { JsonTreeViewer } from "./JsonTreeViewer";
 import { VirtualizedResponseViewer } from "./VirtualizedResponseViewer";
+import { splitPayloadLines } from "../lib/payloadRange";
 import {
   buildPayloadProtocolUrl,
   classifyImageContentType,
@@ -8,36 +10,106 @@ import {
   evaluateJsonPath,
   evaluateXPath,
   formatHexDump,
+  formatHexDumpBytes,
+  formatShortcut,
   getPayloadTransferMode,
   getResponseContentType,
   shouldDownloadViaPayloadProtocol,
+  tryPrettyResponseBody,
 } from "../lib/responseUtils";
-import { fetchPayloadLines } from "../lib/tauri";
+import { fetchPayloadLines, readPayloadRawSlice } from "../lib/tauri";
 import { useI18n } from "../lib/useI18n";
 import { useRadomeStore } from "../store/useRadomeStore";
+import { useWorkspaceStore } from "../store/useWorkspaceStore";
+import type { SavedResponseExampleDto } from "../lib/types";
 
-type ResponseTab = "body" | "waterfall" | "headers" | "tests" | "diff";
-type BodyViewMode = "pretty" | "raw" | "hex" | "html" | "image";
+type ResponseTab = "body" | "waterfall" | "headers" | "tests" | "diff" | "examples";
+type BodyViewMode = "pretty" | "tree" | "raw" | "hex" | "html" | "image";
 type QueryMode = "jsonpath" | "xpath";
 
 export function ResponsePane() {
-  const { response, assertionResults, scriptReports, history, diffBaselineId, setDiffBaselineId } =
-    useRadomeStore();
+  const {
+    response,
+    assertionResults,
+    scriptReports,
+    history,
+    diffBaselineId,
+    setDiffBaselineId,
+    activeRelativePath,
+    examples,
+    setExamples,
+    setToastMessage,
+  } = useRadomeStore();
+  const { saveExampleToRequest, deleteExampleFromRequest, serveExamplesAsMock } =
+    useWorkspaceStore();
   const { t } = useI18n();
 
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
   const [resTab, setResTab] = useState<ResponseTab>("body");
   const [bodyView, setBodyView] = useState<BodyViewMode>("pretty");
   const [searchQuery, setSearchQuery] = useState("");
+  const [activeMatchIdx, setActiveMatchIdx] = useState(0);
   const [queryMode, setQueryMode] = useState<QueryMode>("jsonpath");
   const [pathExpr, setPathExpr] = useState("");
   const [headerFilter, setHeaderFilter] = useState("");
   const [imageZoom, setImageZoom] = useState<50 | 100 | 200>(100);
   const [imageNaturalSize, setImageNaturalSize] = useState<{ w: number; h: number } | null>(null);
   const [copiedBody, setCopiedBody] = useState(false);
+  const [rawHexState, setRawHexState] = useState<{
+    executionId: string;
+    bytes: Uint8Array;
+  } | null>(null);
+  const [saveExampleOpen, setSaveExampleOpen] = useState(false);
+  const [exampleNameDraft, setExampleNameDraft] = useState("");
+  const [selectedExampleId, setSelectedExampleId] = useState<string | null>(null);
+  const [mockServeMsg, setMockServeMsg] = useState<string | null>(null);
+
+  const cmdFShortcut = formatShortcut("F");
 
   useEffect(() => {
     setImageNaturalSize(null);
+    setRawHexState(null);
+    setActiveMatchIdx(0);
   }, [response?.executionId]);
+
+  useEffect(() => {
+    if (!response) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      const mod = event.metaKey || event.ctrlKey;
+      if (mod && event.key.toLowerCase() === "f") {
+        event.preventDefault();
+        setResTab("body");
+        if (bodyView !== "pretty" && bodyView !== "raw") {
+          setBodyView("pretty");
+        }
+        setTimeout(() => {
+          searchInputRef.current?.focus();
+          searchInputRef.current?.select();
+        }, 0);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [response, bodyView]);
+
+  // Fetch exact raw binary bytes for HEX view (P0-4: never UTF-8 lossy!)
+  useEffect(() => {
+    if (bodyView !== "hex" || !response) return;
+    if (rawHexState && rawHexState.executionId === response.executionId) return;
+    let cancelled = false;
+    void readPayloadRawSlice(response.executionId, 0, 65536)
+      .then((bytes) => {
+        if (!cancelled) {
+          setRawHexState({ executionId: response.executionId, bytes });
+        }
+      })
+      .catch(() => {
+        // Fallback to activeBodyText handled in hexDumpText memo
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [bodyView, response, rawHexState]);
 
   const [rangedPreviewSample, setRangedPreviewSample] = useState<{
     executionId: string;
@@ -52,6 +124,34 @@ export function ResponsePane() {
     }
     return "";
   }, [response, rangedPreviewSample]);
+
+  const contentType = response ? getResponseContentType(response.headers) : "";
+
+  const searchableLines = useMemo(() => {
+    if (!response || response.isSpilled || response.previewText === null) return [];
+    const text =
+      bodyView === "pretty"
+        ? tryPrettyResponseBody(response.previewText, contentType)
+        : response.previewText;
+    return splitPayloadLines(text);
+  }, [response, bodyView, contentType]);
+
+  const matchingLineIndices = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    if (!q || searchableLines.length === 0) return [];
+    const out: number[] = [];
+    for (let i = 0; i < searchableLines.length; i += 1) {
+      if ((searchableLines[i] ?? "").toLowerCase().includes(q)) {
+        out.push(i);
+      }
+    }
+    return out;
+  }, [searchQuery, searchableLines]);
+
+  const safeMatchIdx =
+    matchingLineIndices.length > 0 ? activeMatchIdx % matchingLineIndices.length : 0;
+  const activeMatchLine =
+    matchingLineIndices.length > 0 ? (matchingLineIndices[safeMatchIdx] ?? null) : null;
 
   const effectiveQueryMode: QueryMode = pathExpr.trim().startsWith("/") ? "xpath" : queryMode;
 
@@ -69,8 +169,11 @@ export function ResponsePane() {
 
   const hexDumpText = useMemo(() => {
     if (bodyView !== "hex") return "";
+    if (response && rawHexState && rawHexState.executionId === response.executionId) {
+      return formatHexDumpBytes(rawHexState.bytes, 65536);
+    }
     return formatHexDump(activeBodyText);
-  }, [bodyView, activeBodyText]);
+  }, [bodyView, response, rawHexState, activeBodyText]);
 
   const waterfallSegments = useMemo(
     () => (response ? computeWaterfallSegments(response.timing) : []),
@@ -113,6 +216,66 @@ export function ResponsePane() {
     }
   };
 
+  const handleSaveExample = async () => {
+    if (!response) return;
+    if (!activeRelativePath) {
+      setToastMessage(t("res.examples.saveNeedFile"));
+      return;
+    }
+    const name = exampleNameDraft.trim() || `${response.status} Response`;
+    try {
+      const updated = await saveExampleToRequest(activeRelativePath, {
+        name,
+        status: response.status,
+        headers: response.headers,
+        body: activeBodyText,
+        contentType: contentType || undefined,
+      });
+      if (updated.kind === "request" && updated.examples) {
+        setExamples(updated.examples);
+      } else {
+        const localEx: SavedResponseExampleDto = {
+          id: `ex-${Date.now()}`,
+          name,
+          status: response.status,
+          headers: response.headers,
+          body: activeBodyText,
+          contentType: contentType || undefined,
+          createdAt: new Date().toISOString(),
+        };
+        setExamples([...examples, localEx]);
+      }
+      setSaveExampleOpen(false);
+      setExampleNameDraft("");
+      setToastMessage(t("res.examples.savedToast", { name }));
+    } catch (err) {
+      setToastMessage(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleDeleteExample = async (exampleId: string) => {
+    if (!activeRelativePath) return;
+    try {
+      await deleteExampleFromRequest(activeRelativePath, exampleId);
+      setExamples(examples.filter((e) => e.id !== exampleId));
+      if (selectedExampleId === exampleId) {
+        setSelectedExampleId(null);
+      }
+    } catch (err) {
+      setToastMessage(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleServeExamplesInMock = async () => {
+    try {
+      const state = await serveExamplesAsMock();
+      setMockServeMsg(t("res.examples.mockServed", { addr: state.listenAddr }));
+      setTimeout(() => setMockServeMsg(null), 3000);
+    } catch (err) {
+      setToastMessage(err instanceof Error ? err.message : String(err));
+    }
+  };
+
   const transferMode = response ? getPayloadTransferMode(response) : "inline";
   const transferLabel =
     transferMode === "spilled"
@@ -121,7 +284,6 @@ export function ResponsePane() {
         ? t("res.transfer.range")
         : t("res.transfer.inline");
 
-  const contentType = response ? getResponseContentType(response.headers) : "";
   const imageKind = classifyImageContentType(contentType);
   const payloadProtoUrl = response ? buildPayloadProtocolUrl(response.executionId) : null;
 
@@ -182,16 +344,20 @@ export function ResponsePane() {
 
   const bodyViewLabels: Record<BodyViewMode, string> = {
     pretty: t("res.view.pretty"),
+    tree: t("res.view.tree"),
     raw: t("res.view.raw"),
     hex: t("res.view.hex"),
     html: t("res.view.html"),
     image: t("res.view.image"),
   };
 
+  const activeExample =
+    examples.find((e) => e.id === selectedExampleId) ?? examples[0] ?? null;
+
   return (
-    <section className="radome-surface-canvas flex min-h-0 flex-col bg-[#0B1120] p-3">
-      <div className="mb-2 flex flex-wrap items-center justify-between gap-2 border-b border-[#1F2B42] pb-2 text-xs">
-        <div className="flex flex-wrap items-center gap-1">
+    <section className="radome-surface-canvas flex min-h-0 min-w-0 flex-col overflow-hidden bg-[#0B1120] p-3">
+      <div className="mb-2 flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[#1F2B42] pb-2 text-xs">
+        <div className="flex min-w-0 flex-nowrap items-center gap-1 overflow-x-auto">
           {(
             [
               ["body", t("res.tab.body")],
@@ -202,6 +368,7 @@ export function ResponsePane() {
                 t("res.tab.tests", { passed: passedAssertions, total: assertionResults.length }),
               ],
               ["diff", t("res.tab.diff")],
+              ["examples", t("res.tab.examples", { count: examples.length })],
             ] as Array<[ResponseTab, string]>
           ).map(([id, label]) => (
             <button
@@ -209,7 +376,7 @@ export function ResponsePane() {
               type="button"
               aria-pressed={resTab === id}
               onClick={() => setResTab(id)}
-              className={`whitespace-nowrap rounded px-2.5 py-1 font-medium transition-colors ${
+              className={`shrink-0 whitespace-nowrap rounded px-2.5 py-1 font-medium transition-colors ${
                 resTab === id
                   ? "border-b-2 border-[#22D3EE] bg-[#141E33] text-white"
                   : "text-slate-400 hover:bg-[#0F1626] hover:text-slate-200"
@@ -221,7 +388,7 @@ export function ResponsePane() {
         </div>
 
         {response && (
-          <div className="flex flex-wrap items-center gap-2 font-mono text-[13px] text-slate-400">
+          <div className="flex flex-wrap items-center gap-2 font-mono text-[12px] text-slate-400">
             <span
               className={`rounded px-1.5 py-0.5 font-semibold ${
                 response.status < 300
@@ -246,45 +413,281 @@ export function ResponsePane() {
         )}
       </div>
 
-      <div className="flex min-h-0 flex-1 flex-col">
-        {!response ? (
+      <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+        {resTab === "examples" ? (
+          <div
+            data-testid="response-examples-panel"
+            className="flex min-h-0 flex-1 flex-col gap-2 overflow-hidden text-xs"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                {response && (
+                  <button
+                    type="button"
+                    data-testid="examples-tab-save-btn"
+                    onClick={() => {
+                      setExampleNameDraft(`${response.status} OK`);
+                      setSaveExampleOpen((v) => !v);
+                    }}
+                    className="rounded border border-[#1F2B42] bg-[#141E33] px-2.5 py-1 text-slate-200 hover:border-[#22D3EE]"
+                  >
+                    + {t("res.examples.saveBtn")}
+                  </button>
+                )}
+                {mockServeMsg && (
+                  <span className="font-mono text-[12px] text-emerald-300">{mockServeMsg}</span>
+                )}
+              </div>
+              <button
+                type="button"
+                data-testid="serve-examples-mock-btn"
+                onClick={() => void handleServeExamplesInMock()}
+                className="rounded bg-[#22D3EE] px-2.5 py-1 font-semibold text-[#0B1120] hover:bg-cyan-300"
+              >
+                {t("res.examples.serveMock")}
+              </button>
+            </div>
+
+            {saveExampleOpen && response && (
+              <div className="flex items-center gap-1.5 rounded border border-[#1F2B42] bg-[#0F1626] p-2">
+                <input
+                  type="text"
+                  aria-label={t("res.examples.namePlaceholder")}
+                  value={exampleNameDraft}
+                  onChange={(e) => setExampleNameDraft(e.target.value)}
+                  placeholder={t("res.examples.namePlaceholder")}
+                  className="radome-input min-w-0 flex-1 rounded border border-[#1F2B42] bg-[#0B1120] px-2 py-1 text-xs"
+                />
+                <button
+                  type="button"
+                  data-testid="confirm-save-example-btn"
+                  onClick={() => void handleSaveExample()}
+                  className="rounded bg-[#22D3EE] px-2.5 py-1 font-semibold text-[#0B1120]"
+                >
+                  {t("common.save")}
+                </button>
+              </div>
+            )}
+
+            {examples.length === 0 ? (
+              <div className="flex flex-1 items-center justify-center text-slate-500">
+                {t("res.examples.empty")}
+              </div>
+            ) : (
+              <div className="grid min-h-0 flex-1 grid-cols-1 gap-2 sm:grid-cols-3">
+                <div className="space-y-1 overflow-auto rounded border border-[#1F2B42] bg-[#0F1626] p-2">
+                  {examples.map((ex) => (
+                    <div
+                      key={ex.id}
+                      className={`flex items-center justify-between gap-1 rounded border px-2 py-1.5 ${
+                        activeExample?.id === ex.id
+                          ? "border-[#22D3EE] bg-[#141E33]"
+                          : "border-[#1F2B42] bg-[#0B1120]/50 hover:bg-[#141E33]"
+                      }`}
+                    >
+                      <button
+                        type="button"
+                        onClick={() => setSelectedExampleId(ex.id)}
+                        className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
+                      >
+                        <span className="font-mono text-[11px] font-semibold text-emerald-400">
+                          {ex.status}
+                        </span>
+                        <span className="truncate text-slate-200">{ex.name}</span>
+                      </button>
+                      <button
+                        type="button"
+                        aria-label={t("common.delete")}
+                        onClick={() => void handleDeleteExample(ex.id)}
+                        className="rounded px-1 text-rose-400 hover:bg-rose-950/60"
+                      >
+                        ×
+                      </button>
+                    </div>
+                  ))}
+                </div>
+                <div className="flex min-h-0 flex-col rounded border border-[#1F2B42] bg-[#0F1626] p-2.5 font-mono text-[12px] sm:col-span-2">
+                  {activeExample && (
+                    <>
+                      <div className="mb-1.5 flex items-center justify-between border-b border-[#1F2B42] pb-1 text-slate-300">
+                        <span>
+                          {activeExample.name} ({activeExample.status})
+                        </span>
+                        <span className="text-slate-500">{activeExample.contentType ?? ""}</span>
+                      </div>
+                      <pre className="min-h-0 flex-1 overflow-auto whitespace-pre-wrap break-all text-slate-200">
+                        {activeExample.body}
+                      </pre>
+                    </>
+                  )}
+                </div>
+              </div>
+            )}
+          </div>
+        ) : !response ? (
           <div className="flex h-full items-center justify-center text-xs text-slate-500">
             {t("res.empty")}
           </div>
         ) : resTab === "body" ? (
-          <div className="flex min-h-0 flex-1 flex-col gap-2">
-            <div className="flex flex-wrap items-center gap-1.5 text-xs">
-              <div className="flex items-center gap-1">
-                {(["pretty", "raw", "hex", "html", "image"] as BodyViewMode[]).map((mode) => (
-                  <button
-                    key={mode}
-                    type="button"
-                    aria-pressed={bodyView === mode}
-                    onClick={() => setBodyView(mode)}
-                    className={`whitespace-nowrap rounded px-2 py-0.5 ${
-                      bodyView === mode
-                        ? "border-b-2 border-[#22D3EE] bg-[#141E33] text-white"
-                        : "bg-[#0F1626] text-slate-400 hover:text-slate-200"
-                    }`}
-                  >
-                    {bodyViewLabels[mode]}
-                  </button>
-                ))}
+          <div className="flex min-h-0 flex-1 flex-col gap-1.5 overflow-hidden">
+            {/* Row 1: View modes + Copy/Download/Save Example */}
+            <div className="flex shrink-0 flex-wrap items-center justify-between gap-1.5 text-xs">
+              <div className="flex flex-nowrap items-center gap-1 overflow-x-auto">
+                {(["pretty", "tree", "raw", "hex", "html", "image"] as BodyViewMode[]).map(
+                  (mode) => (
+                    <button
+                      key={mode}
+                      type="button"
+                      aria-pressed={bodyView === mode}
+                      onClick={() => setBodyView(mode)}
+                      className={`shrink-0 whitespace-nowrap rounded px-2 py-0.5 ${
+                        bodyView === mode
+                          ? "border-b-2 border-[#22D3EE] bg-[#141E33] text-white"
+                          : "bg-[#0F1626] text-slate-400 hover:text-slate-200"
+                      }`}
+                    >
+                      {bodyViewLabels[mode]}
+                    </button>
+                  ),
+                )}
               </div>
-              <input
-                type="text"
-                aria-label={t("res.searchAria")}
-                value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder={t("res.searchPlaceholder")}
-                className="radome-input w-28 rounded border border-[#1F2B42] bg-[#0F1626] px-2 py-0.5 text-xs text-slate-100 placeholder:text-slate-500"
-              />
-              <div className="flex min-w-0 flex-1 items-center gap-1">
+              <div className="flex shrink-0 items-center gap-1">
+                <button
+                  type="button"
+                  disabled={!activeBodyText}
+                  onClick={() => void handleCopyBody()}
+                  className="shrink-0 whitespace-nowrap rounded border border-[#1F2B42] bg-[#141E33] px-2 py-0.5 text-[12px] text-slate-200 hover:bg-[#1B2840] disabled:opacity-40"
+                >
+                  {copiedBody ? t("common.copied") : t("res.copyBody")}
+                </button>
+                <button
+                  type="button"
+                  onClick={handleDownloadInline}
+                  className="shrink-0 whitespace-nowrap rounded border border-[#1F2B42] bg-[#141E33] px-2 py-0.5 text-[12px] text-slate-200 hover:bg-[#1B2840]"
+                >
+                  {t("common.download")}
+                </button>
+                <button
+                  type="button"
+                  data-testid="save-response-example-btn"
+                  onClick={() => {
+                    setExampleNameDraft(`${response.status} OK`);
+                    setSaveExampleOpen((v) => !v);
+                  }}
+                  className="shrink-0 whitespace-nowrap rounded border border-[#1F2B42] bg-[#141E33] px-2 py-0.5 text-[12px] text-[#22D3EE] hover:border-[#22D3EE]/60"
+                >
+                  {t("res.examples.saveBtn")}
+                </button>
+                {response.previewText === null && (bodyView === "hex" || bodyView === "html") && (
+                  <button
+                    type="button"
+                    onClick={() => void handleLoadPreviewSample()}
+                    className="shrink-0 whitespace-nowrap rounded border border-[#1F2B42] px-2 py-0.5 text-[12px] text-slate-200 hover:bg-[#141E33]"
+                  >
+                    {t("res.loadPreview")}
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {saveExampleOpen && (
+              <div className="flex shrink-0 items-center gap-1.5 rounded border border-[#1F2B42] bg-[#0F1626] p-1.5 text-xs">
+                <input
+                  type="text"
+                  aria-label={t("res.examples.namePlaceholder")}
+                  value={exampleNameDraft}
+                  onChange={(e) => setExampleNameDraft(e.target.value)}
+                  placeholder={t("res.examples.namePlaceholder")}
+                  className="radome-input min-w-0 flex-1 rounded border border-[#1F2B42] bg-[#0B1120] px-2 py-0.5 text-xs"
+                />
+                <button
+                  type="button"
+                  data-testid="confirm-save-example-btn"
+                  onClick={() => void handleSaveExample()}
+                  className="rounded bg-[#22D3EE] px-2.5 py-0.5 font-semibold text-[#0B1120]"
+                >
+                  {t("common.save")}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSaveExampleOpen(false)}
+                  className="rounded px-1.5 py-0.5 text-slate-400 hover:text-slate-200"
+                >
+                  ×
+                </button>
+              </div>
+            )}
+
+            {/* Row 2: Search (Ctrl/Cmd+F + match count) + JSONPath/XPath filter (never clips!) */}
+            <div className="flex shrink-0 flex-wrap items-center gap-1.5 text-xs">
+              <div className="flex items-center gap-1">
+                <input
+                  ref={searchInputRef}
+                  type="text"
+                  aria-label={t("res.searchAria")}
+                  value={searchQuery}
+                  onChange={(e) => {
+                    setSearchQuery(e.target.value);
+                    setActiveMatchIdx(0);
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" && matchingLineIndices.length > 0) {
+                      e.preventDefault();
+                      setActiveMatchIdx((idx) =>
+                        e.shiftKey
+                          ? (idx - 1 + matchingLineIndices.length) % matchingLineIndices.length
+                          : (idx + 1) % matchingLineIndices.length,
+                      );
+                    }
+                  }}
+                  placeholder={t("res.searchPlaceholder", { shortcut: cmdFShortcut })}
+                  className="radome-input w-36 rounded border border-[#1F2B42] bg-[#0F1626] px-2 py-0.5 text-xs text-slate-100 placeholder:text-slate-500"
+                />
+                {searchQuery.trim() && (
+                  <div
+                    data-testid="response-search-controls"
+                    className="flex items-center gap-0.5 font-mono text-[11px] text-slate-300"
+                  >
+                    <span className="px-1">
+                      {matchingLineIndices.length > 0
+                        ? `${safeMatchIdx + 1} / ${matchingLineIndices.length}`
+                        : "0 / 0"}
+                    </span>
+                    <button
+                      type="button"
+                      aria-label={t("res.searchPrev")}
+                      disabled={matchingLineIndices.length === 0}
+                      onClick={() =>
+                        setActiveMatchIdx(
+                          (idx) =>
+                            (idx - 1 + matchingLineIndices.length) % matchingLineIndices.length,
+                        )
+                      }
+                      className="rounded border border-[#1F2B42] bg-[#141E33] px-1 py-0.2 hover:text-[#22D3EE] disabled:opacity-40"
+                    >
+                      ↑
+                    </button>
+                    <button
+                      type="button"
+                      aria-label={t("res.searchNext")}
+                      disabled={matchingLineIndices.length === 0}
+                      onClick={() =>
+                        setActiveMatchIdx((idx) => (idx + 1) % matchingLineIndices.length)
+                      }
+                      className="rounded border border-[#1F2B42] bg-[#141E33] px-1 py-0.2 hover:text-[#22D3EE] disabled:opacity-40"
+                    >
+                      ↓
+                    </button>
+                  </div>
+                )}
+              </div>
+
+              <div className="flex min-w-48 flex-1 items-center gap-1">
                 <select
                   aria-label={t("res.queryModeAria")}
                   value={effectiveQueryMode}
                   onChange={(e) => setQueryMode(e.target.value as QueryMode)}
-                  className="radome-input shrink-0 rounded border border-[#1F2B42] bg-[#141E33] px-1.5 py-0.5 font-mono text-[13px] text-slate-200"
+                  className="radome-input shrink-0 rounded border border-[#1F2B42] bg-[#141E33] px-1.5 py-0.5 font-mono text-[12px] text-slate-200"
                 >
                   <option value="jsonpath">JSONPath</option>
                   <option value="xpath">XPath</option>
@@ -302,36 +705,12 @@ export function ResponsePane() {
                   className="radome-input min-w-0 flex-1 rounded border border-[#1F2B42] bg-[#0F1626] px-2 py-0.5 font-mono text-xs text-slate-100 placeholder:text-slate-500"
                 />
               </div>
-              <button
-                type="button"
-                disabled={!activeBodyText}
-                onClick={() => void handleCopyBody()}
-                className="shrink-0 whitespace-nowrap rounded border border-[#1F2B42] bg-[#141E33] px-2 py-0.5 text-[13px] text-slate-200 hover:bg-[#1B2840] disabled:opacity-40"
-              >
-                {copiedBody ? t("common.copied") : t("res.copyBody")}
-              </button>
-              <button
-                type="button"
-                onClick={handleDownloadInline}
-                className="shrink-0 whitespace-nowrap rounded border border-[#1F2B42] bg-[#141E33] px-2 py-0.5 text-[13px] text-slate-200 hover:bg-[#1B2840]"
-              >
-                {t("common.download")}
-              </button>
-              {response.previewText === null && (bodyView === "hex" || bodyView === "html") && (
-                <button
-                  type="button"
-                  onClick={() => void handleLoadPreviewSample()}
-                  className="shrink-0 whitespace-nowrap rounded border border-[#1F2B42] px-2 py-0.5 text-[13px] text-slate-200 hover:bg-[#141E33]"
-                >
-                  {t("res.loadPreview")}
-                </button>
-              )}
             </div>
 
             {filterResult && (
               <div
                 data-testid="response-path-result"
-                className="rounded border border-[#1F2B42] bg-[#0F1626] p-2 font-mono text-[13px]"
+                className="shrink-0 rounded border border-[#1F2B42] bg-[#0F1626] p-2 font-mono text-[13px]"
               >
                 {filterResult.ok ? (
                   <div>
@@ -356,16 +735,26 @@ export function ResponsePane() {
               </div>
             )}
 
-            <div className="min-h-0 flex-1">
+            <div className="min-h-0 flex-1 overflow-hidden">
               {bodyView === "pretty" || bodyView === "raw" ? (
                 <VirtualizedResponseViewer
                   key={response.executionId}
                   summary={response}
                   searchQuery={searchQuery}
                   prettyPrint={bodyView === "pretty"}
+                  activeMatchLine={activeMatchLine}
+                />
+              ) : bodyView === "tree" ? (
+                <JsonTreeViewer
+                  key={response.executionId}
+                  jsonText={activeBodyText}
+                  onSelectJsonPath={(p) => setPathExpr(p)}
                 />
               ) : bodyView === "hex" ? (
-                <pre className="h-full overflow-auto rounded border border-[#1F2B42] bg-[#0F1626] p-2.5 font-mono text-[13px] leading-5 text-slate-200">
+                <pre
+                  data-testid="response-hex-dump"
+                  className="h-full overflow-auto whitespace-pre rounded border border-[#1F2B42] bg-[#0F1626] p-2.5 font-mono text-[12px] leading-5 text-slate-200"
+                >
                   {hexDumpText}
                 </pre>
               ) : bodyView === "html" ? (
@@ -410,13 +799,6 @@ export function ResponsePane() {
                               {z}%
                             </button>
                           ))}
-                          <a
-                            href={payloadProtoUrl}
-                            download={downloadFilename}
-                            className="ml-1 rounded border border-[#1F2B42] bg-[#141E33] px-2 py-0.5 text-slate-200 hover:bg-[#1B2840]"
-                          >
-                            {t("common.download")}
-                          </a>
                         </div>
                       </div>
                       <div className="flex min-h-0 flex-1 items-center justify-center overflow-auto rounded bg-[#0B1120] p-4">
@@ -509,7 +891,7 @@ export function ResponsePane() {
           </div>
         ) : resTab === "waterfall" ? (
           <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-auto rounded border border-[#1F2B42] bg-[#0F1626] p-3 text-xs">
-            <div className="flex items-center justify-between font-mono text-[13px] text-slate-400">
+            <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-[13px] text-slate-400">
               <span>{t("res.waterfall.total", { ms: response.timing.total_ms.toFixed(1) })}</span>
               <span>{t("res.waterfall.ttfb", { ms: response.timing.ttfb_ms.toFixed(1) })}</span>
               <span>{t("res.waterfall.redirects", { count: response.timing.redirects_followed })}</span>
@@ -533,10 +915,14 @@ export function ResponsePane() {
                 </div>
               ))}
             </div>
-            <div className="mt-2 rounded border border-[#1F2B42] bg-[#0B1120] p-2 font-mono text-[13px] text-slate-400">
-              <div>{t("res.waterfall.finalUrl", { url: response.finalUrl })}</div>
-              <div>SHA-256: {response.sha256Hex}</div>
-              <div>
+            <div className="mt-2 space-y-1 rounded border border-[#1F2B42] bg-[#0B1120] p-2 font-mono text-[13px] text-slate-400">
+              <div className="break-all">
+                {t("res.waterfall.finalUrl", { url: response.finalUrl })}
+              </div>
+              <div data-testid="waterfall-sha256" className="break-all">
+                SHA-256: {response.sha256Hex}
+              </div>
+              <div className="break-all">
                 TLS: {response.timing.tls_version ?? "rustls (native roots)"}{" "}
                 {response.timing.cert_subject ? `| Cert: ${response.timing.cert_subject}` : ""}
               </div>
@@ -629,7 +1015,7 @@ export function ResponsePane() {
                 aria-label={t("res.diff.baselineAria")}
                 value={baselineEntry?.executionId ?? ""}
                 onChange={(e) => setDiffBaselineId(e.target.value || null)}
-                className="radome-input min-w-0 flex-1 rounded border border-[#1F2B42] bg-[#0F1626] px-2 py-1 font-mono text-xs"
+                className="radome-input min-w-44 flex-1 rounded border border-[#1F2B42] bg-[#0F1626] px-2 py-1 font-mono text-xs"
               >
                 {history.map((h) => (
                   <option key={h.executionId} value={h.executionId}>

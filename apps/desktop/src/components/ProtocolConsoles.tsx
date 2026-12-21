@@ -28,10 +28,14 @@ import type {
 } from "../lib/types";
 
 export function GraphQlConsole() {
-  const { url, setUrl, setResponseFromProtocol } = useRadomeStore();
+  const { url, setUrl, setResponseFromProtocol, graphqlConfig, setGraphqlConfig } =
+    useRadomeStore();
   const { t } = useI18n();
-  const [query, setQuery] = useState("query Viewer {\n  viewer {\n    id\n    login\n  }\n}");
-  const [variables, setVariables] = useState('{\n  "limit": 10\n}');
+  const query =
+    graphqlConfig.query ?? "query Viewer {\n  viewer {\n    id\n    login\n  }\n}";
+  const variables = graphqlConfig.variablesJson ?? '{\n  "limit": 10\n}';
+  const setQuery = (next: string) => setGraphqlConfig({ query: next });
+  const setVariables = (next: string) => setGraphqlConfig({ variablesJson: next });
   const [schema, setSchema] = useState<GraphQlSchemaSummary | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -164,20 +168,30 @@ export function GraphQlConsole() {
 }
 
 export function GrpcConsole() {
-  const { url, setUrl } = useRadomeStore();
+  const { url, setUrl, grpcConfig, setGrpcConfig } = useRadomeStore();
   const { t } = useI18n();
-  const [protoPath, setProtoPath] = useState("specs/echo.proto");
+  const protoPath = grpcConfig.protoPath ?? "specs/echo.proto";
+  const setProtoPath = (next: string) => setGrpcConfig({ protoPath: next });
   const [services, setServices] = useState<Array<{ service: string; methods: string[] }>>([
     { service: "grpc.health.v1.Health", methods: ["Check", "Watch"] },
   ]);
-  const [service, setService] = useState("grpc.health.v1.Health");
-  const [method, setMethod] = useState("Check");
-  const [streamMode, setStreamMode] = useState<
-    "unary" | "server_streaming" | "client_streaming" | "bidi_streaming"
-  >("unary");
-  const [metadataKey, setMetadataKey] = useState("x-trace-id");
-  const [metadataVal, setMetadataVal] = useState("grpc-dev-01");
-  const [payloadJson, setPayloadJson] = useState('{\n  "service": ""\n}');
+  const service = grpcConfig.service ?? "grpc.health.v1.Health";
+  const setService = (next: string) => setGrpcConfig({ service: next });
+  const method = grpcConfig.method ?? "Check";
+  const setMethod = (next: string) => setGrpcConfig({ method: next });
+  const streamMode = grpcConfig.streamMode ?? "unary";
+  const setStreamMode = (
+    next: "unary" | "server_streaming" | "client_streaming" | "bidi_streaming",
+  ) => setGrpcConfig({ streamMode: next });
+  const firstMeta = grpcConfig.metadata?.[0];
+  const metadataKey = firstMeta?.name ?? "x-trace-id";
+  const metadataVal = firstMeta?.value ?? "grpc-dev-01";
+  const setMetadataKey = (nextKey: string) =>
+    setGrpcConfig({ metadata: [{ name: nextKey, value: metadataVal, enabled: true }] });
+  const setMetadataVal = (nextVal: string) =>
+    setGrpcConfig({ metadata: [{ name: metadataKey, value: nextVal, enabled: true }] });
+  const payloadJson = grpcConfig.payloadJson ?? '{\n  "service": ""\n}';
+  const setPayloadJson = (next: string) => setGrpcConfig({ payloadJson: next });
   const [result, setResult] = useState<GrpcExecutionResult | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -365,11 +379,12 @@ export function GrpcConsole() {
 }
 
 export function WebSocketConsole() {
-  const { url, setUrl } = useRadomeStore();
+  const { url, setUrl, wsConfig, setWsConfig } = useRadomeStore();
   const { t } = useI18n();
   const [connected, setConnected] = useState(false);
   const [format, setFormat] = useState<"text" | "binary">("text");
-  const [draft, setDraft] = useState('{"type":"ping"}');
+  const draft = wsConfig.initialMessage ?? '{"type":"ping"}';
+  const setDraft = (next: string) => setWsConfig({ initialMessage: next });
   const [messages, setMessages] = useState<WsMessageItem[]>([]);
   const [error, setError] = useState<string | null>(null);
 
@@ -447,7 +462,7 @@ export function WebSocketConsole() {
           aria-label={t("proto.ws.formatAria")}
           value={format}
           onChange={(e) => setFormat(e.target.value as "text" | "binary")}
-          className="radome-input rounded border border-[#1F2B42] bg-[#0F1626] px-2 py-1.5 text-xs"
+          className="radome-input min-w-36 rounded border border-[#1F2B42] bg-[#0F1626] px-2 py-1.5 text-xs"
         >
           <option value="text">{t("proto.ws.textFormat")}</option>
           <option value="binary">{t("proto.ws.binaryFormat")}</option>
@@ -588,11 +603,25 @@ export function SseConsole() {
 }
 
 export function McpConsole() {
+  const { mcpConfig, setMcpConfig } = useRadomeStore();
   const { t } = useI18n();
-  const [transport, setTransport] = useState<McpTransport>("stdio");
-  const [endpoint, setEndpoint] = useState("http://127.0.0.1:8787/mcp");
-  const [command, setCommand] = useState("npx");
-  const [argsText, setArgsText] = useState("-y @modelcontextprotocol/server-filesystem .");
+  const transport: McpTransport = mcpConfig.transport ?? "stdio";
+  const endpoint = mcpConfig.endpoint ?? "http://127.0.0.1:8787/mcp";
+  const command = mcpConfig.command ?? "npx";
+  const argsText =
+    mcpConfig.args !== undefined
+      ? mcpConfig.args.join(" ")
+      : "-y @modelcontextprotocol/server-filesystem .";
+  const setTransport = (next: McpTransport) => setMcpConfig({ transport: next });
+  const setEndpoint = (next: string) => setMcpConfig({ endpoint: next });
+  const setCommand = (next: string) => setMcpConfig({ command: next });
+  const setArgsText = (next: string) =>
+    setMcpConfig({
+      args: next
+        .split(/\s+/)
+        .map((s) => s.trim())
+        .filter(Boolean),
+    });
   const [trustStatus, setTrustStatus] = useState<McpTrustStatus | null>(null);
   const [showTrustModal, setShowTrustModal] = useState(false);
   const [tools, setTools] = useState<McpToolInfo[]>([]);
@@ -684,7 +713,7 @@ export function McpConsole() {
             setTrustStatus(null);
             setTools([]);
           }}
-          className="radome-input rounded border border-[#1F2B42] bg-[#0F1626] px-2 py-1.5 text-xs"
+          className="radome-input min-w-36 rounded border border-[#1F2B42] bg-[#0F1626] px-2 py-1.5 text-xs"
         >
           <option value="http">{t("proto.mcp.http")}</option>
           <option value="sse">{t("proto.mcp.sse")}</option>
@@ -713,7 +742,7 @@ export function McpConsole() {
                 setTrustStatus(null);
               }}
               placeholder={t("proto.mcp.argsPlaceholder")}
-              className="radome-input min-w-0 flex-1 rounded border border-[#1F2B42] bg-[#0F1626] px-2 py-1.5 font-mono text-xs"
+              className="radome-input min-w-44 flex-1 rounded border border-[#1F2B42] bg-[#0F1626] px-2 py-1.5 font-mono text-xs"
             />
           </>
         ) : (

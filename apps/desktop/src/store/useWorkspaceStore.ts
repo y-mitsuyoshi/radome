@@ -3,9 +3,17 @@ import {
   applyMigration,
   createWorkspaceFolder,
   deleteEnvironment,
+  deleteResponseExample,
   deleteVaultSecret,
+  deleteWorkspaceFolder,
   deleteWorkspaceRequest,
+  duplicateWorkspaceRequest,
   exportTeamBundle,
+  exportWorkspaceCollection,
+  generateCollectionFromOpenApi,
+  generateMockRoutesFromOpenApi,
+  generateOpenApiFromWorkspace,
+  getGlobalVariables,
   getTeamPolicy,
   getVaultStatus,
   gitWorkspaceStatus,
@@ -17,19 +25,26 @@ import {
   listVaultSecrets,
   listWorkspaces,
   listWorkspaceTree,
+  moveWorkspaceNode,
   openRadomeWorkspace,
   removeWorkspaceEntry,
+  renameWorkspaceNode,
   previewAiScrub,
   previewMigration,
   revealVaultSecret,
   runCollection,
   saveEnvironment,
+  saveFolderMeta,
+  saveGlobalVariables,
+  saveResponseExample,
   saveTeamPolicy,
   saveWorkspaceRequest,
   sendScrubbedAiPrompt,
+  serveExamplesInMock,
   setVaultSecret,
   startMockServer,
   stopMockServer,
+  updateWorkspaceConfig,
   vaultLock,
   vaultRotatePassphrase,
   vaultUnlockOrInit,
@@ -41,12 +56,14 @@ import type {
   AiProviderKind,
   AiSendResult,
   AiWorkflowKind,
+  CollectionFolderItem,
   CollectionNode,
   CollectionRequestItem,
   CollectionRunReportDto,
   EnvironmentFileDto,
   EnvironmentLayerName,
   EnvironmentVariable,
+  ExportWorkspaceDto,
   GitWorkspaceStatus,
   ImportCollectionResult,
   ImportFormat,
@@ -54,18 +71,25 @@ import type {
   MigrationPreviewDto,
   MockRouteConfig,
   MockServerState,
+  OpenApiCollectionSyncDto,
   OpenApiLintIssue,
+  RunCollectionOptions,
+  SaveFolderMetaArgs,
+  SaveResponseExampleInput,
   SaveWorkspaceRequestSpec,
   ScrubPreviewDto,
   TeamBundleExportDto,
   TeamBundleImportResult,
   TeamPolicyDto,
   ThemeMode,
+  UpdateWorkspaceConfigArgs,
   VaultSecretEntry,
   VaultStatusDto,
   WorkspaceAiPolicy,
   WorkspaceConfigDto,
   WorkspaceEntryDto,
+  WorkspaceExportFormat,
+  WorkspaceTemplateKind,
 } from "../lib/types";
 
 interface WorkspaceState {
@@ -81,6 +105,7 @@ interface WorkspaceState {
   activeEnv: EnvironmentLayerName;
   environments: EnvironmentFileDto[];
   envVariables: EnvironmentVariable[];
+  globalVariables: Record<string, string>;
   runtimeEnvOverrides: Record<string, string>;
   vaultSecrets: VaultSecretEntry[];
   vaultStatus: VaultStatusDto | null;
@@ -101,6 +126,10 @@ interface WorkspaceState {
   migrationModalOpen: boolean;
   runnerDrawerOpen: boolean;
   settingsModalOpen: boolean;
+  workspaceManagerOpen: boolean;
+  folderSettingsTarget: CollectionFolderItem | null;
+  networkConsoleOpen: boolean;
+  layoutSplit: "horizontal" | "vertical";
 
   // Migration Wizard
   migrationPreview: MigrationPreviewDto | null;
@@ -116,6 +145,8 @@ interface WorkspaceState {
 
   // Tools
   lastImportResult: ImportCollectionResult | null;
+  lastWorkspaceExport: ExportWorkspaceDto | null;
+  lastOpenApiSync: OpenApiCollectionSyncDto | null;
   openApiSpec: string;
   openApiIssues: OpenApiLintIssue[];
   mockServer: MockServerState;
@@ -140,7 +171,12 @@ interface WorkspaceState {
   setTheme: (theme: ThemeMode) => void;
   toggleTheme: () => void;
   setLocale: (locale: Locale) => void;
-  initWorkspace: (path: string, name: string) => Promise<void>;
+  initWorkspace: (
+    path: string,
+    name: string,
+    template?: WorkspaceTemplateKind,
+  ) => Promise<void>;
+  updateActiveWorkspaceConfig: (args: UpdateWorkspaceConfigArgs) => Promise<WorkspaceConfigDto>;
   openWorkspace: (path: string) => Promise<void>;
   refreshWorkspaces: () => Promise<void>;
   switchWorkspace: (path: string) => Promise<void>;
@@ -150,6 +186,8 @@ interface WorkspaceState {
   isActiveEnvProduction: () => boolean;
   getEffectiveEnvVars: (envName?: string) => Record<string, string>;
   applyRuntimeEnvMutations: (mutations: Record<string, string>) => void;
+  refreshGlobalVariables: () => Promise<void>;
+  persistGlobalVariables: (vars: Record<string, string>) => Promise<Record<string, string>>;
   addEnvVariable: (layer: EnvironmentLayerName) => void;
   updateEnvVariable: (id: string, patch: Partial<Omit<EnvironmentVariable, "id">>) => void;
   removeEnvVariable: (id: string) => void;
@@ -160,15 +198,26 @@ interface WorkspaceState {
   removeEnvironment: (name: string) => Promise<void>;
 
   // Workspace Tree CRUD
-  addCollectionRequest: (req: CollectionRequestItem) => void;
+  addCollectionRequest: (req: CollectionRequestItem, folderPath?: string) => void;
   saveRequestToWorkspace: (
     relativePath: string,
     spec: SaveWorkspaceRequestSpec,
   ) => Promise<CollectionNode>;
   deleteRequestFromWorkspace: (id: string, relativePath?: string) => Promise<void>;
+  deleteFolderFromWorkspace: (id: string, relativePath?: string) => Promise<void>;
   renameCollectionNode: (id: string, nextName: string) => void;
+  renameNodeInWorkspace: (id: string, relativePath: string | undefined, nextName: string) => Promise<void>;
+  moveNodeInWorkspace: (sourcePath: string, targetFolderPath: string) => Promise<CollectionNode>;
   duplicateCollectionRequest: (req: CollectionRequestItem) => CollectionRequestItem;
+  duplicateRequestInWorkspace: (req: CollectionRequestItem) => Promise<CollectionRequestItem>;
   createFolderInWorkspace: (name: string, parentPath?: string) => Promise<void>;
+  saveFolderMetadata: (args: SaveFolderMetaArgs) => Promise<CollectionNode>;
+  saveExampleToRequest: (
+    relativePath: string,
+    example: SaveResponseExampleInput,
+  ) => Promise<CollectionNode>;
+  deleteExampleFromRequest: (relativePath: string, exampleId: string) => Promise<void>;
+  serveExamplesAsMock: (port?: number) => Promise<MockServerState>;
 
   // Encrypted Vault
   refreshVaultStatus: () => Promise<void>;
@@ -201,7 +250,12 @@ interface WorkspaceState {
 
   // Collection Runner
   setRunnerFolderPath: (folderPath: string) => void;
-  runCollectionSuite: (folderPath: string, envName: string, stopOnError?: boolean) => Promise<void>;
+  runCollectionSuite: (
+    folderPath: string,
+    envName: string,
+    stopOnError?: boolean,
+    options?: RunCollectionOptions,
+  ) => Promise<void>;
 
   // Overlay toggles
   setCommandPaletteOpen: (open: boolean) => void;
@@ -211,9 +265,24 @@ interface WorkspaceState {
   setMigrationModalOpen: (open: boolean) => void;
   setRunnerDrawerOpen: (open: boolean) => void;
   setSettingsModalOpen: (open: boolean) => void;
+  setWorkspaceManagerOpen: (open: boolean) => void;
+  setFolderSettingsTarget: (folder: CollectionFolderItem | null) => void;
+  setNetworkConsoleOpen: (open: boolean) => void;
+  setLayoutSplit: (split: "horizontal" | "vertical") => void;
+  toggleLayoutSplit: () => void;
 
   // Tools actions
   runImportCollection: (format: ImportFormat, rawContent: string) => Promise<void>;
+  runExportWorkspace: (
+    format: WorkspaceExportFormat,
+    maskSecrets?: boolean,
+  ) => Promise<ExportWorkspaceDto>;
+  runGenerateCollectionFromOpenApi: (
+    specYaml: string,
+    targetFolder?: string,
+  ) => Promise<OpenApiCollectionSyncDto>;
+  runGenerateOpenApiFromWorkspace: (title?: string, version?: string) => Promise<string>;
+  runGenerateMockRoutesFromOpenApi: (specYaml: string) => Promise<MockRouteConfig[]>;
   setOpenApiSpec: (yaml: string) => void;
   runOpenApiLint: () => Promise<void>;
   setMockRoutes: (routes: MockRouteConfig[]) => void;
@@ -320,6 +389,88 @@ function renameNodeById(
   });
 }
 
+function insertRequestInFolder(
+  nodes: readonly CollectionNode[],
+  folderPath: string,
+  req: CollectionRequestItem,
+): { nodes: CollectionNode[]; inserted: boolean } {
+  let inserted = false;
+  const cleanTarget = folderPath.trim().replace(/^\/+|\/+$/g, "");
+  const mapped = nodes.map((node) => {
+    if (node.kind !== "folder") return node;
+    const nodePath = (node.relativePath ?? node.name).trim().replace(/^\/+|\/+$/g, "");
+    if (nodePath === cleanTarget) {
+      inserted = true;
+      return { ...node, children: [...node.children, req] };
+    }
+    const sub = insertRequestInFolder(node.children, cleanTarget, req);
+    if (sub.inserted) {
+      inserted = true;
+      return { ...node, children: sub.nodes };
+    }
+    return node;
+  });
+  return { nodes: mapped, inserted };
+}
+
+function collectNodeIds(nodes: readonly CollectionNode[], out = new Set<string>()): Set<string> {
+  for (const n of nodes) {
+    out.add(n.id);
+    if (n.kind === "folder") {
+      collectNodeIds(n.children, out);
+    }
+  }
+  return out;
+}
+
+function collectUnsavedDrafts(
+  nodes: readonly CollectionNode[],
+  parentFolderPath = "",
+): Array<{ draft: CollectionRequestItem; folderPath: string }> {
+  const out: Array<{ draft: CollectionRequestItem; folderPath: string }> = [];
+  for (const node of nodes) {
+    if (node.kind === "request" && !node.relativePath) {
+      out.push({ draft: node, folderPath: parentFolderPath });
+    } else if (node.kind === "folder") {
+      const nextPath = (node.relativePath ?? node.name).trim().replace(/^\/+|\/+$/g, "");
+      out.push(...collectUnsavedDrafts(node.children, nextPath));
+    }
+  }
+  return out;
+}
+
+/**
+ * Preserves any unsaved in-memory draft requests (no `relativePath`) when refreshing
+ * the workspace tree from disk (fixes P0-2: creating a folder must never discard drafts).
+ */
+function mergeTreePreservingDrafts(
+  diskTree: readonly CollectionNode[],
+  currentTree: readonly CollectionNode[],
+  savedDraftIdToDrop?: string,
+): CollectionNode[] {
+  const drafts = collectUnsavedDrafts(currentTree);
+  if (drafts.length === 0) {
+    return [...diskTree];
+  }
+  const diskIds = collectNodeIds(diskTree);
+  let merged: CollectionNode[] = [...diskTree];
+  for (const { draft, folderPath } of drafts) {
+    if (savedDraftIdToDrop && draft.id === savedDraftIdToDrop) {
+      continue;
+    }
+    if (diskIds.has(draft.id)) {
+      continue;
+    }
+    if (folderPath) {
+      const res = insertRequestInFolder(merged, folderPath, draft);
+      merged = res.inserted ? res.nodes : [...merged, draft];
+    } else {
+      merged = [...merged, draft];
+    }
+  }
+  return merged;
+}
+
 const PROVIDER_DEFAULTS: Record<
   AiProviderKind,
   { endpoint: string; model: string; schemaOnlyDefault: boolean }
@@ -410,6 +561,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     },
     { id: "ev-5", key: "API_VERSION", value: "v1", layer: "base", enabled: true },
   ],
+  globalVariables: {},
   runtimeEnvOverrides: {},
   vaultSecrets: [],
   vaultStatus: null,
@@ -428,6 +580,10 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   migrationModalOpen: false,
   runnerDrawerOpen: false,
   settingsModalOpen: false,
+  workspaceManagerOpen: false,
+  folderSettingsTarget: null,
+  networkConsoleOpen: false,
+  layoutSplit: "horizontal",
 
   migrationPreview: null,
   migrationApplyResult: null,
@@ -440,6 +596,8 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   runnerError: null,
 
   lastImportResult: null,
+  lastWorkspaceExport: null,
+  lastOpenApiSync: null,
   openApiSpec: DEFAULT_OPENAPI_SPEC,
   openApiIssues: [],
   mockServer: {
@@ -487,7 +645,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   loadInitialWorkspace: async () => {
     set({ startupStatus: "" });
     try {
-      const [treeRes, secretsRes, vaultStatusRes, policyRes, envsRes, workspacesRes] =
+      const [treeRes, secretsRes, vaultStatusRes, policyRes, envsRes, workspacesRes, globalsRes] =
         await Promise.allSettled([
           typeof listWorkspaceTree === "function" ? listWorkspaceTree() : Promise.resolve([]),
           typeof listVaultSecrets === "function" ? listVaultSecrets() : Promise.resolve([]),
@@ -495,6 +653,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
           typeof getTeamPolicy === "function" ? getTeamPolicy() : Promise.resolve(null),
           typeof listEnvironments === "function" ? listEnvironments() : Promise.resolve([]),
           typeof listWorkspaces === "function" ? listWorkspaces() : Promise.resolve(null),
+          typeof getGlobalVariables === "function" ? getGlobalVariables() : Promise.resolve({}),
         ]);
 
       const patch: Partial<WorkspaceState> = {
@@ -513,7 +672,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
         }
       }
       if (treeRes.status === "fulfilled") {
-        patch.tree = treeRes.value;
+        patch.tree = mergeTreePreservingDrafts(treeRes.value, get().tree);
       }
       if (secretsRes.status === "fulfilled") {
         patch.vaultSecrets = secretsRes.value;
@@ -523,6 +682,9 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       }
       if (policyRes.status === "fulfilled" && policyRes.value) {
         patch.teamPolicy = policyRes.value;
+      }
+      if (globalsRes.status === "fulfilled" && globalsRes.value) {
+        patch.globalVariables = globalsRes.value;
       }
       if (envsRes.status === "fulfilled" && envsRes.value.length > 0) {
         patch.environments = envsRes.value;
@@ -546,8 +708,11 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   toggleTheme: () => set((state) => ({ theme: state.theme === "dark" ? "light" : "dark" })),
   setLocale: (locale) => set({ locale }),
 
-  initWorkspace: async (path, name) => {
-    const cfg = await initRadomeWorkspace(path, name);
+  initWorkspace: async (path, name, template) => {
+    const cfg =
+      template !== undefined
+        ? await initRadomeWorkspace(path, name, template)
+        : await initRadomeWorkspace(path, name);
     set({ workspace: { ...cfg, path: cfg.path ?? path } });
     await Promise.allSettled([
       (async () => {
@@ -559,6 +724,15 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       get().refreshTeamPolicy(),
       get().refreshWorkspaces(),
     ]);
+  },
+
+  updateActiveWorkspaceConfig: async (args) => {
+    const updated = await updateWorkspaceConfig(args);
+    set((state) => ({
+      workspace: { ...state.workspace, ...updated, path: updated.path ?? state.workspace.path },
+    }));
+    await get().refreshWorkspaces();
+    return updated;
   },
 
   openWorkspace: async (path) => {
@@ -614,9 +788,9 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   },
 
   getEffectiveEnvVars: (envName) => {
-    const { activeEnv, envVariables, runtimeEnvOverrides } = get();
+    const { activeEnv, envVariables, globalVariables, runtimeEnvOverrides } = get();
     const target = envName ?? activeEnv;
-    const resolved: Record<string, string> = {};
+    const resolved: Record<string, string> = { ...globalVariables };
     for (const layer of ["base", target]) {
       for (const v of envVariables) {
         if (v.enabled && v.layer === layer && v.key.trim()) {
@@ -632,6 +806,21 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     set((state) => ({
       runtimeEnvOverrides: { ...state.runtimeEnvOverrides, ...mutations },
     }));
+  },
+
+  refreshGlobalVariables: async () => {
+    try {
+      const vars = await getGlobalVariables();
+      set({ globalVariables: vars });
+    } catch {
+      // Preserve in-memory globals
+    }
+  },
+
+  persistGlobalVariables: async (vars) => {
+    const saved = await saveGlobalVariables(vars);
+    set({ globalVariables: saved });
+    return saved;
   },
 
   addEnvVariable: (layer) =>
@@ -739,16 +928,22 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     }));
   },
 
-  addCollectionRequest: (req) =>
-    set((state) => ({
-      tree: [...state.tree, req],
-    })),
+  addCollectionRequest: (req, folderPath) =>
+    set((state) => {
+      if (folderPath) {
+        const res = insertRequestInFolder(state.tree, folderPath, req);
+        if (res.inserted) {
+          return { tree: res.nodes };
+        }
+      }
+      return { tree: [...state.tree, req] };
+    }),
 
   saveRequestToWorkspace: async (relativePath, spec) => {
     const savedNode = await saveWorkspaceRequest(relativePath, spec);
     try {
       const tree = await listWorkspaceTree();
-      set({ tree });
+      set({ tree: mergeTreePreservingDrafts(tree, get().tree, spec.id) });
     } catch {
       set((state) => ({ tree: [...state.tree, savedNode] }));
     }
@@ -766,10 +961,51 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     set((state) => ({ tree: removeNodeById(state.tree, id) }));
   },
 
+  deleteFolderFromWorkspace: async (id, relativePath) => {
+    if (relativePath) {
+      try {
+        await deleteWorkspaceFolder(relativePath);
+        const tree = await listWorkspaceTree();
+        set({ tree: mergeTreePreservingDrafts(tree, get().tree) });
+        return;
+      } catch {
+        // Fallback to local removal
+      }
+    }
+    set((state) => ({ tree: removeNodeById(state.tree, id) }));
+  },
+
   renameCollectionNode: (id, nextName) => {
     const clean = nextName.trim();
     if (!clean) return;
     set((state) => ({ tree: renameNodeById(state.tree, id, clean) }));
+  },
+
+  renameNodeInWorkspace: async (id, relativePath, nextName) => {
+    const clean = nextName.trim();
+    if (!clean) return;
+    if (relativePath) {
+      await renameWorkspaceNode(relativePath, clean);
+      try {
+        const tree = await listWorkspaceTree();
+        set({ tree: mergeTreePreservingDrafts(tree, get().tree) });
+        return;
+      } catch {
+        // fallback below
+      }
+    }
+    set((state) => ({ tree: renameNodeById(state.tree, id, clean) }));
+  },
+
+  moveNodeInWorkspace: async (sourcePath, targetFolderPath) => {
+    const moved = await moveWorkspaceNode(sourcePath, targetFolderPath);
+    try {
+      const tree = await listWorkspaceTree();
+      set({ tree: mergeTreePreservingDrafts(tree, get().tree) });
+    } catch {
+      // keep existing tree on fallback
+    }
+    return moved;
   },
 
   duplicateCollectionRequest: (req) => {
@@ -781,6 +1017,22 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     };
     set((state) => ({ tree: [...state.tree, copy] }));
     return copy;
+  },
+
+  duplicateRequestInWorkspace: async (req) => {
+    if (req.relativePath) {
+      const dupNode = await duplicateWorkspaceRequest(req.relativePath);
+      try {
+        const tree = await listWorkspaceTree();
+        set({ tree: mergeTreePreservingDrafts(tree, get().tree) });
+      } catch {
+        set((state) => ({ tree: [...state.tree, dupNode] }));
+      }
+      if (dupNode.kind === "request") {
+        return dupNode;
+      }
+    }
+    return get().duplicateCollectionRequest(req);
   },
 
   createFolderInWorkspace: async (name, parentPath = "") => {
@@ -796,7 +1048,8 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     try {
       const folder = await createWorkspaceFolder(cleanParent, clean);
       const tree = await listWorkspaceTree();
-      set({ tree: tree.length > 0 ? tree : [...get().tree, folder] });
+      const baseTree = tree.length > 0 ? tree : [...get().tree, folder];
+      set({ tree: mergeTreePreservingDrafts(baseTree, get().tree) });
     } catch {
       set((state) => ({
         tree: [
@@ -811,6 +1064,44 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
         ],
       }));
     }
+  },
+
+  saveFolderMetadata: async (args) => {
+    const updated = await saveFolderMeta(args);
+    try {
+      const tree = await listWorkspaceTree();
+      set({ tree: mergeTreePreservingDrafts(tree, get().tree) });
+    } catch {
+      // ignore
+    }
+    return updated;
+  },
+
+  saveExampleToRequest: async (relativePath, example) => {
+    const updated = await saveResponseExample(relativePath, example);
+    try {
+      const tree = await listWorkspaceTree();
+      set({ tree: mergeTreePreservingDrafts(tree, get().tree) });
+    } catch {
+      // ignore
+    }
+    return updated;
+  },
+
+  deleteExampleFromRequest: async (relativePath, exampleId) => {
+    await deleteResponseExample(relativePath, exampleId);
+    try {
+      const tree = await listWorkspaceTree();
+      set({ tree: mergeTreePreservingDrafts(tree, get().tree) });
+    } catch {
+      // ignore
+    }
+  },
+
+  serveExamplesAsMock: async (port) => {
+    const next = await serveExamplesInMock(port);
+    set({ mockServer: next });
+    return next;
   },
 
   refreshVaultStatus: async () => {
@@ -1025,10 +1316,10 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
 
   setRunnerFolderPath: (runnerFolderPath) => set({ runnerFolderPath }),
 
-  runCollectionSuite: async (folderPath, envName, stopOnError = false) => {
+  runCollectionSuite: async (folderPath, envName, stopOnError = false, options) => {
     set({ runnerBusy: true, runnerError: null, runnerFolderPath: folderPath });
     try {
-      const report = await runCollection(folderPath, envName, stopOnError);
+      const report = await runCollection(folderPath, envName, stopOnError, options);
       set({ runnerReport: report, runnerBusy: false });
     } catch (err) {
       set({
@@ -1045,6 +1336,12 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   setMigrationModalOpen: (migrationModalOpen) => set({ migrationModalOpen }),
   setRunnerDrawerOpen: (runnerDrawerOpen) => set({ runnerDrawerOpen }),
   setSettingsModalOpen: (settingsModalOpen) => set({ settingsModalOpen }),
+  setWorkspaceManagerOpen: (workspaceManagerOpen) => set({ workspaceManagerOpen }),
+  setFolderSettingsTarget: (folderSettingsTarget) => set({ folderSettingsTarget }),
+  setNetworkConsoleOpen: (networkConsoleOpen) => set({ networkConsoleOpen }),
+  setLayoutSplit: (layoutSplit) => set({ layoutSplit }),
+  toggleLayoutSplit: () =>
+    set((state) => ({ layoutSplit: state.layoutSplit === "horizontal" ? "vertical" : "horizontal" })),
 
   runImportCollection: async (format, rawContent) => {
     const result = await importCollection(format, rawContent);
@@ -1052,6 +1349,37 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       lastImportResult: result,
       tree: [...state.tree, ...result.requests],
     }));
+  },
+
+  runExportWorkspace: async (format, maskSecrets = true) => {
+    const exported = await exportWorkspaceCollection(format, maskSecrets);
+    set({ lastWorkspaceExport: exported });
+    return exported;
+  },
+
+  runGenerateCollectionFromOpenApi: async (specYaml, targetFolder) => {
+    const result = await generateCollectionFromOpenApi(specYaml, targetFolder);
+    try {
+      const tree = await listWorkspaceTree();
+      set({ lastOpenApiSync: result, tree: mergeTreePreservingDrafts(tree, get().tree) });
+    } catch {
+      set({ lastOpenApiSync: result });
+    }
+    return result;
+  },
+
+  runGenerateOpenApiFromWorkspace: async (title, version) => {
+    const yaml = await generateOpenApiFromWorkspace(title, version);
+    set({ openApiSpec: yaml });
+    return yaml;
+  },
+
+  runGenerateMockRoutesFromOpenApi: async (specYaml) => {
+    const routes = await generateMockRoutesFromOpenApi(specYaml);
+    set((state) => ({
+      mockServer: { ...state.mockServer, routes },
+    }));
+    return routes;
   },
 
   setOpenApiSpec: (openApiSpec) => set({ openApiSpec }),

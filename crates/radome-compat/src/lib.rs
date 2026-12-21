@@ -7,7 +7,12 @@ use radome_core::{HeaderItem, HttpSpec, ProtocolKind, RequestSpec};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+pub mod export;
 pub mod migration;
+pub use export::{
+    ExportEnvironmentEntry, ExportFormat, ExportOptions, ExportOutput, ExportRequestEntry,
+    export_collection, export_har_12, export_insomnia_v4, export_openapi_31, export_postman_v21,
+};
 pub use migration::{
     DetectedSecret, MigratedRequest, MigrationBundle, detect_import_format, looks_like_secret_key,
     parse_migration_bundle, translate_template_syntax,

@@ -6,6 +6,7 @@ import {
   createQueryParamId,
   evaluateAssertions,
   evaluateJsonPath,
+  folderPathFromRequestPath,
   parseCurlCommand,
   syncQueryParamsFromUrl,
 } from "../lib/responseUtils";
@@ -25,16 +26,25 @@ import type {
   AuthConfig,
   BodyMode,
   ChainExtractionRule,
+  CollectionRequestItem,
   CookieEntry,
   ExecuteHttpArgs,
   ExecutionHistoryEntry,
   ExecutionSummary,
+  FolderInheritanceDto,
+  GraphQlSavedConfigDto,
+  GrpcSavedConfigDto,
   KeyValueRow,
+  McpSavedConfigDto,
   MultipartFieldDto,
   ProtocolKind,
   ProxyConfig,
+  RequestSettingsDto,
+  SavedResponseExampleDto,
   ScriptExecutionReport,
+  SseSavedConfigDto,
   TlsConfig,
+  WebSocketSavedConfigDto,
 } from "../lib/types";
 
 export interface HeaderRow {
@@ -57,6 +67,7 @@ export interface RequestTab {
   body: string;
   bodyMode: BodyMode;
   formRows: KeyValueRow[];
+  binaryFilePath?: string;
   binaryFileName: string;
   binaryDataBase64: string | null;
   binaryContentType: string;
@@ -64,6 +75,14 @@ export interface RequestTab {
   auth: AuthConfig;
   tls: TlsConfig;
   proxy: ProxyConfig;
+  settings?: RequestSettingsDto;
+  examples?: SavedResponseExampleDto[];
+  inheritedFromFolder?: FolderInheritanceDto | null;
+  graphqlConfig?: GraphQlSavedConfigDto;
+  grpcConfig?: GrpcSavedConfigDto;
+  wsConfig?: WebSocketSavedConfigDto;
+  sseConfig?: SseSavedConfigDto;
+  mcpConfig?: McpSavedConfigDto;
   assertions: AssertionRule[];
   chainRules: ChainExtractionRule[];
   preScript: string;
@@ -89,6 +108,13 @@ const DEFAULT_PROXY: ProxyConfig = {
   enabled: false,
   url: "",
   noProxy: "localhost,127.0.0.1",
+};
+const DEFAULT_SETTINGS: RequestSettingsDto = {
+  followRedirects: true,
+  maxRedirects: 10,
+  timeoutMs: 30000,
+  useCookieJar: true,
+  tlsSkipVerifyHost: "",
 };
 
 const DEFAULT_PRE_SCRIPT =
@@ -124,6 +150,7 @@ interface RadomeState {
   body: string;
   bodyMode: BodyMode;
   formRows: KeyValueRow[];
+  binaryFilePath: string;
   binaryFileName: string;
   binaryDataBase64: string | null;
   binaryContentType: string;
@@ -131,6 +158,14 @@ interface RadomeState {
   auth: AuthConfig;
   tls: TlsConfig;
   proxy: ProxyConfig;
+  settings: RequestSettingsDto;
+  examples: SavedResponseExampleDto[];
+  inheritedFromFolder: FolderInheritanceDto | null;
+  graphqlConfig: GraphQlSavedConfigDto;
+  grpcConfig: GrpcSavedConfigDto;
+  wsConfig: WebSocketSavedConfigDto;
+  sseConfig: SseSavedConfigDto;
+  mcpConfig: McpSavedConfigDto;
   cookies: CookieEntry[];
   useCookieJar: boolean;
   assertions: AssertionRule[];
@@ -172,6 +207,13 @@ interface RadomeState {
   setAuth: (patch: Partial<AuthConfig>) => void;
   setTls: (patch: Partial<TlsConfig>) => void;
   setProxy: (patch: Partial<ProxyConfig>) => void;
+  setRequestSettings: (patch: Partial<RequestSettingsDto>) => void;
+  setExamples: (examples: SavedResponseExampleDto[]) => void;
+  setGraphqlConfig: (patch: Partial<GraphQlSavedConfigDto>) => void;
+  setGrpcConfig: (patch: Partial<GrpcSavedConfigDto>) => void;
+  setWsConfig: (patch: Partial<WebSocketSavedConfigDto>) => void;
+  setSseConfig: (patch: Partial<SseSavedConfigDto>) => void;
+  setMcpConfig: (patch: Partial<McpSavedConfigDto>) => void;
   setUseCookieJar: (enabled: boolean) => void;
   setToastMessage: (msg: string | null) => void;
 
@@ -217,16 +259,13 @@ interface RadomeState {
   ) => void;
   inspectHistoryEntry: (entry: ExecutionHistoryEntry) => void;
   setDiffBaselineId: (executionId: string | null) => void;
-  loadFromCollectionRequest: (req: {
-    id?: string;
-    name?: string;
-    relativePath?: string;
-    protocol: ProtocolKind;
-    method: string;
-    url: string;
-    headers?: Array<[string, string]>;
-    body?: string;
-  }) => void;
+  loadFromCollectionRequest: (
+    req: Partial<CollectionRequestItem> & {
+      protocol: ProtocolKind;
+      method: string;
+      url: string;
+    },
+  ) => void;
   confirmProdSend: () => Promise<void>;
   cancelProdSend: () => void;
   sendRequest: (options?: { bypassProdConfirm?: boolean }) => Promise<void>;
@@ -296,6 +335,7 @@ function createInitialTab(overrides: Partial<RequestTab> = {}): RequestTab {
     formRows: overrides.formRows ?? [
       { id: "frm-1", name: "grant_type", value: "client_credentials", enabled: true, kind: "text" },
     ],
+    binaryFilePath: overrides.binaryFilePath ?? "",
     binaryFileName: overrides.binaryFileName ?? "",
     binaryDataBase64: overrides.binaryDataBase64 ?? null,
     binaryContentType: overrides.binaryContentType ?? "application/octet-stream",
@@ -303,6 +343,14 @@ function createInitialTab(overrides: Partial<RequestTab> = {}): RequestTab {
     auth: overrides.auth ?? { ...DEFAULT_AUTH },
     tls: overrides.tls ?? { ...DEFAULT_TLS },
     proxy: overrides.proxy ?? { ...DEFAULT_PROXY },
+    settings: overrides.settings ?? { ...DEFAULT_SETTINGS },
+    examples: overrides.examples ?? [],
+    inheritedFromFolder: overrides.inheritedFromFolder ?? null,
+    graphqlConfig: overrides.graphqlConfig ?? {},
+    grpcConfig: overrides.grpcConfig ?? {},
+    wsConfig: overrides.wsConfig ?? {},
+    sseConfig: overrides.sseConfig ?? {},
+    mcpConfig: overrides.mcpConfig ?? {},
     assertions: overrides.assertions ?? defaultAssertions(),
     chainRules: overrides.chainRules ?? [
       {
@@ -334,6 +382,7 @@ function snapshotActiveTab(state: RadomeState): RequestTab {
     body: state.body,
     bodyMode: state.bodyMode,
     formRows: state.formRows,
+    binaryFilePath: state.binaryFilePath,
     binaryFileName: state.binaryFileName,
     binaryDataBase64: state.binaryDataBase64,
     binaryContentType: state.binaryContentType,
@@ -341,6 +390,14 @@ function snapshotActiveTab(state: RadomeState): RequestTab {
     auth: state.auth,
     tls: state.tls,
     proxy: state.proxy,
+    settings: state.settings,
+    examples: state.examples,
+    inheritedFromFolder: state.inheritedFromFolder,
+    graphqlConfig: state.graphqlConfig,
+    grpcConfig: state.grpcConfig,
+    wsConfig: state.wsConfig,
+    sseConfig: state.sseConfig,
+    mcpConfig: state.mcpConfig,
     assertions: state.assertions,
     chainRules: state.chainRules,
     preScript: state.preScript,
@@ -364,6 +421,7 @@ function applyTabToState(tab: RequestTab): Partial<RadomeState> {
     body: tab.body,
     bodyMode: tab.bodyMode,
     formRows: tab.formRows,
+    binaryFilePath: tab.binaryFilePath ?? "",
     binaryFileName: tab.binaryFileName,
     binaryDataBase64: tab.binaryDataBase64,
     binaryContentType: tab.binaryContentType,
@@ -371,6 +429,14 @@ function applyTabToState(tab: RequestTab): Partial<RadomeState> {
     auth: tab.auth,
     tls: tab.tls,
     proxy: tab.proxy,
+    settings: tab.settings ?? { ...DEFAULT_SETTINGS },
+    examples: tab.examples ?? [],
+    inheritedFromFolder: tab.inheritedFromFolder ?? null,
+    graphqlConfig: tab.graphqlConfig ?? {},
+    grpcConfig: tab.grpcConfig ?? {},
+    wsConfig: tab.wsConfig ?? {},
+    sseConfig: tab.sseConfig ?? {},
+    mcpConfig: tab.mcpConfig ?? {},
     assertions: tab.assertions,
     chainRules: tab.chainRules,
     preScript: tab.preScript,
@@ -440,6 +506,7 @@ export const useRadomeStore = create<RadomeState>((set, get) => ({
   body: initialTab.body,
   bodyMode: initialTab.bodyMode,
   formRows: initialTab.formRows,
+  binaryFilePath: initialTab.binaryFilePath ?? "",
   binaryFileName: initialTab.binaryFileName,
   binaryDataBase64: initialTab.binaryDataBase64,
   binaryContentType: initialTab.binaryContentType,
@@ -447,6 +514,14 @@ export const useRadomeStore = create<RadomeState>((set, get) => ({
   auth: initialTab.auth,
   tls: initialTab.tls,
   proxy: initialTab.proxy,
+  settings: initialTab.settings ?? { ...DEFAULT_SETTINGS },
+  examples: initialTab.examples ?? [],
+  inheritedFromFolder: initialTab.inheritedFromFolder ?? null,
+  graphqlConfig: initialTab.graphqlConfig ?? {},
+  grpcConfig: initialTab.grpcConfig ?? {},
+  wsConfig: initialTab.wsConfig ?? {},
+  sseConfig: initialTab.sseConfig ?? {},
+  mcpConfig: initialTab.mcpConfig ?? {},
   cookies: [
     {
       id: "ck-1",
@@ -619,9 +694,77 @@ export const useRadomeStore = create<RadomeState>((set, get) => ({
       tabs: syncTabsWithDirty(state),
     })),
 
-  setTls: (patch) => set((state) => ({ tls: { ...state.tls, ...patch } })),
+  setTls: (patch) =>
+    set((state) => ({
+      tls: { ...state.tls, ...patch },
+      settings:
+        patch.dangerSkipVerifyForHost !== undefined
+          ? { ...state.settings, tlsSkipVerifyHost: patch.dangerSkipVerifyForHost ?? "" }
+          : state.settings,
+      activeTabDirty: true,
+      tabs: syncTabsWithDirty(state),
+    })),
   setProxy: (patch) => set((state) => ({ proxy: { ...state.proxy, ...patch } })),
-  setUseCookieJar: (useCookieJar) => set({ useCookieJar }),
+  setRequestSettings: (patch) =>
+    set((state) => {
+      const nextSettings: RequestSettingsDto = { ...state.settings, ...patch };
+      const nextUseCookieJar =
+        patch.useCookieJar !== undefined ? patch.useCookieJar : state.useCookieJar;
+      const nextTls =
+        patch.tlsSkipVerifyHost !== undefined
+          ? {
+              ...state.tls,
+              dangerSkipVerifyForHost: patch.tlsSkipVerifyHost.trim() || null,
+            }
+          : state.tls;
+      return {
+        settings: nextSettings,
+        useCookieJar: nextUseCookieJar,
+        tls: nextTls,
+        activeTabDirty: true,
+        tabs: syncTabsWithDirty(state),
+      };
+    }),
+  setExamples: (examples) =>
+    set((state) => ({
+      examples,
+      tabs: state.tabs.map((t) => (t.id === state.activeTabId ? { ...t, examples } : t)),
+    })),
+  setGraphqlConfig: (patch) =>
+    set((state) => ({
+      graphqlConfig: { ...state.graphqlConfig, ...patch },
+      activeTabDirty: true,
+      tabs: syncTabsWithDirty(state),
+    })),
+  setGrpcConfig: (patch) =>
+    set((state) => ({
+      grpcConfig: { ...state.grpcConfig, ...patch },
+      activeTabDirty: true,
+      tabs: syncTabsWithDirty(state),
+    })),
+  setWsConfig: (patch) =>
+    set((state) => ({
+      wsConfig: { ...state.wsConfig, ...patch },
+      activeTabDirty: true,
+      tabs: syncTabsWithDirty(state),
+    })),
+  setSseConfig: (patch) =>
+    set((state) => ({
+      sseConfig: { ...state.sseConfig, ...patch },
+      activeTabDirty: true,
+      tabs: syncTabsWithDirty(state),
+    })),
+  setMcpConfig: (patch) =>
+    set((state) => ({
+      mcpConfig: { ...state.mcpConfig, ...patch },
+      activeTabDirty: true,
+      tabs: syncTabsWithDirty(state),
+    })),
+  setUseCookieJar: (useCookieJar) =>
+    set((state) => ({
+      useCookieJar,
+      settings: { ...state.settings, useCookieJar },
+    })),
   setToastMessage: (toastMessage) => set({ toastMessage }),
 
   applyHeaderPreset: (presetHeaders) =>
@@ -929,28 +1072,125 @@ export const useRadomeStore = create<RadomeState>((set, get) => ({
 
   loadFromCollectionRequest: (req) =>
     set((state) => {
-      const nextHeaders =
-        req.headers && req.headers.length > 0
-          ? req.headers.map(([name, value], idx) => ({
+      const nextHeaders: HeaderRow[] =
+        req.headerItems && req.headerItems.length > 0
+          ? req.headerItems.map((h, idx) => ({
               id: `hdr-col-${idx + 1}`,
-              name,
-              value,
-              enabled: true,
+              name: h.name,
+              value: h.value,
+              enabled: h.enabled,
             }))
-          : [{ id: nextHeaderId([]), name: "Accept", value: "application/json", enabled: true }];
+          : req.headers && req.headers.length > 0
+            ? req.headers.map(([name, value], idx) => ({
+                id: `hdr-col-${idx + 1}`,
+                name,
+                value,
+                enabled: true,
+              }))
+            : [{ id: nextHeaderId([]), name: "Accept", value: "application/json", enabled: true }];
+
+      const nextQueryParams: KeyValueRow[] =
+        req.queryParams && req.queryParams.length > 0
+          ? req.queryParams.map((q) => ({
+              id: createQueryParamId(),
+              name: q.name,
+              value: q.value,
+              enabled: q.enabled,
+            }))
+          : syncQueryParamsFromUrl(req.url);
+
+      const nextBodyMode: BodyMode = req.bodyMode ?? "json";
+      let nextFormRows: KeyValueRow[] = [];
+      if (nextBodyMode === "multipart" && req.multipartFields && req.multipartFields.length > 0) {
+        nextFormRows = req.multipartFields.map((mf) => ({
+          id: nextRowId("frm"),
+          name: mf.name,
+          value: mf.value ?? "",
+          enabled: mf.enabled,
+          kind: mf.kind ?? "text",
+          filePath: mf.filePath,
+          fileName: mf.fileName,
+          contentType: mf.contentType,
+        }));
+      } else if (req.formFields && req.formFields.length > 0) {
+        nextFormRows = req.formFields.map((ff) => ({
+          id: nextRowId("frm"),
+          name: ff.name,
+          value: ff.value,
+          enabled: ff.enabled,
+          kind: "text",
+        }));
+      }
+
       const nextMethod = req.protocol === "http" ? req.method : state.method;
       const nextTitle = req.name ?? state.activeRequestTitle;
       const nextRel = req.relativePath ?? null;
+      const nextAuth: AuthConfig = req.auth ? { ...req.auth } : { ...DEFAULT_AUTH };
+      const nextSettings: RequestSettingsDto = {
+        ...DEFAULT_SETTINGS,
+        ...(req.settings ?? {}),
+      };
+      const nextTls: TlsConfig = {
+        ...DEFAULT_TLS,
+        dangerSkipVerifyForHost: nextSettings.tlsSkipVerifyHost?.trim() || null,
+      };
+      const nextUseCookieJar = nextSettings.useCookieJar ?? true;
+      const nextAssertions = req.assertions ? [...req.assertions] : defaultAssertions();
+      const nextChainRules = req.chainRules ? [...req.chainRules] : [];
+      const nextPreScript = req.preScript ?? DEFAULT_PRE_SCRIPT;
+      const nextPostScript = req.postScript ?? DEFAULT_POST_SCRIPT;
+      const nextExamples = req.examples ? [...req.examples] : [];
+      const nextInherited = req.inheritedFromFolder ?? null;
+      const nextBody = req.body ?? "";
+      const nextUrl =
+        req.url ||
+        (req.protocol === "graphql"
+          ? (req.graphql?.endpoint ?? "")
+          : req.protocol === "grpc"
+            ? (req.grpc?.endpoint ?? "")
+            : req.protocol === "websocket"
+              ? (req.websocket?.url ?? "")
+              : req.protocol === "sse"
+                ? (req.sse?.url ?? "")
+                : req.protocol === "mcp"
+                  ? (req.mcp?.endpoint ?? "")
+                  : "");
+      const nextBinaryFilePath = req.binaryFilePath ?? "";
+      const nextBinaryFileName = req.binaryFileName ?? req.binaryFilePath ?? "";
+      const nextBinaryContentType = req.binaryContentType ?? "application/octet-stream";
+
       return {
         activeRequestTitle: nextTitle,
         activeRelativePath: nextRel,
         activeTabDirty: false,
         protocol: req.protocol,
         method: nextMethod,
-        url: req.url,
-        queryParams: syncQueryParamsFromUrl(req.url),
+        url: nextUrl,
+        queryParams: nextQueryParams,
         headers: nextHeaders,
-        body: req.body !== undefined ? req.body : state.body,
+        body: nextBody,
+        bodyMode: nextBodyMode,
+        formRows: nextFormRows,
+        binaryFilePath: nextBinaryFilePath,
+        binaryFileName: nextBinaryFileName,
+        binaryDataBase64: null,
+        binaryContentType: nextBinaryContentType,
+        binaryPreviewDataUrl: null,
+        auth: nextAuth,
+        tls: nextTls,
+        settings: nextSettings,
+        useCookieJar: nextUseCookieJar,
+        assertions: nextAssertions,
+        chainRules: nextChainRules,
+        preScript: nextPreScript,
+        postScript: nextPostScript,
+        examples: nextExamples,
+        inheritedFromFolder: nextInherited,
+        graphqlConfig: req.graphql ? { ...req.graphql } : {},
+        grpcConfig: req.grpc ? { ...req.grpc } : {},
+        wsConfig: req.websocket ? { ...req.websocket } : {},
+        sseConfig: req.sse ? { ...req.sse } : {},
+        mcpConfig: req.mcp ? { ...req.mcp } : {},
         error: null,
         tabs: state.tabs.map((t) =>
           t.id === state.activeTabId
@@ -961,7 +1201,29 @@ export const useRadomeStore = create<RadomeState>((set, get) => ({
                 dirty: false,
                 protocol: req.protocol,
                 method: nextMethod,
-                url: req.url,
+                url: nextUrl,
+                queryParams: nextQueryParams,
+                headers: nextHeaders,
+                body: nextBody,
+                bodyMode: nextBodyMode,
+                formRows: nextFormRows,
+                binaryFilePath: nextBinaryFilePath,
+                binaryFileName: nextBinaryFileName,
+                binaryContentType: nextBinaryContentType,
+                auth: nextAuth,
+                tls: nextTls,
+                settings: nextSettings,
+                assertions: nextAssertions,
+                chainRules: nextChainRules,
+                preScript: nextPreScript,
+                postScript: nextPostScript,
+                examples: nextExamples,
+                inheritedFromFolder: nextInherited,
+                graphqlConfig: req.graphql ? { ...req.graphql } : {},
+                grpcConfig: req.grpc ? { ...req.grpc } : {},
+                wsConfig: req.websocket ? { ...req.websocket } : {},
+                sseConfig: req.sse ? { ...req.sse } : {},
+                mcpConfig: req.mcp ? { ...req.mcp } : {},
               }
             : t,
         ),
@@ -992,6 +1254,8 @@ export const useRadomeStore = create<RadomeState>((set, get) => ({
       auth,
       tls,
       proxy,
+      settings,
+      activeRelativePath,
       useCookieJar,
       assertions,
       chainRules,
@@ -1142,7 +1406,7 @@ export const useRadomeStore = create<RadomeState>((set, get) => ({
       }
 
       const latestWs = useWorkspaceStore.getState();
-      const effectiveOverrides = latestWs.getEffectiveEnvVars();
+      const hasRuntimeOverrides = Object.keys(latestWs.runtimeEnvOverrides).length > 0;
       const hasTemplates = requestUsesTemplates(
         args.url,
         args.headers,
@@ -1150,12 +1414,30 @@ export const useRadomeStore = create<RadomeState>((set, get) => ({
         auth,
         args.multipartFields,
       );
-      if (hasTemplates || Object.keys(latestWs.runtimeEnvOverrides).length > 0) {
+      if (hasTemplates || hasRuntimeOverrides || Boolean(activeRelativePath)) {
         args.envName = latestWs.activeEnv;
-        args.envOverrides = effectiveOverrides;
+      }
+      if (hasRuntimeOverrides) {
+        args.envOverrides = latestWs.runtimeEnvOverrides;
       }
       if (!useCookieJar) {
         args.useCookieJar = false;
+      }
+      if (activeRelativePath) {
+        args.relativePath = activeRelativePath;
+        const folderPath = folderPathFromRequestPath(activeRelativePath);
+        if (folderPath) {
+          args.folderPath = folderPath;
+        }
+      }
+      if (settings.followRedirects === false) {
+        args.followRedirects = false;
+      }
+      if (settings.maxRedirects !== undefined && settings.maxRedirects !== 10) {
+        args.maxRedirects = settings.maxRedirects;
+      }
+      if (settings.timeoutMs !== undefined && settings.timeoutMs !== 30000) {
+        args.timeoutMs = settings.timeoutMs;
       }
 
       const summary = await tauriApi.executeHttpRequest(args);

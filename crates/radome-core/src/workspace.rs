@@ -7,7 +7,8 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    CoreError, HeaderItem, RequestSpec, SCHEMA_VERSION, normalize_posix_rel_path, read_yaml,
+    CoreError, HeaderItem, RequestSpec, SCHEMA_VERSION, is_safe_persisted_secret_ref,
+    normalize_posix_rel_path, read_yaml,
 };
 
 /// Filename for per-folder inheritance configuration inside `collections/`.
@@ -24,6 +25,69 @@ pub struct FolderAuthConfig {
     pub scheme: String,
     #[serde(default)]
     pub params: BTreeMap<String, String>,
+}
+
+const FOLDER_AUTH_SECRET_KEYS: &[&str] = &[
+    "token",
+    "access_token",
+    "refresh_token",
+    "password",
+    "secret",
+    "client_secret",
+    "api_key_value",
+    "value",
+    "key",
+    "hawk_key",
+    "aws_secret_key_ref",
+    "aws_session_token",
+    "gcp_signing_secret",
+    "gcp_private_key_ref",
+];
+
+impl FolderAuthConfig {
+    /// Returns a copy safe for persisting to `_folder.yaml`: secret-bearing parameters
+    /// are dropped unless they are template/vault references (`{{ ... }}` or `$secret:*`).
+    #[must_use]
+    pub fn sanitized_for_persistence(&self) -> Self {
+        let mut safe_params = BTreeMap::new();
+        for (k, v) in &self.params {
+            let lower = k.trim().to_ascii_lowercase();
+            let is_secret_param = FOLDER_AUTH_SECRET_KEYS.contains(&lower.as_str())
+                || lower.contains("secret")
+                || lower.contains("token")
+                || lower.contains("password");
+            if is_secret_param {
+                let allow_vault_key_name = lower.ends_with("_ref");
+                if is_safe_persisted_secret_ref(v, allow_vault_key_name) {
+                    safe_params.insert(k.clone(), v.trim().to_owned());
+                }
+            } else {
+                safe_params.insert(k.clone(), v.clone());
+            }
+        }
+        Self {
+            scheme: self.scheme.trim().to_ascii_lowercase(),
+            params: safe_params,
+        }
+    }
+}
+
+/// Resolved inheritance context from `collections/` down to a specific folder.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct FolderInheritance {
+    /// POSIX relative path of the folder (e.g. `"collections/users"`).
+    pub folder_path: String,
+    /// Ordered folder display names from outermost to innermost.
+    pub folder_chain: Vec<String>,
+    /// Inherited headers merged outer-to-inner.
+    #[serde(default)]
+    pub headers: Vec<HeaderItem>,
+    /// Nearest ancestor `_folder.yaml` auth configuration, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth: Option<FolderAuthConfig>,
+    /// Inherited folder variables merged outer-to-inner.
+    #[serde(default)]
+    pub variables: BTreeMap<String, String>,
 }
 
 /// Folder metadata stored in `collections/**/_folder.yaml`.
@@ -48,16 +112,124 @@ pub struct FolderSpec {
 pub struct LoadedWorkspaceRequest {
     /// Deterministic POSIX-normalized path relative to workspace root.
     pub rel_path: String,
+    /// POSIX relative path of the containing folder (e.g. `"collections/users"`).
+    #[serde(default)]
+    pub folder_path: String,
     /// Ordered folder names from outermost collection directory to innermost.
     pub folder_chain: Vec<String>,
     /// Loaded request with inherited folder headers merged into `http.headers`.
     pub request: RequestSpec,
+    /// Request's own persisted headers (before merging inherited folder headers).
+    #[serde(default)]
+    pub own_headers: Vec<HeaderItem>,
+    /// Inherited folder headers merged outer-to-inner.
+    #[serde(default)]
+    pub inherited_headers: Vec<HeaderItem>,
     /// Nearest ancestor `_folder.yaml` auth configuration, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effective_auth: Option<FolderAuthConfig>,
     /// Inherited folder variables merged outer-to-inner.
     #[serde(default)]
     pub folder_variables: BTreeMap<String, String>,
+}
+
+/// Resolves `_folder.yaml` inheritance for a request path (`.req.yaml`) or folder path
+/// inside `<workspace_root>/collections/`.
+pub fn resolve_folder_inheritance(
+    workspace_root: &Path,
+    target_rel_path: &str,
+) -> Result<FolderInheritance, CoreError> {
+    let trimmed = target_rel_path.trim();
+    let normalized = if trimmed.is_empty() {
+        "collections".to_owned()
+    } else {
+        let norm = normalize_posix_rel_path(Path::new(trimmed))?;
+        if norm == "collections" || norm.starts_with("collections/") {
+            norm
+        } else {
+            format!("collections/{norm}")
+        }
+    };
+
+    let folder_rel = if normalized.ends_with(".req.yaml") {
+        match normalized.rsplit_once('/') {
+            Some((parent, _)) => parent.to_owned(),
+            None => "collections".to_owned(),
+        }
+    } else {
+        normalized
+    };
+
+    let collections_root = workspace_root.join("collections");
+    if !collections_root.is_dir() {
+        return Ok(FolderInheritance {
+            folder_path: folder_rel,
+            ..FolderInheritance::default()
+        });
+    }
+
+    let mut state = InheritedFolderState::default();
+    let mut cur_dir = collections_root;
+    apply_folder_meta_at(&cur_dir, true, &mut state)?;
+
+    if let Some(sub_rel) = folder_rel.strip_prefix("collections/") {
+        for segment in sub_rel.split('/').filter(|s| !s.is_empty()) {
+            cur_dir = cur_dir.join(segment);
+            if !cur_dir.is_dir() {
+                break;
+            }
+            apply_folder_meta_at(&cur_dir, false, &mut state)?;
+        }
+    }
+
+    Ok(FolderInheritance {
+        folder_path: folder_rel,
+        folder_chain: state.folder_chain,
+        headers: state.headers,
+        auth: state.auth,
+        variables: state.variables,
+    })
+}
+
+fn apply_folder_meta_at(
+    dir: &Path,
+    is_collections_root: bool,
+    state: &mut InheritedFolderState,
+) -> Result<(), CoreError> {
+    let folder_yaml = dir.join(FOLDER_META_FILENAME);
+    let folder_spec = if folder_yaml.is_file() {
+        Some(read_yaml::<FolderSpec>(&folder_yaml)?)
+    } else {
+        None
+    };
+
+    if let Some(spec) = &folder_spec {
+        if !spec.name.trim().is_empty() {
+            state.folder_chain.push(spec.name.clone());
+        } else if !is_collections_root
+            && let Some(dir_name) = dir.file_name().and_then(|n| n.to_str())
+        {
+            state.folder_chain.push(dir_name.to_owned());
+        }
+        state.headers = merge_headers(&state.headers, &spec.headers);
+        if let Some(auth) = &spec.auth
+            && !auth.scheme.trim().is_empty()
+            && !auth.scheme.eq_ignore_ascii_case("inherit")
+        {
+            if auth.scheme.eq_ignore_ascii_case("none") {
+                state.auth = None;
+            } else {
+                state.auth = Some(auth.clone());
+            }
+        }
+        for (k, v) in &spec.variables {
+            state.variables.insert(k.clone(), v.clone());
+        }
+    } else if !is_collections_root && let Some(dir_name) = dir.file_name().and_then(|n| n.to_str())
+    {
+        state.folder_chain.push(dir_name.to_owned());
+    }
+    Ok(())
 }
 
 #[derive(Clone, Default)]
@@ -97,32 +269,13 @@ fn walk_collection_dir(
     out: &mut Vec<LoadedWorkspaceRequest>,
 ) -> Result<(), CoreError> {
     let mut state = parent_state.clone();
-    let folder_yaml = dir.join(FOLDER_META_FILENAME);
-    let folder_spec = if folder_yaml.is_file() {
-        Some(read_yaml::<FolderSpec>(&folder_yaml)?)
-    } else {
-        None
-    };
+    apply_folder_meta_at(dir, is_collections_root, &mut state)?;
 
-    if let Some(spec) = &folder_spec {
-        if !spec.name.trim().is_empty() {
-            state.folder_chain.push(spec.name.clone());
-        } else if !is_collections_root
-            && let Some(dir_name) = dir.file_name().and_then(|n| n.to_str())
-        {
-            state.folder_chain.push(dir_name.to_owned());
-        }
-        state.headers = merge_headers(&state.headers, &spec.headers);
-        if let Some(auth) = &spec.auth {
-            state.auth = Some(auth.clone());
-        }
-        for (k, v) in &spec.variables {
-            state.variables.insert(k.clone(), v.clone());
-        }
-    } else if !is_collections_root && let Some(dir_name) = dir.file_name().and_then(|n| n.to_str())
-    {
-        state.folder_chain.push(dir_name.to_owned());
-    }
+    let folder_rel = dir
+        .strip_prefix(workspace_root)
+        .ok()
+        .and_then(|r| normalize_posix_rel_path(r).ok())
+        .unwrap_or_else(|| "collections".to_owned());
 
     let mut req_files: Vec<(i64, String, LoadedWorkspaceRequest)> = Vec::new();
     let mut subdirs: Vec<(i64, String, PathBuf)> = Vec::new();
@@ -152,6 +305,11 @@ fn walk_collection_dir(
                 .map_err(|_| CoreError::InvalidPath(path.to_string_lossy().into_owned()))?;
             let rel_path = normalize_posix_rel_path(rel)?;
             let mut request: RequestSpec = read_yaml(&path)?;
+            let own_headers = request
+                .http
+                .as_ref()
+                .map(|h| h.headers.clone())
+                .unwrap_or_default();
             if let Some(http) = request.http.as_mut() {
                 http.headers = merge_headers(&state.headers, &http.headers);
             }
@@ -161,8 +319,11 @@ fn walk_collection_dir(
                 rel_path.clone(),
                 LoadedWorkspaceRequest {
                     rel_path,
+                    folder_path: folder_rel.clone(),
                     folder_chain: state.folder_chain.clone(),
                     request,
+                    own_headers,
+                    inherited_headers: state.headers.clone(),
                     effective_auth: state.auth.clone(),
                     folder_variables: state.variables.clone(),
                 },

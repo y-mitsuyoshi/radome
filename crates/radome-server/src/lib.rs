@@ -28,11 +28,13 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use radome_app_core::{
     AiSendArgsDto, AppCoreState, CookieEntryDto, DEFAULT_URI_COUNT, DEFAULT_URI_START_LINE,
-    EnvironmentFileDto, ExecuteHttpArgs, GraphQlRequestArgsDto, GrpcRequestArgsDto,
-    McpServerConfigDto, MockRouteConfigDto, OAuth2FetchArgs, PayloadUriError,
-    SaveWorkspaceRequestSpecDto, ScriptRunArgsDto, TeamPolicyDto, cleanup_stale_spill_files,
-    execute_grpc_request_standalone, import_collection_standalone, is_valid_execution_id,
-    lint_openapi_spec_standalone, payload_security_headers_for_content_type,
+    EnvironmentFileDto, ExecuteHttpArgs, FolderAuthConfigDto, GraphQlRequestArgsDto,
+    GrpcRequestArgsDto, HeaderItemDto, McpServerConfigDto, MockRouteConfigDto, OAuth2FetchArgs,
+    PayloadUriError, RunCollectionOptionsDto, SaveFolderMetaArgsDto, SaveResponseExampleInputDto,
+    SaveWorkspaceRequestSpecDto, ScriptRunArgsDto, TeamPolicyDto, UpdateWorkspaceConfigArgsDto,
+    cleanup_stale_spill_files, default_global_env_path, execute_grpc_request_standalone,
+    generate_mock_routes_from_openapi_standalone, import_collection_standalone,
+    is_valid_execution_id, lint_openapi_spec_standalone, payload_security_headers_for_content_type,
     preview_migration_standalone, reflect_grpc_services_standalone, run_quickjs_script_standalone,
 };
 use radome_core::WorkspaceAiPolicy;
@@ -72,7 +74,7 @@ const BRIDGE_JS: &str = r#"(() => {
         const text = await response.text();
         throw new Error(text || "Radome bridge IPC failed (" + response.status + ")");
       }
-      if (cmd === "read_payload_lines") {
+      if (cmd === "read_payload_lines" || cmd === "read_payload_raw_slice") {
         return await response.arrayBuffer();
       }
       return await response.json();
@@ -135,6 +137,12 @@ impl ServerState {
             .map_err(|err| format!("failed to initialize payload spill directory: {err}"))?;
         let core = AppCoreState::new(http_engine);
         let _ = core.set_workspace_registry_path(config.workspace_registry.clone());
+        let global_env_path = config
+            .workspace_registry
+            .as_ref()
+            .and_then(|p| p.parent().map(|d| d.join("global-env.yaml")))
+            .or_else(default_global_env_path);
+        let _ = core.set_global_env_path(global_env_path);
 
         let restored = config.workspace_registry.is_some()
             && matches!(core.restore_last_workspace(), Ok(Some(_)));
@@ -652,9 +660,19 @@ struct ReadPayloadLinesArgs {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ReadPayloadRawSliceArgs {
+    execution_id: String,
+    offset: u64,
+    length: usize,
+}
+
+#[derive(Deserialize)]
 struct InitWorkspaceArgs {
     path: String,
     name: String,
+    #[serde(default)]
+    template: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -751,6 +769,10 @@ struct ResolvePreviewArgs {
     env_name: Option<String>,
     #[serde(default)]
     env_overrides: Option<BTreeMap<String, String>>,
+    #[serde(default)]
+    folder_path: Option<String>,
+    #[serde(default)]
+    relative_path: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -858,6 +880,95 @@ struct RunCollectionArgs {
     env_name: Option<String>,
     #[serde(default)]
     stop_on_error: bool,
+    #[serde(default)]
+    iterations: Option<usize>,
+    #[serde(default)]
+    delay_ms: Option<u64>,
+    #[serde(default)]
+    data_csv: Option<String>,
+    #[serde(default)]
+    data_json: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MoveWorkspaceNodeArgs {
+    source_path: String,
+    #[serde(default)]
+    target_folder_path: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RenameWorkspaceNodeArgs {
+    relative_path: String,
+    new_name: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SaveGlobalVariablesArgs {
+    variables: BTreeMap<String, String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SaveFolderMetaIpcArgs {
+    relative_path: String,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    headers: Option<Vec<HeaderItemDto>>,
+    #[serde(default)]
+    auth: Option<FolderAuthConfigDto>,
+    #[serde(default)]
+    variables: Option<BTreeMap<String, String>>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SaveResponseExampleArgs {
+    relative_path: String,
+    example: SaveResponseExampleInputDto,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DeleteResponseExampleArgs {
+    relative_path: String,
+    example_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ServeExamplesInMockArgs {
+    #[serde(default)]
+    port: Option<u16>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ExportWorkspaceCollectionArgs {
+    format: String,
+    #[serde(default = "default_true_bool")]
+    mask_secrets: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GenerateCollectionFromOpenApiArgs {
+    spec_yaml: String,
+    #[serde(default)]
+    target_folder: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GenerateOpenApiFromWorkspaceArgs {
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    version: Option<String>,
 }
 
 #[allow(clippy::too_many_lines)]
@@ -902,8 +1013,28 @@ async fn ipc_handler(
             },
             Err(err) => text_error_response(StatusCode::BAD_REQUEST, &err),
         },
+        "read_payload_raw_slice" => match parse_args::<ReadPayloadRawSliceArgs>(payload) {
+            Ok(req) => match state
+                .core
+                .read_raw_slice(&req.execution_id, req.offset, req.length)
+            {
+                Ok(bytes) => {
+                    payload_bytes_response(StatusCode::OK, "application/octet-stream", bytes)
+                }
+                Err(err) => payload_error_response(err),
+            },
+            Err(err) => text_error_response(StatusCode::BAD_REQUEST, &err),
+        },
         "init_radome_workspace" => match parse_args::<InitWorkspaceArgs>(payload) {
-            Ok(req) => map_json_result(state.core.init_workspace(req.path, &req.name)),
+            Ok(req) => map_json_result(state.core.init_workspace_with_template(
+                req.path,
+                &req.name,
+                req.template.as_deref(),
+            )),
+            Err(err) => text_error_response(StatusCode::BAD_REQUEST, &err),
+        },
+        "update_workspace_config" => match parse_args::<UpdateWorkspaceConfigArgsDto>(payload) {
+            Ok(req) => map_json_result(state.core.update_workspace_config(req)),
             Err(err) => text_error_response(StatusCode::BAD_REQUEST, &err),
         },
         "open_radome_workspace" => match parse_args::<OpenWorkspaceArgs>(payload) {
@@ -1010,11 +1141,12 @@ async fn ipc_handler(
             Err(err) => text_error_response(StatusCode::BAD_REQUEST, &err),
         },
         "resolve_request_preview" => match parse_args::<ResolvePreviewArgs>(payload) {
-            Ok(req) => map_json_result(state.core.resolve_request_preview(
+            Ok(req) => map_json_result(state.core.resolve_request_preview_with_folder(
                 &req.url,
                 &req.headers,
                 req.env_name.as_deref(),
                 req.env_overrides.as_ref(),
+                req.relative_path.as_deref().or(req.folder_path.as_deref()),
             )),
             Err(err) => text_error_response(StatusCode::BAD_REQUEST, &err),
         },
@@ -1109,9 +1241,111 @@ async fn ipc_handler(
             Ok(req) => map_json_result(
                 state
                     .core
-                    .run_collection(req.folder_path, req.env_name, req.stop_on_error)
+                    .run_collection_with_options(RunCollectionOptionsDto {
+                        folder_path: req.folder_path,
+                        env_name: req.env_name,
+                        stop_on_error: req.stop_on_error,
+                        iterations: req.iterations,
+                        delay_ms: req.delay_ms,
+                        data_csv: req.data_csv,
+                        data_json: req.data_json,
+                    })
                     .await,
             ),
+            Err(err) => text_error_response(StatusCode::BAD_REQUEST, &err),
+        },
+        "move_workspace_node" => match parse_args::<MoveWorkspaceNodeArgs>(payload) {
+            Ok(req) => map_json_result(
+                state
+                    .core
+                    .move_workspace_node(&req.source_path, &req.target_folder_path),
+            ),
+            Err(err) => text_error_response(StatusCode::BAD_REQUEST, &err),
+        },
+        "rename_workspace_node" => match parse_args::<RenameWorkspaceNodeArgs>(payload) {
+            Ok(req) => map_json_result(
+                state
+                    .core
+                    .rename_workspace_node(&req.relative_path, &req.new_name),
+            ),
+            Err(err) => text_error_response(StatusCode::BAD_REQUEST, &err),
+        },
+        "duplicate_workspace_request" => match parse_args::<DeleteWorkspaceRequestArgs>(payload) {
+            Ok(req) => map_json_result(state.core.duplicate_workspace_request(&req.relative_path)),
+            Err(err) => text_error_response(StatusCode::BAD_REQUEST, &err),
+        },
+        "delete_workspace_folder" => match parse_args::<DeleteWorkspaceRequestArgs>(payload) {
+            Ok(req) => map_json_result(state.core.delete_workspace_folder(&req.relative_path)),
+            Err(err) => text_error_response(StatusCode::BAD_REQUEST, &err),
+        },
+        "save_folder_meta" => match parse_args::<SaveFolderMetaIpcArgs>(payload) {
+            Ok(req) => map_json_result(state.core.save_folder_meta(SaveFolderMetaArgsDto {
+                relative_path: req.relative_path,
+                name: req.name,
+                headers: req.headers,
+                auth: req.auth,
+                variables: req.variables,
+            })),
+            Err(err) => text_error_response(StatusCode::BAD_REQUEST, &err),
+        },
+        "get_global_variables" => map_json_result(state.core.get_global_variables()),
+        "save_global_variables" => match parse_args::<SaveGlobalVariablesArgs>(payload) {
+            Ok(req) => map_json_result(state.core.save_global_variables(req.variables)),
+            Err(err) => text_error_response(StatusCode::BAD_REQUEST, &err),
+        },
+        "save_response_example" => match parse_args::<SaveResponseExampleArgs>(payload) {
+            Ok(req) => map_json_result(
+                state
+                    .core
+                    .save_response_example(&req.relative_path, req.example),
+            ),
+            Err(err) => text_error_response(StatusCode::BAD_REQUEST, &err),
+        },
+        "delete_response_example" => match parse_args::<DeleteResponseExampleArgs>(payload) {
+            Ok(req) => map_json_result(
+                state
+                    .core
+                    .delete_response_example(&req.relative_path, &req.example_id),
+            ),
+            Err(err) => text_error_response(StatusCode::BAD_REQUEST, &err),
+        },
+        "serve_examples_in_mock" => match parse_args::<ServeExamplesInMockArgs>(payload) {
+            Ok(req) => map_json_result(state.core.serve_examples_in_mock(req.port).await),
+            Err(err) => text_error_response(StatusCode::BAD_REQUEST, &err),
+        },
+        "export_workspace_collection" => match parse_args::<ExportWorkspaceCollectionArgs>(payload)
+        {
+            Ok(req) => map_json_result(
+                state
+                    .core
+                    .export_workspace_collection(&req.format, req.mask_secrets),
+            ),
+            Err(err) => text_error_response(StatusCode::BAD_REQUEST, &err),
+        },
+        "generate_collection_from_openapi" => {
+            match parse_args::<GenerateCollectionFromOpenApiArgs>(payload) {
+                Ok(req) => map_json_result(state.core.generate_collection_from_openapi(
+                    &req.spec_yaml,
+                    req.target_folder.as_deref(),
+                )),
+                Err(err) => text_error_response(StatusCode::BAD_REQUEST, &err),
+            }
+        }
+        "generate_openapi_from_workspace" => {
+            match parse_args::<GenerateOpenApiFromWorkspaceArgs>(payload) {
+                Ok(req) => {
+                    map_json_result(state.core.generate_openapi_from_workspace(
+                        req.title.as_deref(),
+                        req.version.as_deref(),
+                    ))
+                }
+                Err(err) => text_error_response(StatusCode::BAD_REQUEST, &err),
+            }
+        }
+        "generate_mock_routes_from_openapi" => match parse_args::<LintOpenApiArgs>(payload) {
+            Ok(req) => {
+                map_json_result(generate_mock_routes_from_openapi_standalone(&req.spec_yaml))
+            }
             Err(err) => text_error_response(StatusCode::BAD_REQUEST, &err),
         },
         other => text_error_response(
@@ -1983,5 +2217,177 @@ mod tests {
             secrets.iter().any(|s| s.name == DEMO_SEED_SECRET_NAME),
             "demo secret should still be seeded when the demo workspace is corrupt"
         );
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn v3_ipc_commands_and_raw_slice_work_over_http_bridge() {
+        let dist = tempfile::tempdir().unwrap();
+        std::fs::write(dist.path().join("index.html"), "<html><head></head></html>").unwrap();
+        let ws_base = tempfile::tempdir().unwrap();
+        let spill = tempfile::tempdir().unwrap();
+        let registry_file = ws_base.path().join("cfg").join("workspaces.json");
+        let cfg = ServerConfig {
+            dist_dir: dist.path().to_path_buf(),
+            spill_dir: spill.path().to_path_buf(),
+            demo_workspace: None,
+            seed_demo_secret: false,
+            workspace_registry: Some(registry_file),
+        };
+        let (addr, token) = spawn_server_from_config(&cfg).await;
+        let client = reqwest::Client::new();
+
+        // 1) Init workspace with template + update_workspace_config
+        let ws_path = ws_base.path().join("rest_ws");
+        let resp = post_ipc(
+            &client,
+            addr,
+            &token,
+            "init_radome_workspace",
+            serde_json::json!({
+                "path": ws_path.to_string_lossy(),
+                "name": "Bridge V3",
+                "template": "rest"
+            }),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let updated: Value = post_ipc(
+            &client,
+            addr,
+            &token,
+            "update_workspace_config",
+            serde_json::json!({ "name": "Bridge V3 Updated", "description": "Ready" }),
+        )
+        .await
+        .json()
+        .await
+        .unwrap();
+        assert_eq!(updated["name"], "Bridge V3 Updated");
+        assert_eq!(updated["description"], "Ready");
+
+        // 2) Global variables round-trip
+        let saved_globals: Value = post_ipc(
+            &client,
+            addr,
+            &token,
+            "save_global_variables",
+            serde_json::json!({ "variables": { "G_KEY": "g_val" } }),
+        )
+        .await
+        .json()
+        .await
+        .unwrap();
+        assert_eq!(saved_globals["G_KEY"], "g_val");
+        let fetched_globals: Value = post_ipc(
+            &client,
+            addr,
+            &token,
+            "get_global_variables",
+            serde_json::json!({}),
+        )
+        .await
+        .json()
+        .await
+        .unwrap();
+        assert_eq!(fetched_globals["G_KEY"], "g_val");
+
+        // 3) Export & OpenAPI sync over bridge
+        let exported: Value = post_ipc(
+            &client,
+            addr,
+            &token,
+            "export_workspace_collection",
+            serde_json::json!({ "format": "postman_v21", "maskSecrets": true }),
+        )
+        .await
+        .json()
+        .await
+        .unwrap();
+        assert!(exported["requestCount"].as_u64().unwrap_or(0) >= 2);
+
+        let openapi_yaml: String = post_ipc(
+            &client,
+            addr,
+            &token,
+            "generate_openapi_from_workspace",
+            serde_json::json!({ "title": "Bridge API" }),
+        )
+        .await
+        .json()
+        .await
+        .unwrap();
+        assert!(openapi_yaml.contains("openapi: 3.1.0"));
+
+        let mock_routes: Value = post_ipc(
+            &client,
+            addr,
+            &token,
+            "generate_mock_routes_from_openapi",
+            serde_json::json!({ "specYaml": openapi_yaml }),
+        )
+        .await
+        .json()
+        .await
+        .unwrap();
+        assert_ne!(mock_routes.as_array().unwrap().len(), 0);
+
+        // 4) read_payload_raw_slice returns exact raw PNG bytes (0x89 0x50 0x4E 0x47)
+        let png_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let png_addr = png_listener.local_addr().unwrap();
+        let png_srv = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+            loop {
+                let (mut socket, _) = png_listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 2048];
+                let n = socket.read(&mut buf).await.unwrap();
+                if n == 0 {
+                    // Connection timing probe closed without sending HTTP bytes.
+                    continue;
+                }
+                let mut resp = b"HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: 8\r\nConnection: close\r\n\r\n".to_vec();
+                resp.extend_from_slice(&[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]);
+                socket.write_all(&resp).await.unwrap();
+                break;
+            }
+        });
+
+        let exec: Value = post_ipc(
+            &client,
+            addr,
+            &token,
+            "execute_http_request",
+            serde_json::json!({
+                "args": {
+                    "method": "GET",
+                    "url": format!("http://{png_addr}/logo.png"),
+                    "headers": [],
+                    "body": null
+                }
+            }),
+        )
+        .await
+        .json()
+        .await
+        .unwrap();
+        png_srv.await.unwrap();
+        let exec_id = exec["executionId"].as_str().unwrap();
+
+        let raw_slice_resp = post_ipc(
+            &client,
+            addr,
+            &token,
+            "read_payload_raw_slice",
+            serde_json::json!({
+                "executionId": exec_id,
+                "offset": 0,
+                "length": 4
+            }),
+        )
+        .await;
+        assert_eq!(raw_slice_resp.status(), StatusCode::OK);
+        let raw_bytes = raw_slice_resp.bytes().await.unwrap();
+        assert_eq!(&raw_bytes[..], &[0x89, 0x50, 0x4E, 0x47]);
     }
 }

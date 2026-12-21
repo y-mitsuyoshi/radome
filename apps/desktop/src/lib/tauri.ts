@@ -9,6 +9,7 @@ import type {
   EnvironmentFileDto,
   ExecuteHttpArgs,
   ExecutionSummary,
+  ExportWorkspaceDto,
   GitWorkspaceStatus,
   GraphQlRequestArgs,
   GraphQlSchemaSummary,
@@ -26,9 +27,13 @@ import type {
   MockServerState,
   OAuth2FetchArgs,
   OAuth2TokenDto,
+  OpenApiCollectionSyncDto,
   OpenApiLintIssue,
   ResolvedPreviewArgs,
   ResolvedPreviewDto,
+  RunCollectionOptions,
+  SaveFolderMetaArgs,
+  SaveResponseExampleInput,
   SaveWorkspaceRequestSpec,
   ScriptExecutionReport,
   ScriptRunArgs,
@@ -39,11 +44,14 @@ import type {
   TeamBundleImportResult,
   TeamPolicyDto,
   TimingBreakdown,
+  UpdateWorkspaceConfigArgs,
   VaultSecretEntry,
   VaultStatusDto,
   WorkspaceConfigDto,
   WorkspaceEntryDto,
+  WorkspaceExportFormat,
   WorkspaceListDto,
+  WorkspaceTemplateKind,
   WsMessageItem,
 } from "./types";
 
@@ -56,6 +64,7 @@ export type {
   EnvironmentFileDto,
   ExecuteHttpArgs,
   ExecutionSummary,
+  ExportWorkspaceDto,
   GitWorkspaceStatus,
   GraphQlRequestArgs,
   GraphQlSchemaSummary,
@@ -73,9 +82,13 @@ export type {
   MockServerState,
   OAuth2FetchArgs,
   OAuth2TokenDto,
+  OpenApiCollectionSyncDto,
   OpenApiLintIssue,
   ResolvedPreviewArgs,
   ResolvedPreviewDto,
+  RunCollectionOptions,
+  SaveFolderMetaArgs,
+  SaveResponseExampleInput,
   SaveWorkspaceRequestSpec,
   ScriptExecutionReport,
   ScriptRunArgs,
@@ -86,11 +99,14 @@ export type {
   TeamBundleImportResult,
   TeamPolicyDto,
   TimingBreakdown,
+  UpdateWorkspaceConfigArgs,
   VaultSecretEntry,
   VaultStatusDto,
   WorkspaceConfigDto,
   WorkspaceEntryDto,
+  WorkspaceExportFormat,
   WorkspaceListDto,
+  WorkspaceTemplateKind,
   WsMessageItem,
 };
 
@@ -136,25 +152,31 @@ function isArrayBufferValue(raw: unknown): raw is ArrayBuffer {
 }
 
 /**
+ * Converts raw payload bytes returned by Tauri IPC into a Uint8Array,
+ * accepting ArrayBuffer, TypedArray/DataView views, and number[].
+ */
+export function decodePayloadBytes(raw: unknown): Uint8Array {
+  if (isArrayBufferValue(raw)) {
+    return new Uint8Array(raw);
+  }
+  if (ArrayBuffer.isView(raw)) {
+    return new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength);
+  }
+  if (Array.isArray(raw)) {
+    if (!raw.every((byte) => typeof byte === "number")) {
+      throw new TypeError("decodePayloadBytes: expected an array of byte numbers");
+    }
+    return new Uint8Array(raw);
+  }
+  throw new TypeError("decodePayloadBytes: unsupported payload representation");
+}
+
+/**
  * Decodes raw payload bytes returned by Tauri IPC, accepting ArrayBuffer,
  * TypedArray/DataView views (respecting byteOffset/byteLength) and number[].
  */
 export function decodePayloadText(raw: unknown): string {
-  if (isArrayBufferValue(raw)) {
-    return new TextDecoder("utf-8").decode(new Uint8Array(raw));
-  }
-  if (ArrayBuffer.isView(raw)) {
-    return new TextDecoder("utf-8").decode(
-      new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength),
-    );
-  }
-  if (Array.isArray(raw)) {
-    if (!raw.every((byte) => typeof byte === "number")) {
-      throw new TypeError("decodePayloadText: expected an array of byte numbers");
-    }
-    return new TextDecoder("utf-8").decode(new Uint8Array(raw));
-  }
-  throw new TypeError("decodePayloadText: unsupported payload representation");
+  return new TextDecoder("utf-8").decode(decodePayloadBytes(raw));
 }
 
 let mockBackend: IpcBackend | null = null;
@@ -199,15 +221,42 @@ export async function fetchPayloadLines(
   return decodePayloadText(raw);
 }
 
+export async function readPayloadRawSlice(
+  executionId: string,
+  offset = 0,
+  length = 65536,
+): Promise<Uint8Array> {
+  if (import.meta.env.DEV && isDevMockActive()) {
+    return getMockBackend().readPayloadRawSlice(executionId, offset, length);
+  }
+  const raw: unknown = await invoke<unknown>("read_payload_raw_slice", {
+    executionId,
+    offset,
+    length,
+  });
+  return decodePayloadBytes(raw);
+}
+
 export async function initRadomeWorkspace(
   path: string,
   name: string,
+  template?: WorkspaceTemplateKind,
 ): Promise<WorkspaceConfigDto> {
   if (import.meta.env.DEV && isDevMockActive()) {
-    return getMockBackend().initWorkspace(path, name);
+    return getMockBackend().initWorkspace(path, name, template);
   }
-  const raw = await invoke<string>("init_radome_workspace", { path, name });
+  const payload = template ? { path, name, template } : { path, name };
+  const raw = await invoke<string>("init_radome_workspace", payload);
   return JSON.parse(raw) as WorkspaceConfigDto;
+}
+
+export async function updateWorkspaceConfig(
+  args: UpdateWorkspaceConfigArgs,
+): Promise<WorkspaceConfigDto> {
+  if (import.meta.env.DEV && isDevMockActive()) {
+    return getMockBackend().updateWorkspaceConfig(args);
+  }
+  return invoke<WorkspaceConfigDto>("update_workspace_config", { ...args });
 }
 
 export async function openRadomeWorkspace(path: string): Promise<WorkspaceConfigDto> {
@@ -461,6 +510,8 @@ export async function resolveRequestPreview(
     headers: args.headers,
     envName: args.envName,
     envOverrides: args.envOverrides,
+    folderPath: args.folderPath,
+    relativePath: args.relativePath,
   });
 }
 
@@ -652,13 +703,144 @@ export async function runCollection(
   folderPath: string,
   envName: string,
   stopOnError = false,
+  options?: RunCollectionOptions,
 ): Promise<CollectionRunReportDto> {
   if (import.meta.env.DEV && isDevMockActive()) {
-    return getMockBackend().runCollection(folderPath, envName, stopOnError);
+    return getMockBackend().runCollection(folderPath, envName, stopOnError, options);
   }
   return invoke<CollectionRunReportDto>("run_collection", {
     folderPath,
     envName,
     stopOnError,
+    iterations: options?.iterations,
+    delayMs: options?.delayMs,
+    dataCsv: options?.dataCsv,
+    dataJson: options?.dataJson,
   });
+}
+
+export async function moveWorkspaceNode(
+  sourcePath: string,
+  targetFolderPath: string,
+): Promise<CollectionNode> {
+  if (import.meta.env.DEV && isDevMockActive()) {
+    return getMockBackend().moveWorkspaceNode(sourcePath, targetFolderPath);
+  }
+  return invoke<CollectionNode>("move_workspace_node", { sourcePath, targetFolderPath });
+}
+
+export async function renameWorkspaceNode(
+  relativePath: string,
+  newName: string,
+): Promise<CollectionNode> {
+  if (import.meta.env.DEV && isDevMockActive()) {
+    return getMockBackend().renameWorkspaceNode(relativePath, newName);
+  }
+  return invoke<CollectionNode>("rename_workspace_node", { relativePath, newName });
+}
+
+export async function duplicateWorkspaceRequest(relativePath: string): Promise<CollectionNode> {
+  if (import.meta.env.DEV && isDevMockActive()) {
+    return getMockBackend().duplicateWorkspaceRequest(relativePath);
+  }
+  return invoke<CollectionNode>("duplicate_workspace_request", { relativePath });
+}
+
+export async function deleteWorkspaceFolder(relativePath: string): Promise<void> {
+  if (import.meta.env.DEV && isDevMockActive()) {
+    return getMockBackend().deleteWorkspaceFolder(relativePath);
+  }
+  return invoke<void>("delete_workspace_folder", { relativePath });
+}
+
+export async function saveFolderMeta(args: SaveFolderMetaArgs): Promise<CollectionNode> {
+  if (import.meta.env.DEV && isDevMockActive()) {
+    return getMockBackend().saveFolderMeta(args);
+  }
+  return invoke<CollectionNode>("save_folder_meta", { ...args });
+}
+
+export async function getGlobalVariables(): Promise<Record<string, string>> {
+  if (import.meta.env.DEV && isDevMockActive()) {
+    return getMockBackend().getGlobalVariables();
+  }
+  return invoke<Record<string, string>>("get_global_variables");
+}
+
+export async function saveGlobalVariables(
+  variables: Record<string, string>,
+): Promise<Record<string, string>> {
+  if (import.meta.env.DEV && isDevMockActive()) {
+    return getMockBackend().saveGlobalVariables(variables);
+  }
+  return invoke<Record<string, string>>("save_global_variables", { variables });
+}
+
+export async function saveResponseExample(
+  relativePath: string,
+  example: SaveResponseExampleInput,
+): Promise<CollectionNode> {
+  if (import.meta.env.DEV && isDevMockActive()) {
+    return getMockBackend().saveResponseExample(relativePath, example);
+  }
+  return invoke<CollectionNode>("save_response_example", { relativePath, example });
+}
+
+export async function deleteResponseExample(
+  relativePath: string,
+  exampleId: string,
+): Promise<void> {
+  if (import.meta.env.DEV && isDevMockActive()) {
+    return getMockBackend().deleteResponseExample(relativePath, exampleId);
+  }
+  return invoke<void>("delete_response_example", { relativePath, exampleId });
+}
+
+export async function serveExamplesInMock(port?: number): Promise<MockServerState> {
+  if (import.meta.env.DEV && isDevMockActive()) {
+    return getMockBackend().serveExamplesInMock(port);
+  }
+  return invoke<MockServerState>("serve_examples_in_mock", port !== undefined ? { port } : {});
+}
+
+export async function exportWorkspaceCollection(
+  format: WorkspaceExportFormat,
+  maskSecrets = true,
+): Promise<ExportWorkspaceDto> {
+  if (import.meta.env.DEV && isDevMockActive()) {
+    return getMockBackend().exportWorkspaceCollection(format, maskSecrets);
+  }
+  return invoke<ExportWorkspaceDto>("export_workspace_collection", { format, maskSecrets });
+}
+
+export async function generateCollectionFromOpenApi(
+  specYaml: string,
+  targetFolder?: string,
+): Promise<OpenApiCollectionSyncDto> {
+  if (import.meta.env.DEV && isDevMockActive()) {
+    return getMockBackend().generateCollectionFromOpenApi(specYaml, targetFolder);
+  }
+  return invoke<OpenApiCollectionSyncDto>("generate_collection_from_openapi", {
+    specYaml,
+    targetFolder,
+  });
+}
+
+export async function generateOpenApiFromWorkspace(
+  title?: string,
+  version?: string,
+): Promise<string> {
+  if (import.meta.env.DEV && isDevMockActive()) {
+    return getMockBackend().generateOpenApiFromWorkspace(title, version);
+  }
+  return invoke<string>("generate_openapi_from_workspace", { title, version });
+}
+
+export async function generateMockRoutesFromOpenApi(
+  specYaml: string,
+): Promise<MockRouteConfig[]> {
+  if (import.meta.env.DEV && isDevMockActive()) {
+    return getMockBackend().generateMockRoutesFromOpenApi(specYaml);
+  }
+  return invoke<MockRouteConfig[]>("generate_mock_routes_from_openapi", { specYaml });
 }

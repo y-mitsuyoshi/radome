@@ -1,6 +1,11 @@
 import { describe, expect, it } from "vitest";
 import { detectInitialLocale, en, ja, translate, type TranslationKey } from "./i18n";
 
+const nonTestSources = import.meta.glob<string>(
+  ["../**/*.ts", "../**/*.tsx", "!../**/*.test.ts", "!../**/*.test.tsx", "!./i18n.ts"],
+  { query: "?raw", import: "default", eager: true },
+);
+
 function extractPlaceholders(template: string): string[] {
   const matches = template.match(/\{([a-zA-Z0-9_]+)\}/g) ?? [];
   return [...new Set(matches)].sort();
@@ -52,5 +57,13 @@ describe("i18n dictionaries and locale detection", () => {
     expect(detectInitialLocale({ language: "fr-FR" })).toBe("en");
     expect(detectInitialLocale({ language: "" })).toBe("en");
     expect(detectInitialLocale(null)).toBe("en");
+  });
+
+  it("ensures every i18n key in en/ja is referenced in non-test source files (0 unused keys)", () => {
+    const combined = Object.values(nonTestSources).join("\n");
+    const unused = (Object.keys(en) as TranslationKey[]).filter(
+      (key) => !combined.includes(`"${key}"`) && !combined.includes(`'${key}'`),
+    );
+    expect(unused, `Unused i18n keys found: ${unused.join(", ")}`).toEqual([]);
   });
 });

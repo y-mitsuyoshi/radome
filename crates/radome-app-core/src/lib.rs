@@ -4,6 +4,7 @@
 //! secret-scrubbing bridge, and protocol adapter can be compiled and unit-tested even
 //! in headless Linux environments.
 
+pub mod export_ops;
 pub mod media;
 pub mod migration;
 pub mod vault_team;
@@ -16,6 +17,7 @@ use std::path::{Path, PathBuf};
 use std::sync::RwLock;
 use std::time::{Duration, Instant};
 
+pub use export_ops::{ExportWorkspaceDto, OpenApiCollectionSyncDto};
 pub use media::{
     PAYLOAD_SVG_CSP_HEADER, decode_base64_bounded, detect_mime_type,
     payload_security_headers_for_content_type, safe_raw_content_type,
@@ -27,11 +29,15 @@ pub use migration::{
 };
 pub use vault_team::{TeamBundleExportDto, TeamBundleImportResult, TeamPolicyDto, VaultStatusDto};
 pub use workspace_ops::{
-    CollectionRunCaseDto, CollectionRunReportDto, CookieEntryDto, EnvironmentFileDto,
-    ResolvedPreviewDto, SaveWorkspaceRequestSpecDto,
+    ChainRuleDto, CollectionRunCaseDto, CollectionRunReportDto, CookieEntryDto, EnvironmentFileDto,
+    FolderAuthConfigDto, GraphqlSpecDto, GrpcSpecDto, HeaderItemDto, InheritedFolderInfoDto,
+    McpSpecDto, PersistedMultipartFieldDto, RequestAssertionDto, RequestAuthDto,
+    RequestSettingsDto, ResolvedPreviewDto, ResolvedVariableInfoDto, RunCollectionOptionsDto,
+    SaveFolderMetaArgsDto, SaveResponseExampleInputDto, SaveWorkspaceRequestSpecDto,
+    SavedResponseExampleDto, SseSpecDto, UpdateWorkspaceConfigArgsDto, WebsocketSpecDto,
 };
 pub use workspace_registry::{
-    WorkspaceEntryDto, WorkspaceListDto, default_workspace_registry_path,
+    WorkspaceEntryDto, WorkspaceListDto, default_global_env_path, default_workspace_registry_path,
 };
 
 use radome_ai::{
@@ -50,9 +56,9 @@ use radome_auth::{
 use radome_compat::{ImportFormat, import_collection};
 use radome_core::cookies::CookieJar;
 use radome_core::{
-    FOLDER_META_FILENAME, FolderSpec, LoadedWorkspaceRequest, ProtocolKind, RequestSpec,
-    TemplateContext, WORKSPACE_META_DIR, WorkspaceAiPolicy, WorkspaceConfig, init_workspace_dir,
-    load_workspace_requests, normalize_posix_rel_path, read_yaml,
+    FolderAuthConfig, RequestSpec, TemplateContext, WORKSPACE_META_DIR, WorkspaceAiPolicy,
+    WorkspaceConfig, WorkspaceTemplate, init_workspace_dir, init_workspace_dir_with_template,
+    read_yaml, resolve_folder_inheritance, write_yaml_lf,
 };
 use radome_crypto::{OsKeyringBackend, SecretBackend as _, SecretString, fill_random_bytes};
 use radome_mock::{
@@ -143,6 +149,8 @@ pub struct AppCoreState {
     pub(crate) workspace_root: RwLock<Option<PathBuf>>,
     pub(crate) workspace_ai_policy: RwLock<WorkspaceAiPolicy>,
     pub(crate) workspace_registry_path: RwLock<Option<PathBuf>>,
+    pub(crate) global_env_path: RwLock<Option<PathBuf>>,
+    pub(crate) global_variables_mem: RwLock<BTreeMap<String, String>>,
     pub(crate) vault_secrets: RwLock<BTreeMap<String, StoredVaultSecret>>,
     pub(crate) unlocked_vault: RwLock<Option<vault_team::UnlockedVaultSlot>>,
     pub(crate) cookie_jar: RwLock<CookieJar>,
@@ -186,6 +194,8 @@ impl AppCoreState {
             workspace_root: RwLock::new(None),
             workspace_ai_policy: RwLock::new(WorkspaceAiPolicy::Disabled),
             workspace_registry_path: RwLock::new(None),
+            global_env_path: RwLock::new(None),
+            global_variables_mem: RwLock::new(BTreeMap::new()),
             vault_secrets: RwLock::new(BTreeMap::new()),
             unlocked_vault: RwLock::new(None),
             cookie_jar: RwLock::new(CookieJar::default()),
@@ -278,6 +288,17 @@ impl AppCoreState {
             status: result.status,
             final_url: result.final_url.clone(),
             headers: result.headers.clone(),
+            sent_headers: result.sent_headers.clone(),
+            redirect_hops: result
+                .redirect_hops
+                .iter()
+                .map(|hop| RedirectHopDto {
+                    from_url: hop.from_url.clone(),
+                    to_url: hop.to_url.clone(),
+                    status: hop.status,
+                    stripped_headers: hop.stripped_headers.clone(),
+                })
+                .collect(),
             total_bytes: result.total_bytes,
             total_lines: result.total_lines,
             sha256_hex: result.sha256_hex.clone(),
@@ -305,12 +326,53 @@ impl AppCoreState {
     ) -> Result<ExecutionSummaryDto, String> {
         validate_execute_args(&args)?;
 
-        let (tctx, _is_prod) =
-            self.build_template_context(args.env_name.as_deref(), args.env_overrides.as_ref())?;
+        let folder_ref = args
+            .relative_path
+            .as_deref()
+            .or(args.folder_path.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        let folder_inheritance = if let Some(rel) = folder_ref
+            && let Some(root) = self
+                .workspace_root
+                .read()
+                .ok()
+                .and_then(|guard| guard.clone())
+        {
+            resolve_folder_inheritance(&root, rel).ok()
+        } else {
+            None
+        };
+
+        let (tctx, _is_prod) = self.build_template_context_for_folder(
+            args.env_name.as_deref(),
+            folder_inheritance.as_ref().map(|fi| &fi.variables),
+            args.env_overrides.as_ref(),
+        )?;
 
         let mut url = self.expand_template_str(&tctx, &args.url)?;
-        let mut headers = Vec::with_capacity(args.headers.len());
+
+        // Merge inherited enabled folder headers underneath request headers (request wins).
+        let mut merged_raw_headers: Vec<(String, String)> = Vec::new();
+        if let Some(fi) = &folder_inheritance {
+            for h in fi.headers.iter().filter(|h| h.enabled) {
+                set_or_replace_header(&mut merged_raw_headers, &h.name, &h.value);
+            }
+        }
         for (k, v) in &args.headers {
+            if let Some(existing) = merged_raw_headers
+                .iter_mut()
+                .find(|(ek, _)| ek.eq_ignore_ascii_case(k))
+            {
+                v.clone_into(&mut existing.1);
+            } else {
+                merged_raw_headers.push((k.clone(), v.clone()));
+            }
+        }
+
+        let mut headers = Vec::with_capacity(merged_raw_headers.len());
+        for (k, v) in &merged_raw_headers {
             headers.push((
                 self.expand_template_str(&tctx, k)?,
                 self.expand_template_str(&tctx, v)?,
@@ -339,7 +401,25 @@ impl AppCoreState {
             self.apply_cookies_to_request(&url, &mut headers);
         }
 
-        let expanded_auth = match &args.auth {
+        let request_inherits_auth = match &args.auth {
+            None => true,
+            Some(a) => {
+                let kind = a.auth_type.trim();
+                kind.is_empty()
+                    || kind.eq_ignore_ascii_case("none")
+                    || kind.eq_ignore_ascii_case("inherit")
+            }
+        };
+        let effective_raw_auth: Option<AuthConfigDto> = if request_inherits_auth {
+            folder_inheritance
+                .as_ref()
+                .and_then(|fi| fi.auth.as_ref())
+                .and_then(folder_auth_to_auth_config_dto)
+        } else {
+            None
+        };
+
+        let expanded_auth = match effective_raw_auth.as_ref().or(args.auth.as_ref()) {
             Some(auth) => Some(expand_auth_config(self, &tctx, auth)?),
             None => None,
         };
@@ -364,6 +444,10 @@ impl AppCoreState {
         let tls_configs = build_tls_configs(&url, args.tls.as_ref())?;
         let proxy = build_proxy_config(args.proxy.as_ref())?;
 
+        let max_redirects = args
+            .max_redirects
+            .unwrap_or(radome_protocols::DEFAULT_MAX_REDIRECTS);
+
         let input = HttpRequestInput {
             method: args.method.clone(),
             url: url.clone(),
@@ -373,7 +457,7 @@ impl AppCoreState {
             } else {
                 expanded_body_str.as_ref().map(|s| s.as_bytes().to_vec())
             },
-            max_redirects: radome_protocols::DEFAULT_MAX_REDIRECTS,
+            max_redirects,
         };
 
         let options = HttpExecutionOptions {
@@ -381,6 +465,9 @@ impl AppCoreState {
             tls_configs: tls_configs.clone(),
             proxy: proxy.clone(),
             measure_connection_timing: true,
+            follow_redirects: args.follow_redirects,
+            max_redirects: args.max_redirects,
+            timeout_ms: args.timeout_ms,
         };
 
         let mut detailed = self
@@ -442,6 +529,9 @@ impl AppCoreState {
                     tls_configs,
                     proxy,
                     measure_connection_timing: true,
+                    follow_redirects: Some(false),
+                    max_redirects: Some(0),
+                    timeout_ms: args.timeout_ms,
                 };
                 // Clean up spilled payload from the 401 challenge response before replacing.
                 remove_evicted_spill_file(Some(detailed.result));
@@ -726,6 +816,28 @@ impl AppCoreState {
             .map_err(|err| PayloadUriError::Internal(err.to_string()))
     }
 
+    pub fn read_raw_slice(
+        &self,
+        execution_id: &str,
+        offset: u64,
+        length: usize,
+    ) -> Result<Vec<u8>, PayloadUriError> {
+        if !is_valid_execution_id(execution_id) {
+            return Err(PayloadUriError::BadRequest(
+                "invalid execution id".to_owned(),
+            ));
+        }
+        let guard = self.executions.read().map_err(|_| {
+            PayloadUriError::Internal("failed to acquire execution store read lock".to_owned())
+        })?;
+        let result = guard.get(execution_id).ok_or_else(|| {
+            PayloadUriError::NotFound(format!("execution `{execution_id}` not found"))
+        })?;
+        result
+            .read_byte_range(offset, length)
+            .map_err(|err| PayloadUriError::Internal(err.to_string()))
+    }
+
     pub fn read_raw_payload(
         &self,
         execution_id: &str,
@@ -789,6 +901,17 @@ impl AppCoreState {
     // Public workspace API keeps owned String paths from IPC callers; input is normalized before use.
     #[allow(clippy::needless_pass_by_value)]
     pub fn init_workspace(&self, path: String, name: &str) -> Result<String, String> {
+        self.init_workspace_with_template(path, name, None)
+    }
+
+    // Public workspace API keeps owned String paths from IPC callers; input is normalized before use.
+    #[allow(clippy::needless_pass_by_value)]
+    pub fn init_workspace_with_template(
+        &self,
+        path: String,
+        name: &str,
+        template: Option<&str>,
+    ) -> Result<String, String> {
         let root = normalize_workspace_root(&path)?;
         let ws_file = root.join(WORKSPACE_META_DIR).join("workspace.yaml");
         if ws_file.exists() {
@@ -797,17 +920,69 @@ impl AppCoreState {
                 root.display()
             ));
         }
-        let cfg = init_workspace_dir(&root, normalized_workspace_name(name))
-            .map_err(|err| err.to_string())?;
+        let parsed_template = match template {
+            Some(raw) => WorkspaceTemplate::parse(raw).map_err(|err| err.to_string())?,
+            None => WorkspaceTemplate::Empty,
+        };
+        let cfg = init_workspace_dir_with_template(
+            &root,
+            normalized_workspace_name(name),
+            parsed_template,
+        )
+        .map_err(|err| err.to_string())?;
         self.set_workspace_state(&root, cfg.ai_policy)?;
         let dto = WorkspaceConfigDto {
             schema_version: cfg.schema_version,
             id: cfg.id,
             name: cfg.name,
             ai_policy: cfg.ai_policy,
+            description: cfg.description,
             path: Some(crate::workspace_registry::workspace_path_string(&root)),
         };
         serde_json::to_string(&dto).map_err(|err| err.to_string())
+    }
+
+    pub fn update_workspace_config(
+        &self,
+        args: UpdateWorkspaceConfigArgsDto,
+    ) -> Result<WorkspaceConfigDto, String> {
+        let root = self.require_workspace_root()?;
+        let ws_file = root.join(WORKSPACE_META_DIR).join("workspace.yaml");
+        let mut cfg: WorkspaceConfig = read_yaml(&ws_file).map_err(|err| err.to_string())?;
+
+        if let Some(new_name) = args.name {
+            let trimmed = new_name.trim();
+            if trimmed.is_empty() {
+                return Err("workspace name must not be empty".to_owned());
+            }
+            trimmed.clone_into(&mut cfg.name);
+        }
+        if let Some(policy) = args.ai_policy {
+            cfg.ai_policy = policy;
+        }
+        if let Some(desc) = args.description {
+            let trimmed = desc.trim();
+            cfg.description = if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_owned())
+            };
+        }
+
+        write_yaml_lf(&ws_file, &cfg).map_err(|err| err.to_string())?;
+        if let Ok(mut policy_guard) = self.workspace_ai_policy.write() {
+            *policy_guard = cfg.ai_policy;
+        }
+        self.record_workspace_opened(&root);
+
+        Ok(WorkspaceConfigDto {
+            schema_version: cfg.schema_version,
+            id: cfg.id,
+            name: cfg.name,
+            ai_policy: cfg.ai_policy,
+            description: cfg.description,
+            path: Some(crate::workspace_registry::workspace_path_string(&root)),
+        })
     }
 
     // Public workspace API keeps owned String paths from IPC callers; input is normalized before use.
@@ -822,6 +997,7 @@ impl AppCoreState {
             id: cfg.id,
             name: cfg.name,
             ai_policy: cfg.ai_policy,
+            description: cfg.description,
             path: Some(crate::workspace_registry::workspace_path_string(&root)),
         })
     }
@@ -853,6 +1029,7 @@ impl AppCoreState {
                 id: cfg.id,
                 name: cfg.name,
                 ai_policy: cfg.ai_policy,
+                description: cfg.description,
                 path: Some(crate::workspace_registry::workspace_path_string(&root)),
             })
         }
@@ -885,13 +1062,7 @@ impl AppCoreState {
         let Some(root) = root else {
             return Ok(Vec::new());
         };
-        let loaded = load_workspace_requests(&root).map_err(|err| err.to_string())?;
-        let mut tree = build_collection_tree(loaded);
-        let collections_dir = root.join("collections");
-        if collections_dir.is_dir() {
-            merge_empty_workspace_folders(&root, &collections_dir, &[], &mut tree);
-        }
-        Ok(tree)
+        workspace_ops::build_full_collection_tree(&root)
     }
 
     pub fn list_vault_secrets(&self) -> Result<Vec<VaultSecretEntryDto>, String> {
@@ -1028,6 +1199,9 @@ impl AppCoreState {
             tls_configs: Vec::new(),
             proxy: None,
             measure_connection_timing: true,
+            follow_redirects: None,
+            max_redirects: None,
+            timeout_ms: None,
         };
         let detailed = self
             .http_engine
@@ -1447,6 +1621,33 @@ impl AppCoreState {
         })
     }
 
+    pub fn export_workspace_collection(
+        &self,
+        format: &str,
+        mask_secrets: bool,
+    ) -> Result<ExportWorkspaceDto, String> {
+        let root = self.require_workspace_root()?;
+        export_ops::export_workspace_collection(&root, format, mask_secrets)
+    }
+
+    pub fn generate_collection_from_openapi(
+        &self,
+        spec_yaml: &str,
+        target_folder: Option<&str>,
+    ) -> Result<OpenApiCollectionSyncDto, String> {
+        let root = self.require_workspace_root()?;
+        export_ops::generate_collection_from_openapi(&root, spec_yaml, target_folder)
+    }
+
+    pub fn generate_openapi_from_workspace(
+        &self,
+        title: Option<&str>,
+        version: Option<&str>,
+    ) -> Result<String, String> {
+        let root = self.require_workspace_root()?;
+        export_ops::generate_openapi_from_workspace(&root, title, version)
+    }
+
     pub async fn send_scrubbed_ai_prompt(
         &self,
         args: AiSendArgsDto,
@@ -1760,6 +1961,26 @@ pub fn lint_openapi_spec_standalone(spec_yaml: &str) -> Result<Vec<OpenApiLintIs
         .collect())
 }
 
+pub fn generate_mock_routes_from_openapi_standalone(
+    spec_yaml: &str,
+) -> Result<Vec<MockRouteConfigDto>, String> {
+    let routes = export_ops::generate_mock_routes_from_openapi_spec(spec_yaml)?;
+    Ok(routes
+        .into_iter()
+        .enumerate()
+        .map(|(idx, route)| MockRouteConfigDto {
+            id: format!("oapi_mock_{}_{idx}", Ulid::new()),
+            method: route.method,
+            path: route.path,
+            status: route.status,
+            latency_ms: 0,
+            error_rate: 0.0,
+            body: route.body,
+            enabled: true,
+        })
+        .collect())
+}
+
 /// Bounded FIFO cache of recent executions keyed by execution id.
 pub struct ExecutionStore {
     order: VecDeque<String>,
@@ -1866,6 +2087,15 @@ pub struct TimingBreakdownDto {
     pub cert_subject: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RedirectHopDto {
+    pub from_url: String,
+    pub to_url: String,
+    pub status: u16,
+    pub stripped_headers: Vec<String>,
+}
+
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExecutionSummaryDto {
@@ -1873,6 +2103,8 @@ pub struct ExecutionSummaryDto {
     pub status: u16,
     pub final_url: String,
     pub headers: Vec<(String, String)>,
+    pub sent_headers: Vec<(String, String)>,
+    pub redirect_hops: Vec<RedirectHopDto>,
     pub total_bytes: u64,
     pub total_lines: usize,
     pub sha256_hex: String,
@@ -2222,6 +2454,16 @@ pub struct ExecuteHttpArgs {
     pub env_overrides: Option<BTreeMap<String, String>>,
     #[serde(default)]
     pub use_cookie_jar: Option<bool>,
+    #[serde(default)]
+    pub relative_path: Option<String>,
+    #[serde(default)]
+    pub folder_path: Option<String>,
+    #[serde(default)]
+    pub follow_redirects: Option<bool>,
+    #[serde(default)]
+    pub max_redirects: Option<usize>,
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
 }
 
 #[derive(Debug, Serialize)]
@@ -2231,10 +2473,12 @@ pub struct WorkspaceConfigDto {
     pub name: String,
     pub ai_policy: WorkspaceAiPolicy,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CollectionRequestItemDto {
     pub id: String,
@@ -2245,15 +2489,60 @@ pub struct CollectionRequestItemDto {
     pub url: String,
     pub tags: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub headers: Option<Vec<(String, String)>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub header_items: Vec<HeaderItemDto>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub query_params: Vec<HeaderItemDto>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub body: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub body_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub form_fields: Vec<HeaderItemDto>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub multipart_fields: Vec<PersistedMultipartFieldDto>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub binary_file_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub binary_file_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub binary_content_type: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auth: Option<RequestAuthDto>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub assertions: Vec<RequestAssertionDto>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pre_script: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub post_script: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub chain_rules: Vec<ChainRuleDto>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub settings: Option<RequestSettingsDto>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub examples: Vec<SavedResponseExampleDto>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub graphql: Option<GraphqlSpecDto>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub grpc: Option<GrpcSpecDto>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub websocket: Option<WebsocketSpecDto>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sse: Option<SseSpecDto>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mcp: Option<McpSpecDto>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub inherited_from_folder: Option<InheritedFolderInfoDto>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub relative_path: Option<String>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(untagged)]
+#[allow(clippy::large_enum_variant)]
 pub enum CollectionNodeDto {
     Folder {
         id: String,
@@ -2261,9 +2550,15 @@ pub enum CollectionNodeDto {
         name: String,
         #[serde(rename = "relativePath", skip_serializing_if = "Option::is_none")]
         relative_path: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        headers: Vec<HeaderItemDto>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        auth: Option<FolderAuthConfigDto>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        variables: BTreeMap<String, String>,
         children: Vec<CollectionNodeDto>,
     },
-    Request(CollectionRequestItemDto),
+    Request(Box<CollectionRequestItemDto>),
 }
 
 #[derive(Debug, Serialize)]
@@ -2900,7 +3195,7 @@ fn expand_opt(
     }
 }
 
-fn expand_auth_config(
+pub(crate) fn expand_auth_config(
     state: &AppCoreState,
     tctx: &TemplateContext,
     auth: &AuthConfigDto,
@@ -2944,7 +3239,7 @@ fn expand_auth_config(
     })
 }
 
-fn is_same_origin(a: &Url, b: &Url) -> bool {
+pub(crate) fn is_same_origin(a: &Url, b: &Url) -> bool {
     a.scheme().eq_ignore_ascii_case(b.scheme())
         && a.host_str()
             .zip(b.host_str())
@@ -2952,8 +3247,62 @@ fn is_same_origin(a: &Url, b: &Url) -> bool {
         && a.port_or_known_default() == b.port_or_known_default()
 }
 
+pub(crate) fn folder_auth_to_auth_config_dto(fa: &FolderAuthConfig) -> Option<AuthConfigDto> {
+    let scheme = fa.scheme.trim().to_ascii_lowercase();
+    if scheme.is_empty() || scheme == "none" || scheme == "inherit" {
+        return None;
+    }
+    let get = |keys: &[&str]| -> Option<String> {
+        for k in keys {
+            if let Some(v) = fa.params.get(*k)
+                && !v.trim().is_empty()
+            {
+                return Some(v.clone());
+            }
+        }
+        None
+    };
+    Some(AuthConfigDto {
+        auth_type: scheme,
+        token: get(&["token", "access_token", "oauth_access_token"]),
+        username: get(&["username", "user"]),
+        password: get(&["password", "pass"]),
+        realm: get(&["realm"]),
+        api_key_name: get(&["name", "header", "api_key_name"]),
+        api_key_value: get(&["value", "key", "api_key_value"]),
+        api_key_in: get(&["in", "location", "api_key_in"]),
+        aws_access_key_id: get(&["access_key_id", "aws_access_key_id"]),
+        aws_secret_key_ref: get(&["secret_key_ref", "aws_secret_key_ref"]),
+        aws_session_token: get(&["session_token", "aws_session_token"]),
+        aws_region: get(&["region", "aws_region"]),
+        aws_service: get(&["service", "aws_service"]),
+        hawk_id: get(&["id", "hawk_id"]),
+        hawk_key: get(&["key", "hawk_key"]),
+        hawk_algorithm: get(&["algorithm", "hawk_algorithm"]),
+        hawk_ext: get(&["ext", "hawk_ext"]),
+        hawk_include_payload_hash: fa
+            .params
+            .get("include_payload_hash")
+            .or_else(|| fa.params.get("hawk_include_payload_hash"))
+            .and_then(|v| v.parse::<bool>().ok()),
+        gcp_service_account_email: get(&["email", "gcp_service_account_email"]),
+        gcp_audience: get(&["audience", "gcp_audience"]),
+        gcp_scopes: get(&["scopes", "gcp_scopes"]),
+        gcp_private_key_id: get(&["private_key_id", "gcp_private_key_id"]),
+        gcp_private_key_ref: get(&["private_key_ref", "gcp_private_key_ref"]),
+        gcp_signing_secret: get(&["signing_secret", "gcp_signing_secret"]),
+        oauth_auth_url: get(&["auth_url", "oauth_auth_url"]),
+        oauth_token_url: get(&["token_url", "oauth_token_url"]),
+        oauth_client_id: get(&["client_id", "oauth_client_id"]),
+        oauth_client_secret: get(&["client_secret", "oauth_client_secret"]),
+        oauth_scope: get(&["scope", "oauth_scope"]),
+        oauth_access_token: get(&["access_token", "oauth_access_token"]),
+        oauth_refresh_token: get(&["refresh_token", "oauth_refresh_token"]),
+    })
+}
+
 #[allow(clippy::too_many_lines)]
-fn apply_auth_config(
+pub(crate) fn apply_auth_config(
     state: &AppCoreState,
     auth: &AuthConfigDto,
     method: &str,
@@ -3237,7 +3586,7 @@ fn apply_auth_config(
     }
 }
 
-fn set_or_replace_header(headers: &mut Vec<(String, String)>, name: &str, value: &str) {
+pub(crate) fn set_or_replace_header(headers: &mut Vec<(String, String)>, name: &str, value: &str) {
     if let Some(existing) = headers
         .iter_mut()
         .find(|(k, _)| k.eq_ignore_ascii_case(name))
@@ -3248,7 +3597,10 @@ fn set_or_replace_header(headers: &mut Vec<(String, String)>, name: &str, value:
     }
 }
 
-fn build_tls_configs(url: &str, tls: Option<&TlsConfigDto>) -> Result<Vec<HostTlsConfig>, String> {
+pub(crate) fn build_tls_configs(
+    url: &str,
+    tls: Option<&TlsConfigDto>,
+) -> Result<Vec<HostTlsConfig>, String> {
     let Some(tls) = tls else {
         return Ok(Vec::new());
     };
@@ -3373,175 +3725,8 @@ pub(crate) fn now_rfc3339() -> String {
         .unwrap_or_else(|_| "1970-01-01T00:00:00Z".to_owned())
 }
 
-fn protocol_kind_str(protocol: ProtocolKind) -> &'static str {
-    match protocol {
-        ProtocolKind::Http => "http",
-        ProtocolKind::Graphql => "graphql",
-        ProtocolKind::Grpc => "grpc",
-        ProtocolKind::Websocket => "websocket",
-        ProtocolKind::Sse => "sse",
-        ProtocolKind::Mcp => "mcp",
-    }
-}
-
 pub(crate) fn request_spec_to_dto(spec: RequestSpec) -> CollectionRequestItemDto {
-    let (method, url, headers, body) = match spec.http {
-        Some(http) => {
-            let hdrs: Vec<(String, String)> = http
-                .headers
-                .into_iter()
-                .filter(|h| h.enabled)
-                .map(|h| (h.name, h.value))
-                .collect();
-            (
-                http.method,
-                http.url,
-                if hdrs.is_empty() { None } else { Some(hdrs) },
-                http.body,
-            )
-        }
-        None => ("GET".to_owned(), String::new(), None, None),
-    };
-    CollectionRequestItemDto {
-        id: spec.id,
-        kind: "request".to_owned(),
-        name: spec.name,
-        protocol: protocol_kind_str(spec.protocol).to_owned(),
-        method,
-        url,
-        tags: spec.tags,
-        headers,
-        body,
-        relative_path: None,
-    }
-}
-
-fn build_collection_tree(loaded: Vec<LoadedWorkspaceRequest>) -> Vec<CollectionNodeDto> {
-    let mut root_nodes: Vec<CollectionNodeDto> = Vec::new();
-    for item in loaded {
-        let mut req_dto = request_spec_to_dto(item.request);
-        req_dto.relative_path = Some(item.rel_path);
-        let req_node = CollectionNodeDto::Request(req_dto);
-        insert_into_folder_chain(&mut root_nodes, &item.folder_chain, req_node);
-    }
-    root_nodes
-}
-
-fn insert_into_folder_chain(
-    nodes: &mut Vec<CollectionNodeDto>,
-    folder_chain: &[String],
-    leaf: CollectionNodeDto,
-) {
-    let Some((first, rest)) = folder_chain.split_first() else {
-        nodes.push(leaf);
-        return;
-    };
-    for node in nodes.iter_mut() {
-        if let CollectionNodeDto::Folder { name, children, .. } = node
-            && name == first
-        {
-            insert_into_folder_chain(children, rest, leaf);
-            return;
-        }
-    }
-    let mut children = Vec::new();
-    insert_into_folder_chain(&mut children, rest, leaf);
-    nodes.push(CollectionNodeDto::Folder {
-        id: format!("folder_{}", first.replace(' ', "_")),
-        kind: "folder".to_owned(),
-        name: first.clone(),
-        relative_path: None,
-        children,
-    });
-}
-
-fn merge_empty_workspace_folders(
-    workspace_root: &Path,
-    dir: &Path,
-    chain: &[String],
-    nodes: &mut Vec<CollectionNodeDto>,
-) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    let mut subdirs: Vec<PathBuf> = entries
-        .flatten()
-        .filter(|e| {
-            e.file_type()
-                .is_ok_and(|ft| ft.is_dir() && !ft.is_symlink())
-        })
-        .map(|e| e.path())
-        .collect();
-    subdirs.sort();
-    for sub in subdirs {
-        let folder_meta = sub.join(FOLDER_META_FILENAME);
-        let display_name = if folder_meta.is_file() {
-            read_yaml::<FolderSpec>(&folder_meta)
-                .ok()
-                .map(|s| s.name)
-                .filter(|n| !n.trim().is_empty())
-                .unwrap_or_else(|| {
-                    sub.file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or("Folder")
-                        .to_owned()
-                })
-        } else {
-            sub.file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("Folder")
-                .to_owned()
-        };
-        let rel_posix = sub
-            .strip_prefix(workspace_root)
-            .ok()
-            .and_then(|r| normalize_posix_rel_path(r).ok());
-        let mut next_chain = chain.to_vec();
-        next_chain.push(display_name.clone());
-        ensure_folder_in_tree(nodes, &next_chain, rel_posix);
-        merge_empty_workspace_folders(workspace_root, &sub, &next_chain, nodes);
-    }
-}
-
-fn ensure_folder_in_tree(
-    nodes: &mut Vec<CollectionNodeDto>,
-    chain: &[String],
-    rel_path: Option<String>,
-) {
-    let Some((first, rest)) = chain.split_first() else {
-        return;
-    };
-    for node in nodes.iter_mut() {
-        if let CollectionNodeDto::Folder {
-            name,
-            children,
-            relative_path,
-            ..
-        } = node
-            && name == first
-        {
-            if rest.is_empty() && relative_path.is_none() {
-                *relative_path = rel_path;
-            } else {
-                ensure_folder_in_tree(children, rest, rel_path);
-            }
-            return;
-        }
-    }
-    let mut children = Vec::new();
-    let leaf_rel = if rest.is_empty() {
-        rel_path
-    } else {
-        ensure_folder_in_tree(&mut children, rest, rel_path);
-        None
-    };
-    nodes.push(CollectionNodeDto::Folder {
-        id: format!("folder_{}", first.replace(' ', "_")),
-        kind: "folder".to_owned(),
-        name: first.clone(),
-        relative_path: leaf_rel,
-        children,
-    });
+    workspace_ops::request_spec_to_dto_with_inheritance(spec, None, None)
 }
 
 fn ws_record_to_dto(record: &WsFrameRecord) -> WsMessageItemDto {
@@ -3676,6 +3861,8 @@ mod tests {
             status: 200,
             final_url: "http://example.invalid/".to_owned(),
             headers: vec![("content-type".to_owned(), "image/png".to_owned())],
+            sent_headers: Vec::new(),
+            redirect_hops: Vec::new(),
             total_bytes: marker,
             total_lines: 1,
             sha256_hex: String::new(),
@@ -3709,6 +3896,11 @@ mod tests {
             env_name: None,
             env_overrides: None,
             use_cookie_jar: None,
+            relative_path: None,
+            folder_path: None,
+            follow_redirects: None,
+            max_redirects: None,
+            timeout_ms: None,
         }
     }
 
@@ -4407,6 +4599,7 @@ mod tests {
                 body: None,
                 tags: vec!["smoke".to_owned()],
                 sort_order: None,
+                ..SaveWorkspaceRequestSpecDto::default()
             },
         )?;
 
@@ -4658,6 +4851,7 @@ mod tests {
                 body: Some(r#"{"chain":"{{ chain('last', '$.token') }}"}"#.to_owned()),
                 tags: Vec::new(),
                 sort_order: Some(1),
+                ..SaveWorkspaceRequestSpecDto::default()
             },
         )?;
         let report = state
@@ -4895,6 +5089,334 @@ mod tests {
             payload_security_headers_for_content_type("image/svg+xml; charset=utf-8")
                 .contains(&PAYLOAD_SVG_CSP_HEADER)
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn v3_workspace_crud_inheritance_globals_examples_runner_and_hex_slice()
+    -> Result<(), String> {
+        let base = std::env::temp_dir().join(format!("radome-v3-all-{}", Ulid::new()));
+        let spill = base.join("spill");
+        let ws = base.join("ws");
+        let global_env = base.join("global-env.yaml");
+        let registry = base.join("workspaces.json");
+        let engine = HttpEngine::new(spill.clone()).map_err(|e| e.to_string())?;
+        let state = AppCoreState::new(engine);
+        state.set_workspace_registry_path(Some(registry))?;
+        state.set_global_env_path(Some(global_env.clone()))?;
+
+        // 1) Init workspace with REST template + update_workspace_config.
+        let init_json = state.init_workspace_with_template(
+            ws.to_string_lossy().into_owned(),
+            "V3 Demo",
+            Some("rest"),
+        )?;
+        assert!(init_json.contains("\"name\":\"V3 Demo\""));
+        let updated = state.update_workspace_config(UpdateWorkspaceConfigArgsDto {
+            name: Some("V3 Renamed".to_owned()),
+            ai_policy: Some(WorkspaceAiPolicy::LocalOnly),
+            description: Some("Team API suite".to_owned()),
+        })?;
+        assert_eq!(updated.name, "V3 Renamed");
+        assert_eq!(updated.ai_policy, WorkspaceAiPolicy::LocalOnly);
+        assert_eq!(updated.description.as_deref(), Some("Team API suite"));
+
+        // 2) Global variables persist to global-env.yaml and appear in variable resolution popover.
+        state.save_global_variables(BTreeMap::from([
+            ("GLOBAL_HOST".to_owned(), "https://global.test".to_owned()),
+            ("SHARED".to_owned(), "from_global".to_owned()),
+        ]))?;
+        assert!(global_env.is_file());
+        assert_eq!(
+            state
+                .get_global_variables()?
+                .get("GLOBAL_HOST")
+                .map(String::as_str),
+            Some("https://global.test")
+        );
+
+        // 3) Folder CRUD, `_folder.yaml` meta (secret sanitization), move/rename/duplicate/delete.
+        let folder_a = state.create_workspace_folder("", "Orders")?;
+        let CollectionNodeDto::Folder {
+            relative_path: Some(folder_a_path),
+            ..
+        } = folder_a
+        else {
+            return Err("expected folder node with relativePath".to_owned());
+        };
+        let folder_b = state.create_workspace_folder("", "Archive")?;
+        let CollectionNodeDto::Folder {
+            relative_path: Some(folder_b_path),
+            ..
+        } = folder_b
+        else {
+            return Err("expected folder B".to_owned());
+        };
+
+        let meta_updated = state.save_folder_meta(SaveFolderMetaArgsDto {
+            relative_path: folder_a_path.clone(),
+            name: Some("Orders API".to_owned()),
+            headers: Some(vec![HeaderItemDto {
+                name: "X-Folder-Scope".to_owned(),
+                value: "orders".to_owned(),
+                enabled: true,
+            }]),
+            auth: Some(FolderAuthConfigDto {
+                scheme: "bearer".to_owned(),
+                params: BTreeMap::from([
+                    ("token".to_owned(), "{{ secret.FOLDER_TOK }}".to_owned()),
+                    (
+                        "password".to_owned(),
+                        "plaintext_must_not_persist".to_owned(),
+                    ),
+                ]),
+            }),
+            variables: Some(BTreeMap::from([
+                ("SHARED".to_owned(), "from_folder".to_owned()),
+                ("FOLDER_TAG".to_owned(), "v3-orders".to_owned()),
+            ])),
+        })?;
+        assert!(matches!(
+            meta_updated,
+            CollectionNodeDto::Folder {
+                ref headers,
+                auth: Some(_),
+                ref variables,
+                ..
+            } if headers.len() == 1 && variables.contains_key("FOLDER_TAG")
+        ));
+        let folder_yaml_raw = std::fs::read_to_string(ws.join(&folder_a_path).join("_folder.yaml"))
+            .map_err(|e| e.to_string())?;
+        assert!(!folder_yaml_raw.contains("plaintext_must_not_persist"));
+        assert!(folder_yaml_raw.contains("{{ secret.FOLDER_TOK }}"));
+
+        // Reject moving folder into itself and reject moving `_folder.yaml`.
+        assert!(
+            state
+                .move_workspace_node(&folder_a_path, &folder_a_path)
+                .is_err()
+        );
+        assert!(
+            state
+                .move_workspace_node(&format!("{folder_a_path}/_folder.yaml"), &folder_b_path)
+                .is_err()
+        );
+
+        // Save full request inside folder_a.
+        let saved_req = state.save_workspace_request(
+            &format!("{folder_a_path}/create_order.req.yaml"),
+            SaveWorkspaceRequestSpecDto {
+                name: "Create Order".to_owned(),
+                method: Some("POST".to_owned()),
+                url: Some("{{ env.BASE_URL }}/orders/{{ env.ROW_ID }}".to_owned()),
+                description: Some("Creates an order".to_owned()),
+                body_mode: Some("json".to_owned()),
+                body: Some(r#"{"tag":"{{ env.FOLDER_TAG }}","item":"{{ env.ITEM }}"}"#.to_owned()),
+                header_items: Some(vec![
+                    HeaderItemDto {
+                        name: "X-Req-Custom".to_owned(),
+                        value: "yes".to_owned(),
+                        enabled: true,
+                    },
+                    HeaderItemDto {
+                        name: "X-Disabled".to_owned(),
+                        value: "no".to_owned(),
+                        enabled: false,
+                    },
+                ]),
+                assertions: Some(vec![RequestAssertionDto {
+                    id: "a1".to_owned(),
+                    target: "status".to_owned(),
+                    expression: String::new(),
+                    operator: "eq".to_owned(),
+                    expected: "200".to_owned(),
+                    enabled: true,
+                }]),
+                ..SaveWorkspaceRequestSpecDto::default()
+            },
+        )?;
+        let CollectionNodeDto::Request(req_box) = saved_req else {
+            return Err("expected request node".to_owned());
+        };
+        let req_rel = req_box
+            .relative_path
+            .clone()
+            .ok_or_else(|| "missing relativePath".to_owned())?;
+        assert_eq!(req_box.header_items.len(), 2);
+        assert!(req_box.inherited_from_folder.is_some());
+
+        // Variable inspection popover includes global, folder, runtime, and vault layers.
+        state.set_vault_secret("FOLDER_TOK", "super_secret_folder_tok".to_owned())?;
+        let preview = state.resolve_request_preview_with_folder(
+            "{{ env.GLOBAL_HOST }}/{{ env.FOLDER_TAG }}/{{ env.SHARED }}",
+            &[],
+            None,
+            Some(&BTreeMap::from([("EPHEM".to_owned(), "1".to_owned())])),
+            Some(&req_rel),
+        )?;
+        assert!(
+            preview
+                .variables
+                .iter()
+                .any(|v| v.key == "GLOBAL_HOST" && v.layer == "global")
+        );
+        assert!(
+            preview.variables.iter().any(|v| v.key == "SHARED"
+                && v.layer == "folder"
+                && v.masked_value == "from_folder")
+        );
+        assert!(
+            preview
+                .variables
+                .iter()
+                .any(|v| v.key == "EPHEM" && v.layer == "runtime")
+        );
+        assert!(
+            preview
+                .variables
+                .iter()
+                .any(|v| v.key == "FOLDER_TOK" && v.layer == "vault" && v.is_secret)
+        );
+
+        // Save response example + serve_examples_in_mock.
+        let with_ex = state.save_response_example(
+            &req_rel,
+            SaveResponseExampleInputDto {
+                id: Some("ex_ok".to_owned()),
+                name: "Order Created".to_owned(),
+                status: 200,
+                headers: vec![("content-type".to_owned(), "application/json".to_owned())],
+                body: r#"{"created":true}"#.to_owned(),
+                content_type: Some("application/json".to_owned()),
+            },
+        )?;
+        assert!(matches!(
+            with_ex,
+            CollectionNodeDto::Request(ref r) if r.examples.len() == 1
+        ));
+
+        let ex_mock = state.serve_examples_in_mock(Some(0)).await?;
+        assert!(ex_mock.running);
+        assert!(!ex_mock.routes.is_empty());
+        let _ = state.stop_mock_server().await;
+
+        // Data-driven collection runner (CSV rows + folder inheritance + JUnit XML + JSON report).
+        let mock = state
+            .start_mock_server(
+                0,
+                vec![
+                    MockRouteConfigDto {
+                        id: "r1".to_owned(),
+                        method: "POST".to_owned(),
+                        path: "/orders/101".to_owned(),
+                        status: 200,
+                        latency_ms: 0,
+                        error_rate: 0.0,
+                        body: r#"{"id":101,"ok":true}"#.to_owned(),
+                        enabled: true,
+                    },
+                    MockRouteConfigDto {
+                        id: "r2".to_owned(),
+                        method: "POST".to_owned(),
+                        path: "/orders/102".to_owned(),
+                        status: 200,
+                        latency_ms: 0,
+                        error_rate: 0.0,
+                        body: r#"{"id":102,"ok":true}"#.to_owned(),
+                        enabled: true,
+                    },
+                ],
+            )
+            .await?;
+        state.save_environment(EnvironmentFileDto {
+            name: "sandbox".to_owned(),
+            is_production: false,
+            variables: BTreeMap::from([(
+                "BASE_URL".to_owned(),
+                format!("http://{}", mock.listen_addr),
+            )]),
+        })?;
+
+        // Execute single request with folder inheritance + verify sentHeaders redaction.
+        let mut exec_args = execute_args(
+            Vec::new(),
+            Some(r#"{"x":"{{ env.FOLDER_TAG }}"}"#.to_owned()),
+        );
+        exec_args.url = "{{ env.BASE_URL }}/orders/101".to_owned();
+        exec_args.env_name = Some("sandbox".to_owned());
+        exec_args.relative_path = Some(req_rel.clone());
+        let exec_summary = state.execute_http_request(exec_args).await?;
+        assert_eq!(exec_summary.status, 200);
+        assert!(
+            exec_summary
+                .sent_headers
+                .iter()
+                .any(|(k, v)| k.eq_ignore_ascii_case("x-folder-scope") && v == "orders")
+        );
+        assert!(
+            exec_summary
+                .sent_headers
+                .iter()
+                .any(|(k, v)| k.eq_ignore_ascii_case("authorization") && v == "Bearer ••••")
+        );
+
+        let csv_report = state
+            .run_collection_with_options(RunCollectionOptionsDto {
+                folder_path: Some(folder_a_path.clone()),
+                env_name: Some("sandbox".to_owned()),
+                stop_on_error: false,
+                iterations: None,
+                delay_ms: Some(0),
+                data_csv: Some("ROW_ID,ITEM\n101,Widget\n102,Gadget\n".to_owned()),
+                data_json: None,
+            })
+            .await?;
+        assert_eq!(csv_report.iterations, 2);
+        assert_eq!(csv_report.total, 2);
+        assert_eq!(csv_report.passed, 2);
+        assert_eq!(csv_report.failed, 0);
+        assert!(csv_report.junit_xml.contains("<testsuite"));
+        assert!(csv_report.report_json.contains("\"iterations\": 2"));
+        let _ = state.stop_mock_server().await;
+
+        // Duplicate, rename, move, and delete folder.
+        let dup = state.duplicate_workspace_request(&req_rel)?;
+        let CollectionNodeDto::Request(dup_box) = dup else {
+            return Err("expected duplicated request".to_owned());
+        };
+        assert_ne!(dup_box.id, req_box.id);
+        let dup_rel = dup_box.relative_path.unwrap_or_default();
+
+        let moved = state.move_workspace_node(&dup_rel, &folder_b_path)?;
+        let CollectionNodeDto::Request(moved_box) = moved else {
+            return Err("expected moved request".to_owned());
+        };
+        let moved_rel = moved_box.relative_path.unwrap_or_default();
+        assert!(moved_rel.starts_with(&format!("{folder_b_path}/")));
+
+        let renamed = state.rename_workspace_node(&moved_rel, "Archived Order")?;
+        assert!(matches!(
+            renamed,
+            CollectionNodeDto::Request(ref r) if r.name == "Archived Order"
+        ));
+
+        state.delete_response_example(&req_rel, "ex_ok")?;
+        state.delete_workspace_folder(&folder_b_path)?;
+        assert!(!ws.join(&folder_b_path).exists());
+
+        // Export & OpenAPI bidirectional sync wrappers work cleanly.
+        let exported = state.export_workspace_collection("insomnia_v4", true)?;
+        assert!(exported.request_count >= 1);
+        let openapi_yaml = state.generate_openapi_from_workspace(Some("V3 API"), Some("1.0.0"))?;
+        assert!(openapi_yaml.contains("openapi: 3.1.0"));
+        let synced =
+            state.generate_collection_from_openapi(&openapi_yaml, Some("openapi_synced"))?;
+        assert!(synced.requests_created >= 1);
+        let mock_routes = generate_mock_routes_from_openapi_standalone(&openapi_yaml)?;
+        assert!(!mock_routes.is_empty());
+
+        let _ = std::fs::remove_dir_all(&base);
         Ok(())
     }
 }

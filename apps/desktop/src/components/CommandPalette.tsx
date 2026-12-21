@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { formatShortcut } from "../lib/responseUtils";
 import { useI18n } from "../lib/useI18n";
 import { useRadomeStore } from "../store/useRadomeStore";
 import { useWorkspaceStore } from "../store/useWorkspaceStore";
@@ -93,7 +94,7 @@ export function CommandPalette() {
         id: "act:send",
         label: t("palette.act.send"),
         category: t("palette.cat.action"),
-        detail: "Cmd/Ctrl+Enter",
+        detail: formatShortcut("Enter"),
         run: () => void sendRequest(),
       },
       {

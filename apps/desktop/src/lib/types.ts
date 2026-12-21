@@ -2,6 +2,10 @@ export type ProtocolKind = "http" | "graphql" | "grpc" | "websocket" | "sse" | "
 
 export type WorkspaceAiPolicy = "disabled" | "local_only" | "cloud_allowed";
 
+export type WorkspaceTemplateKind = "empty" | "rest" | "graphql" | "sandbox";
+
+export type WorkspaceExportFormat = "insomnia_v4" | "postman_v21" | "openapi_31" | "har_12";
+
 export type ThemeMode = "dark" | "light";
 
 export type EnvironmentLayerName = string;
@@ -121,6 +125,13 @@ export interface TimingBreakdown {
   cert_subject?: string;
 }
 
+export interface RedirectHopDto {
+  fromUrl: string;
+  toUrl: string;
+  status: number;
+  strippedHeaders: string[];
+}
+
 export interface ExecutionSummary {
   executionId: string;
   status: number;
@@ -132,6 +143,8 @@ export interface ExecutionSummary {
   timing: TimingBreakdown;
   isSpilled: boolean;
   previewText: string | null;
+  sentHeaders?: Array<[string, string]>;
+  redirectHops?: RedirectHopDto[];
 }
 
 export interface ExecuteHttpArgs {
@@ -151,6 +164,11 @@ export interface ExecuteHttpArgs {
   envName?: string;
   envOverrides?: Record<string, string>;
   useCookieJar?: boolean;
+  relativePath?: string;
+  folderPath?: string;
+  followRedirects?: boolean;
+  maxRedirects?: number;
+  timeoutMs?: number;
 }
 
 export interface ResolvedPreviewArgs {
@@ -158,6 +176,17 @@ export interface ResolvedPreviewArgs {
   headers: Array<[string, string]>;
   envName?: string;
   envOverrides?: Record<string, string>;
+  folderPath?: string;
+  relativePath?: string;
+}
+
+export type VariableLayerKind = "global" | "base" | "env" | "folder" | "runtime" | "vault";
+
+export interface ResolvedVariableInfoDto {
+  key: string;
+  maskedValue: string;
+  layer: VariableLayerKind;
+  isSecret: boolean;
 }
 
 export interface ResolvedPreviewDto {
@@ -166,6 +195,7 @@ export interface ResolvedPreviewDto {
   resolvedHeaders: Array<[string, string]>;
   unresolvedVars: string[];
   isProduction: boolean;
+  variables?: ResolvedVariableInfoDto[];
 }
 
 export interface OAuth2FetchArgs {
@@ -199,7 +229,107 @@ export interface WorkspaceConfigDto {
   id: string;
   name: string;
   ai_policy: WorkspaceAiPolicy;
+  description?: string;
   path?: string;
+}
+
+export interface UpdateWorkspaceConfigArgs {
+  name?: string;
+  aiPolicy?: WorkspaceAiPolicy;
+  description?: string;
+}
+
+export interface HeaderItemDto {
+  name: string;
+  value: string;
+  enabled: boolean;
+}
+
+export interface FolderAuthConfigDto {
+  scheme: string;
+  params: Record<string, string>;
+}
+
+export interface PersistedMultipartFieldDto {
+  name: string;
+  value?: string;
+  kind?: "text" | "file";
+  filePath?: string;
+  fileName?: string;
+  contentType?: string;
+  enabled: boolean;
+}
+
+export interface RequestSettingsDto {
+  followRedirects?: boolean;
+  maxRedirects?: number;
+  timeoutMs?: number;
+  useCookieJar?: boolean;
+  tlsSkipVerifyHost?: string;
+}
+
+export interface SavedResponseExampleDto {
+  id: string;
+  name: string;
+  status: number;
+  headers: Array<[string, string]>;
+  body: string;
+  contentType?: string;
+  createdAt: string;
+}
+
+export interface SaveResponseExampleInput {
+  id?: string;
+  name: string;
+  status: number;
+  headers?: Array<[string, string]>;
+  body?: string;
+  contentType?: string;
+}
+
+export interface FolderInheritanceDto {
+  folderPath: string;
+  folderChain: string[];
+  headers: HeaderItemDto[];
+  auth?: FolderAuthConfigDto;
+  variables: Record<string, string>;
+}
+
+export interface GraphQlSavedConfigDto {
+  endpoint?: string;
+  query?: string;
+  variablesJson?: string;
+  operationName?: string;
+  headers?: HeaderItemDto[];
+}
+
+export interface GrpcSavedConfigDto {
+  endpoint?: string;
+  protoPath?: string;
+  service?: string;
+  method?: string;
+  streamMode?: "unary" | "server_streaming" | "client_streaming" | "bidi_streaming";
+  metadata?: HeaderItemDto[];
+  payloadJson?: string;
+}
+
+export interface WebSocketSavedConfigDto {
+  url?: string;
+  headers?: HeaderItemDto[];
+  subprotocols?: string[];
+  initialMessage?: string;
+}
+
+export interface SseSavedConfigDto {
+  url?: string;
+  headers?: HeaderItemDto[];
+}
+
+export interface McpSavedConfigDto {
+  transport?: McpTransport;
+  endpoint?: string;
+  command?: string;
+  args?: string[];
 }
 
 export interface WorkspaceEntryDto {
@@ -225,6 +355,28 @@ export interface CollectionRequestItem {
   headers?: Array<[string, string]>;
   body?: string;
   relativePath?: string;
+  description?: string;
+  headerItems?: HeaderItemDto[];
+  queryParams?: HeaderItemDto[];
+  bodyMode?: BodyMode;
+  formFields?: HeaderItemDto[];
+  multipartFields?: PersistedMultipartFieldDto[];
+  binaryFilePath?: string;
+  binaryFileName?: string;
+  binaryContentType?: string;
+  auth?: AuthConfig;
+  assertions?: AssertionRule[];
+  preScript?: string;
+  postScript?: string;
+  chainRules?: ChainExtractionRule[];
+  settings?: RequestSettingsDto;
+  examples?: SavedResponseExampleDto[];
+  graphql?: GraphQlSavedConfigDto;
+  grpc?: GrpcSavedConfigDto;
+  websocket?: WebSocketSavedConfigDto;
+  sse?: SseSavedConfigDto;
+  mcp?: McpSavedConfigDto;
+  inheritedFromFolder?: FolderInheritanceDto;
 }
 
 export interface CollectionFolderItem {
@@ -233,6 +385,32 @@ export interface CollectionFolderItem {
   name: string;
   children: CollectionNode[];
   relativePath?: string;
+  headers?: HeaderItemDto[];
+  auth?: FolderAuthConfigDto;
+  variables?: Record<string, string>;
+}
+
+export interface SaveFolderMetaArgs {
+  relativePath: string;
+  name?: string;
+  headers?: HeaderItemDto[];
+  auth?: FolderAuthConfigDto;
+  variables?: Record<string, string>;
+}
+
+export interface ExportWorkspaceDto {
+  format: string;
+  filename: string;
+  content: string;
+  requestCount: number;
+  environmentCount: number;
+  maskedSecretCount: number;
+}
+
+export interface OpenApiCollectionSyncDto {
+  requestsCreated: number;
+  writtenPaths: string[];
+  warnings: string[];
 }
 
 export type CollectionNode = CollectionFolderItem | CollectionRequestItem;
@@ -350,6 +528,34 @@ export interface SaveWorkspaceRequestSpec {
   body?: string | null;
   tags?: string[];
   sortOrder?: number;
+  description?: string;
+  headerItems?: HeaderItemDto[];
+  queryParams?: HeaderItemDto[];
+  bodyMode?: BodyMode;
+  formFields?: HeaderItemDto[];
+  multipartFields?: PersistedMultipartFieldDto[];
+  binaryFilePath?: string;
+  binaryFileName?: string;
+  binaryContentType?: string;
+  auth?: AuthConfig;
+  assertions?: AssertionRule[];
+  preScript?: string;
+  postScript?: string;
+  chainRules?: ChainExtractionRule[];
+  settings?: RequestSettingsDto;
+  examples?: SavedResponseExampleDto[];
+  graphql?: GraphQlSavedConfigDto;
+  grpc?: GrpcSavedConfigDto;
+  websocket?: WebSocketSavedConfigDto;
+  sse?: SseSavedConfigDto;
+  mcp?: McpSavedConfigDto;
+}
+
+export interface RunCollectionOptions {
+  iterations?: number;
+  delayMs?: number;
+  dataCsv?: string;
+  dataJson?: string;
 }
 
 export interface CollectionRunCaseResult {
@@ -363,6 +569,7 @@ export interface CollectionRunCaseResult {
   durationMs: number;
   failures: string[];
   logs: string[];
+  iteration?: number;
 }
 
 export interface CollectionRunReportDto {
@@ -374,6 +581,9 @@ export interface CollectionRunReportDto {
   totalDurationMs: number;
   stoppedEarly: boolean;
   cases: CollectionRunCaseResult[];
+  iterations?: number;
+  junitXml?: string;
+  reportJson?: string;
 }
 
 export interface GraphQlRequestArgs {

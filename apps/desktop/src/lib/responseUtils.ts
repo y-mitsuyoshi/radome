@@ -1,6 +1,8 @@
 import type {
   AssertionResult,
   AssertionRule,
+  CollectionFolderItem,
+  CollectionNode,
   ExecutionSummary,
   KeyValueRow,
   SnippetLanguage,
@@ -175,15 +177,14 @@ export function extractPathParams(rawUrl: string): string[] {
   return matches;
 }
 
-export function formatHexDump(text: string, maxBytes = 4096): string {
-  const bytes = new TextEncoder().encode(text);
-  const capped = bytes.slice(0, maxBytes);
+export function formatHexDumpBytes(bytes: Uint8Array, maxBytes = 65536): string {
+  const capped = bytes.subarray(0, maxBytes);
   if (capped.length === 0) {
     return "(empty payload)";
   }
   const lines: string[] = [];
   for (let offset = 0; offset < capped.length; offset += 16) {
-    const chunk = capped.slice(offset, offset + 16);
+    const chunk = capped.subarray(offset, offset + 16);
     const addr = offset.toString(16).padStart(8, "0");
     const hexParts: string[] = [];
     let ascii = "";
@@ -201,9 +202,16 @@ export function formatHexDump(text: string, maxBytes = 4096): string {
     lines.push(`${addr}  ${leftHex}  ${rightHex}  |${ascii}|`);
   }
   if (bytes.length > maxBytes) {
-    lines.push(`... truncated at ${maxBytes.toLocaleString()} bytes of ${bytes.length.toLocaleString()} total`);
+    lines.push(
+      `... truncated at ${maxBytes.toLocaleString()} bytes of ${bytes.length.toLocaleString()} total`,
+    );
   }
   return lines.join("\n");
+}
+
+export function formatHexDump(text: string, maxBytes = 4096): string {
+  const bytes = new TextEncoder().encode(text);
+  return formatHexDumpBytes(bytes, maxBytes);
 }
 
 export function tryPrettyJson(text: string): string {
@@ -803,6 +811,78 @@ export function isWindowsPlatform(): boolean {
     return false;
   }
   return /windows/i.test(navigator.userAgent);
+}
+
+export function isMacPlatform(
+  nav: { platform?: string; userAgent?: string } | null = typeof navigator !== "undefined"
+    ? navigator
+    : null,
+): boolean {
+  if (!nav) return false;
+  const sig = `${nav.platform ?? ""} ${nav.userAgent ?? ""}`;
+  return /mac|iphone|ipad|ipod/i.test(sig);
+}
+
+export function formatShortcut(
+  key: string,
+  nav: { platform?: string; userAgent?: string } | null = typeof navigator !== "undefined"
+    ? navigator
+    : null,
+): string {
+  return `${isMacPlatform(nav) ? "Cmd" : "Ctrl"}+${key}`;
+}
+
+export interface FlattenedFolderOption {
+  id: string;
+  name: string;
+  relativePath: string;
+  depth: number;
+  label: string;
+  folder: CollectionFolderItem;
+}
+
+export function flattenFolders(
+  nodes: readonly CollectionNode[],
+  depth = 0,
+  prefix = "",
+): FlattenedFolderOption[] {
+  const out: FlattenedFolderOption[] = [];
+  for (const node of nodes) {
+    if (node.kind === "folder") {
+      const rel =
+        node.relativePath ??
+        (prefix ? `${prefix}/${node.name}` : node.name).replace(/^\/+|\/+$/g, "");
+      const indent = depth > 0 ? `${"  ".repeat(depth)}└ ` : "";
+      out.push({
+        id: node.id,
+        name: node.name,
+        relativePath: rel,
+        depth,
+        label: `${indent}${node.name}`,
+        folder: node,
+      });
+      out.push(...flattenFolders(node.children, depth + 1, rel));
+    }
+  }
+  return out;
+}
+
+export function folderPathFromRequestPath(relativePath: string | null | undefined): string {
+  if (!relativePath) return "";
+  const normalized = relativePath.replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
+  const lastSlash = normalized.lastIndexOf("/");
+  if (lastSlash <= 0) return "";
+  return normalized.slice(0, lastSlash);
+}
+
+export function triggerTextDownload(filename: string, content: string, mime = "text/plain"): void {
+  const blob = new Blob([content], { type: mime });
+  const objectUrl = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = objectUrl;
+  a.download = filename;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
 }
 
 type TauriConvertWindow = Window & {

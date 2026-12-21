@@ -78,19 +78,20 @@ body,
 
 .cm-editor {
   height: 100%;
-  font-size: 14px;
-  background-color: var(--radome-canvas);
-  color: var(--radome-text);
+  font-size: 13px;
+  background-color: var(--radome-canvas) !important;
+  color: var(--radome-text) !important;
 }
 
-.cm-gutters {
-  background-color: var(--radome-surface);
-  color: var(--radome-muted);
-  border-right: 1px solid var(--radome-border);
+.cm-editor .cm-gutters {
+  background-color: var(--radome-surface) !important;
+  color: var(--radome-muted) !important;
+  border-right: 1px solid var(--radome-border) !important;
 }
 
-.cm-activeLineGutter {
-  background-color: var(--radome-elevated);
+.cm-editor .cm-activeLineGutter {
+  background-color: var(--radome-elevated) !important;
+  color: var(--radome-text) !important;
 }
 
 /* ---- Light theme compatibility for hard-coded dark utility classes ---- */

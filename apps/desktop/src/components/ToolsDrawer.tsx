@@ -1,11 +1,11 @@
 import { useEffect, useMemo, useState } from "react";
-import { generateMaskedSnippet } from "../lib/responseUtils";
+import { generateMaskedSnippet, triggerTextDownload } from "../lib/responseUtils";
 import { useI18n } from "../lib/useI18n";
 import { useRadomeStore } from "../store/useRadomeStore";
 import { useWorkspaceStore } from "../store/useWorkspaceStore";
-import type { ImportFormat, SnippetLanguage } from "../lib/types";
+import type { ImportFormat, SnippetLanguage, WorkspaceExportFormat } from "../lib/types";
 
-type ToolsTab = "snippets" | "openapi" | "git";
+type ToolsTab = "snippets" | "export" | "openapi" | "git";
 
 const SNIPPET_LANGUAGES: SnippetLanguage[] = [
   "curl",
@@ -22,7 +22,12 @@ export function ToolsDrawer() {
     toolsDrawerOpen,
     setToolsDrawerOpen,
     lastImportResult,
+    lastWorkspaceExport,
     runImportCollection,
+    runExportWorkspace,
+    runGenerateCollectionFromOpenApi,
+    runGenerateOpenApiFromWorkspace,
+    runGenerateMockRoutesFromOpenApi,
     openApiSpec,
     setOpenApiSpec,
     openApiIssues,
@@ -41,6 +46,11 @@ export function ToolsDrawer() {
   const [snippetLang, setSnippetLang] = useState<SnippetLanguage>("curl");
   const [importFormat, setImportFormat] = useState<ImportFormat>("postman");
   const [importText, setImportText] = useState('{"info":{"name":"Imported Collection"}}');
+  const [exportFormat, setExportFormat] = useState<WorkspaceExportFormat>("insomnia_v4");
+  const [exportMaskSecrets, setExportMaskSecrets] = useState(true);
+  const [exportBusy, setExportBusy] = useState(false);
+  const [exportCopied, setExportCopied] = useState(false);
+  const [oasStatusMsg, setOasStatusMsg] = useState<string | null>(null);
   const [mockPort, setMockPort] = useState(4010);
   const [copied, setCopied] = useState(false);
 
@@ -88,6 +98,26 @@ export function ToolsDrawer() {
     }
   };
 
+  const handleGenerateExport = async () => {
+    setExportBusy(true);
+    try {
+      await runExportWorkspace(exportFormat, exportMaskSecrets);
+    } finally {
+      setExportBusy(false);
+    }
+  };
+
+  const handleCopyExport = async () => {
+    if (!lastWorkspaceExport) return;
+    try {
+      await navigator.clipboard?.writeText(lastWorkspaceExport.content);
+      setExportCopied(true);
+      setTimeout(() => setExportCopied(false), 1500);
+    } catch {
+      // ignore
+    }
+  };
+
   return (
     <div
       role="dialog"
@@ -114,10 +144,11 @@ export function ToolsDrawer() {
           </button>
         </div>
 
-        <div className="flex gap-2 border-b border-[#1F2B42] px-4 py-2 text-xs">
+        <div className="flex flex-nowrap gap-1.5 overflow-x-auto border-b border-[#1F2B42] px-4 py-2 text-xs">
           {(
             [
               ["snippets", t("tools.tab.snippets")],
+              ["export", t("tools.tab.export")],
               ["openapi", t("tools.tab.openapi")],
               ["git", t("tools.tab.git")],
             ] as Array<[ToolsTab, string]>
@@ -127,7 +158,7 @@ export function ToolsDrawer() {
               type="button"
               aria-pressed={tab === id}
               onClick={() => setTab(id)}
-              className={`whitespace-nowrap rounded px-2.5 py-1 font-medium ${
+              className={`shrink-0 whitespace-nowrap rounded px-2.5 py-1 font-medium ${
                 tab === id
                   ? "border-b-2 border-[#22D3EE] bg-[#141E33] text-white"
                   : "text-slate-400 hover:text-slate-200"
@@ -226,19 +257,155 @@ export function ToolsDrawer() {
             </div>
           )}
 
+          {tab === "export" && (
+            <div data-testid="tools-export-panel" className="space-y-4">
+              <div className="font-semibold text-slate-200">{t("tools.exportHeading")}</div>
+              <div className="space-y-3 rounded border border-[#1F2B42] bg-[#141E33]/40 p-3">
+                <label className="flex flex-col gap-1">
+                  <span className="text-slate-400">{t("tools.exportFormat")}</span>
+                  <select
+                    aria-label={t("tools.exportFormat")}
+                    data-testid="export-format-select"
+                    value={exportFormat}
+                    onChange={(e) => setExportFormat(e.target.value as WorkspaceExportFormat)}
+                    className="radome-input rounded border border-[#1F2B42] bg-[#0B1120] px-2.5 py-1.5 text-slate-100"
+                  >
+                    <option value="insomnia_v4">Insomnia v4 JSON</option>
+                    <option value="postman_v21">Postman v2.1 JSON</option>
+                    <option value="openapi_31">OpenAPI 3.1 YAML</option>
+                    <option value="har_12">HAR 1.2 JSON</option>
+                  </select>
+                </label>
+
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <label className="flex items-center gap-2 text-slate-200">
+                    <input
+                      type="checkbox"
+                      aria-label={t("tools.exportMaskSecrets")}
+                      checked={exportMaskSecrets}
+                      onChange={(e) => setExportMaskSecrets(e.target.checked)}
+                      className="accent-[#22D3EE]"
+                    />
+                    <span>{t("tools.exportMaskSecrets")}</span>
+                  </label>
+                  <button
+                    type="button"
+                    data-testid="run-export-btn"
+                    disabled={exportBusy}
+                    onClick={() => void handleGenerateExport()}
+                    className="rounded bg-[#22D3EE] px-3 py-1.5 font-semibold text-[#0B1120] hover:bg-cyan-300 disabled:opacity-50"
+                  >
+                    {t("tools.exportBtn")}
+                  </button>
+                </div>
+              </div>
+
+              {lastWorkspaceExport && (
+                <div
+                  data-testid="workspace-export-result"
+                  className="space-y-2 rounded border border-[#1F2B42] bg-[#0B1120] p-3"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="font-mono text-[12px] text-emerald-300">
+                      {lastWorkspaceExport.filename} —{" "}
+                      {t("tools.exportSummary", {
+                        reqs: lastWorkspaceExport.requestCount,
+                        envs: lastWorkspaceExport.environmentCount,
+                        masked: lastWorkspaceExport.maskedSecretCount,
+                      })}
+                    </span>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => void handleCopyExport()}
+                        className="rounded border border-[#1F2B42] bg-[#141E33] px-2 py-0.5 text-slate-200 hover:border-[#22D3EE]"
+                      >
+                        {exportCopied ? t("common.copied") : t("common.copy")}
+                      </button>
+                      <button
+                        type="button"
+                        data-testid="download-export-btn"
+                        onClick={() =>
+                          triggerTextDownload(
+                            lastWorkspaceExport.filename,
+                            lastWorkspaceExport.content,
+                            lastWorkspaceExport.format === "openapi_31"
+                              ? "application/yaml"
+                              : "application/json",
+                          )
+                        }
+                        className="rounded border border-[#1F2B42] bg-[#141E33] px-2 py-0.5 text-slate-200 hover:border-[#22D3EE]"
+                      >
+                        {t("common.download")}
+                      </button>
+                    </div>
+                  </div>
+                  <pre className="max-h-72 overflow-auto rounded border border-[#1F2B42] bg-[#0F1626] p-2.5 font-mono text-[12px] text-slate-200">
+                    {lastWorkspaceExport.content}
+                  </pre>
+                </div>
+              )}
+            </div>
+          )}
+
           {tab === "openapi" && (
             <div className="space-y-5">
               <div className="space-y-2">
-                <div className="flex items-center justify-between">
+                <div className="flex flex-wrap items-center justify-between gap-2">
                   <span className="font-semibold text-slate-200">{t("tools.openApiHeading")}</span>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => void runOpenApiLint()}
+                      className="rounded bg-[#22D3EE] px-3 py-1 font-semibold text-[#0B1120] hover:bg-cyan-300"
+                    >
+                      {t("tools.lintBtn")}
+                    </button>
+                  </div>
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5">
                   <button
                     type="button"
-                    onClick={() => void runOpenApiLint()}
-                    className="rounded bg-[#22D3EE] px-3 py-1 font-semibold text-[#0B1120] hover:bg-cyan-300"
+                    data-testid="oas-to-collection-btn"
+                    onClick={async () => {
+                      const res = await runGenerateCollectionFromOpenApi(openApiSpec);
+                      setOasStatusMsg(t("tools.oasSyncDone", { count: res.requestsCreated }));
+                    }}
+                    className="rounded border border-[#1F2B42] bg-[#141E33] px-2.5 py-1 text-slate-200 hover:border-[#22D3EE]"
                   >
-                    {t("tools.lintBtn")}
+                    {t("tools.oasToCollection")}
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="ws-to-oas-btn"
+                    onClick={async () => {
+                      await runGenerateOpenApiFromWorkspace();
+                      setOasStatusMsg(t("tools.wsToOasDone"));
+                    }}
+                    className="rounded border border-[#1F2B42] bg-[#141E33] px-2.5 py-1 text-slate-200 hover:border-[#22D3EE]"
+                  >
+                    {t("tools.wsToOas")}
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="oas-to-mock-btn"
+                    onClick={async () => {
+                      const routes = await runGenerateMockRoutesFromOpenApi(openApiSpec);
+                      setOasStatusMsg(t("tools.oasMockDone", { count: routes.length }));
+                    }}
+                    className="rounded border border-[#1F2B42] bg-[#141E33] px-2.5 py-1 text-slate-200 hover:border-[#22D3EE]"
+                  >
+                    {t("tools.oasToMock")}
                   </button>
                 </div>
+                {oasStatusMsg && (
+                  <div
+                    data-testid="openapi-sync-status"
+                    className="font-mono text-[12px] text-emerald-300"
+                  >
+                    {oasStatusMsg}
+                  </div>
+                )}
                 <textarea
                   aria-label="OpenAPI YAML specification"
                   value={openApiSpec}

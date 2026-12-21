@@ -7,12 +7,15 @@ import {
 import type {
   AiSendArgs,
   AiSendResult,
+  CollectionFolderItem,
   CollectionNode,
+  CollectionRequestItem,
   CollectionRunReportDto,
   CookieEntry,
   EnvironmentFileDto,
   ExecuteHttpArgs,
   ExecutionSummary,
+  ExportWorkspaceDto,
   GitWorkspaceStatus,
   GraphQlRequestArgs,
   GraphQlSchemaSummary,
@@ -30,9 +33,14 @@ import type {
   MockServerState,
   OAuth2FetchArgs,
   OAuth2TokenDto,
+  OpenApiCollectionSyncDto,
   OpenApiLintIssue,
   ResolvedPreviewArgs,
   ResolvedPreviewDto,
+  ResolvedVariableInfoDto,
+  RunCollectionOptions,
+  SaveFolderMetaArgs,
+  SaveResponseExampleInput,
   SaveWorkspaceRequestSpec,
   ScriptExecutionReport,
   ScriptRunArgs,
@@ -42,11 +50,14 @@ import type {
   TeamBundleExportDto,
   TeamBundleImportResult,
   TeamPolicyDto,
+  UpdateWorkspaceConfigArgs,
   VaultSecretEntry,
   VaultStatusDto,
   WorkspaceConfigDto,
   WorkspaceEntryDto,
+  WorkspaceExportFormat,
   WorkspaceListDto,
+  WorkspaceTemplateKind,
   WsMessageItem,
 } from "./types";
 
@@ -59,7 +70,13 @@ export const RADOME_MOCK_MARKER = "radome-mock-fixture";
 export interface IpcBackend {
   execute(args: ExecuteHttpArgs): Promise<ExecutionSummary>;
   fetchLines(executionId: string, startLine: number, count: number): Promise<string>;
-  initWorkspace(path: string, name: string): Promise<WorkspaceConfigDto>;
+  readPayloadRawSlice(executionId: string, offset: number, length: number): Promise<Uint8Array>;
+  initWorkspace(
+    path: string,
+    name: string,
+    template?: WorkspaceTemplateKind,
+  ): Promise<WorkspaceConfigDto>;
+  updateWorkspaceConfig(args: UpdateWorkspaceConfigArgs): Promise<WorkspaceConfigDto>;
   openWorkspace(path: string): Promise<WorkspaceConfigDto>;
   listWorkspaces(): Promise<WorkspaceListDto>;
   removeWorkspaceEntry(path: string): Promise<WorkspaceListDto>;
@@ -125,7 +142,31 @@ export interface IpcBackend {
     folderPath: string,
     envName: string,
     stopOnError: boolean,
+    options?: RunCollectionOptions,
   ): Promise<CollectionRunReportDto>;
+  moveWorkspaceNode(sourcePath: string, targetFolderPath: string): Promise<CollectionNode>;
+  renameWorkspaceNode(relativePath: string, newName: string): Promise<CollectionNode>;
+  duplicateWorkspaceRequest(relativePath: string): Promise<CollectionNode>;
+  deleteWorkspaceFolder(relativePath: string): Promise<void>;
+  saveFolderMeta(args: SaveFolderMetaArgs): Promise<CollectionNode>;
+  getGlobalVariables(): Promise<Record<string, string>>;
+  saveGlobalVariables(variables: Record<string, string>): Promise<Record<string, string>>;
+  saveResponseExample(
+    relativePath: string,
+    example: SaveResponseExampleInput,
+  ): Promise<CollectionNode>;
+  deleteResponseExample(relativePath: string, exampleId: string): Promise<void>;
+  serveExamplesInMock(port?: number): Promise<MockServerState>;
+  exportWorkspaceCollection(
+    format: WorkspaceExportFormat,
+    maskSecrets?: boolean,
+  ): Promise<ExportWorkspaceDto>;
+  generateCollectionFromOpenApi(
+    specYaml: string,
+    targetFolder?: string,
+  ): Promise<OpenApiCollectionSyncDto>;
+  generateOpenApiFromWorkspace(title?: string, version?: string): Promise<string>;
+  generateMockRoutesFromOpenApi(specYaml: string): Promise<MockRouteConfig[]>;
 }
 
 const MOCK_MAX_LINES_PER_READ = 2_000;
@@ -141,6 +182,11 @@ const MOCK_LARGE_LINE_COUNT = 5_000;
 export function createMockIpc(): IpcBackend {
   const timing = { ttfb_ms: 12.5, download_ms: 3.2, total_ms: 15.7, redirects_followed: 0 };
   const executions = new Map<string, string[]>();
+  const rawBytePayloads = new Map<string, Uint8Array>();
+  let globalVariables: Record<string, string> = {
+    ORG_REGION: "ap-northeast-1",
+    CLIENT_APP: "radome-desktop",
+  };
   const secrets = new Map<string, { value: string; updatedAt: string }>([
     ["API_TOKEN", { value: "radome_demo_secret_token_9876", updatedAt: "2026-12-20T12:00:00Z" }],
     ["DB_WEBHOOK_KEY", { value: "whsec_demo_001122334455", updatedAt: "2026-12-20T12:05:00Z" }],
@@ -286,7 +332,33 @@ export function createMockIpc(): IpcBackend {
       };
     }
 
+    if (lowerUrl.includes("mock-png")) {
+      const pngBytes = new Uint8Array([
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f,
+        0x15, 0xc4, 0x89,
+      ]);
+      rawBytePayloads.set(executionId, pngBytes);
+      executions.set(executionId, ["\uFFFDPNG"]);
+      return {
+        executionId,
+        status: 200,
+        finalUrl: url,
+        headers: [
+          ["content-type", "image/png"],
+          ["x-radome-mock", RADOME_MOCK_MARKER],
+        ],
+        totalBytes: pngBytes.byteLength,
+        totalLines: 1,
+        sha256Hex: mockDigestHex("mock-png"),
+        timing: { ...timing },
+        isSpilled: false,
+        previewText: "\uFFFDPNG",
+      };
+    }
+
     const is404 = lowerUrl.includes("mock-404");
+    const isRedirect = lowerUrl.includes("mock-redirect");
     const status = is404 ? 404 : 200;
     const body = `${JSON.stringify(
       { ok: !is404, status, method, url, source: RADOME_MOCK_MARKER },
@@ -295,10 +367,11 @@ export function createMockIpc(): IpcBackend {
     )}\n`;
     const lines = splitPayloadLines(body);
     executions.set(executionId, lines);
-    return {
+    rawBytePayloads.set(executionId, new TextEncoder().encode(body));
+    const result: ExecutionSummary = {
       executionId,
       status,
-      finalUrl: url,
+      finalUrl: isRedirect ? "https://final.example.invalid/v1/ok" : url,
       headers: [
         ["content-type", "application/json"],
         ["x-radome-mock", RADOME_MOCK_MARKER],
@@ -306,10 +379,46 @@ export function createMockIpc(): IpcBackend {
       totalBytes: utf8ByteLength(body),
       totalLines: lines.length,
       sha256Hex: mockDigestHex(body),
-      timing: { ...timing },
+      timing: isRedirect ? { ...timing, redirects_followed: 1 } : { ...timing },
       isSpilled: false,
       previewText: body,
     };
+    if (isRedirect) {
+      result.sentHeaders = [
+        ["accept", "application/json"],
+        ["authorization", "[REDACTED]"],
+      ];
+      result.redirectHops = [
+        {
+          fromUrl: url,
+          toUrl: "https://final.example.invalid/v1/ok",
+          status: 302,
+          strippedHeaders: ["authorization", "cookie"],
+        },
+      ];
+    }
+    return result;
+  };
+
+  const readPayloadRawSlice = async (
+    executionId: string,
+    offset: number,
+    length: number,
+  ): Promise<Uint8Array> => {
+    const existing = rawBytePayloads.get(executionId);
+    if (existing) {
+      const start = Math.max(0, Math.trunc(offset));
+      const len = Math.max(0, Math.min(262144, Math.trunc(length)));
+      return existing.slice(start, start + len);
+    }
+    const lines = executions.get(executionId);
+    if (!lines) {
+      throw new Error(`mock: unknown execution ${executionId}`);
+    }
+    const encoded = new TextEncoder().encode(`${lines.join("\n")}\n`);
+    const start = Math.max(0, Math.trunc(offset));
+    const len = Math.max(0, Math.min(262144, Math.trunc(length)));
+    return encoded.slice(start, start + len);
   };
 
   const fetchLines = async (
@@ -372,7 +481,11 @@ export function createMockIpc(): IpcBackend {
     workspaceEntries.set(entry.path, entry);
   };
 
-  const initWorkspace = async (path: string, name: string): Promise<WorkspaceConfigDto> => {
+  const initWorkspace = async (
+    path: string,
+    name: string,
+    _template?: WorkspaceTemplateKind,
+  ): Promise<WorkspaceConfigDto> => {
     const cleanPath = path.trim();
     if (!cleanPath) {
       throw new Error("workspace path cannot be empty");
@@ -392,6 +505,25 @@ export function createMockIpc(): IpcBackend {
     activeWorkspacePath = cleanPath;
     activeWorkspaceConfig = cfg;
     return cfg;
+  };
+
+  const updateWorkspaceConfig = async (
+    args: UpdateWorkspaceConfigArgs,
+  ): Promise<WorkspaceConfigDto> => {
+    if (!activeWorkspaceConfig) {
+      throw new Error("No active workspace");
+    }
+    const nextName = args.name !== undefined && args.name.trim() ? args.name.trim() : activeWorkspaceConfig.name;
+    activeWorkspaceConfig = {
+      ...activeWorkspaceConfig,
+      name: nextName,
+      ai_policy: args.aiPolicy ?? activeWorkspaceConfig.ai_policy,
+      description: args.description !== undefined ? args.description : activeWorkspaceConfig.description,
+    };
+    if (activeWorkspacePath) {
+      upsertWorkspaceEntry({ path: activeWorkspacePath, name: nextName, available: true });
+    }
+    return { ...activeWorkspaceConfig };
   };
 
   const openWorkspace = async (path: string): Promise<WorkspaceConfigDto> => {
@@ -446,6 +578,9 @@ export function createMockIpc(): IpcBackend {
       id: "fld-users",
       kind: "folder",
       name: "Users & Auth",
+      relativePath: "collections/users",
+      headers: [{ name: "X-Folder-Scope", value: "users", enabled: true }],
+      variables: { API_SCOPE: "users" },
       children: [
         {
           id: "req-get-users",
@@ -456,6 +591,13 @@ export function createMockIpc(): IpcBackend {
           url: "https://api.example.invalid/v1/users?limit=20",
           tags: ["users", "read"],
           headers: [["Accept", "application/json"]],
+          relativePath: "collections/users/list_users.req.yaml",
+          inheritedFromFolder: {
+            folderPath: "collections/users",
+            folderChain: ["collections/users"],
+            headers: [{ name: "X-Folder-Scope", value: "users", enabled: true }],
+            variables: { API_SCOPE: "users" },
+          },
         },
         {
           id: "req-create-session",
@@ -470,6 +612,7 @@ export function createMockIpc(): IpcBackend {
             ["Content-Type", "application/json"],
           ],
           body: '{\n  "email": "dev@example.invalid"\n}',
+          relativePath: "collections/users/create_session.req.yaml",
         },
         {
           id: "req-large-ndjson",
@@ -480,6 +623,7 @@ export function createMockIpc(): IpcBackend {
           url: "http://mock.invalid/mock-large",
           tags: ["perf", "spilled"],
           headers: [["Accept", "application/x-ndjson"]],
+          relativePath: "collections/users/large_stream.req.yaml",
         },
       ],
     },
@@ -487,6 +631,7 @@ export function createMockIpc(): IpcBackend {
       id: "fld-protocols",
       kind: "folder",
       name: "Multi-Protocol",
+      relativePath: "collections/protocols",
       children: [
         {
           id: "req-gql-viewer",
@@ -496,6 +641,7 @@ export function createMockIpc(): IpcBackend {
           method: "POST",
           url: "https://api.example.invalid/graphql",
           tags: ["graphql"],
+          relativePath: "collections/protocols/graphql_viewer.req.yaml",
         },
         {
           id: "req-grpc-health",
@@ -505,6 +651,7 @@ export function createMockIpc(): IpcBackend {
           method: "UNARY",
           url: "https://grpc.example.invalid:443",
           tags: ["grpc"],
+          relativePath: "collections/protocols/grpc_health.req.yaml",
         },
         {
           id: "req-ws-events",
@@ -514,6 +661,7 @@ export function createMockIpc(): IpcBackend {
           method: "WS",
           url: "wss://ws.example.invalid/v1/events",
           tags: ["ws"],
+          relativePath: "collections/protocols/ws_events.req.yaml",
         },
         {
           id: "req-sse-llm",
@@ -523,6 +671,7 @@ export function createMockIpc(): IpcBackend {
           method: "SSE",
           url: "https://api.example.invalid/v1/chat/stream",
           tags: ["sse", "llm"],
+          relativePath: "collections/protocols/sse_llm.req.yaml",
         },
         {
           id: "req-mcp-tools",
@@ -532,6 +681,7 @@ export function createMockIpc(): IpcBackend {
           method: "MCP",
           url: "http://127.0.0.1:8787/mcp",
           tags: ["mcp"],
+          relativePath: "collections/protocols/mcp_tools.req.yaml",
         },
       ],
     },
@@ -1042,10 +1192,14 @@ export function createMockIpc(): IpcBackend {
 
   const resolveRequestPreview = async (args: ResolvedPreviewArgs): Promise<ResolvedPreviewDto> => {
     const envName = args.envName ?? "dev";
+    const baseVars = environments.get("base")?.variables ?? {};
+    const envVars = environments.get(envName)?.variables ?? {};
+    const overrides = args.envOverrides ?? {};
     const merged: Record<string, string> = {
-      ...(environments.get("base")?.variables ?? {}),
-      ...(environments.get(envName)?.variables ?? {}),
-      ...(args.envOverrides ?? {}),
+      ...globalVariables,
+      ...baseVars,
+      ...envVars,
+      ...overrides,
     };
     const preview = previewResolvedUrlLocally(args.url, merged, new Set(secrets.keys()));
     const envMeta = environments.get(envName);
@@ -1053,6 +1207,30 @@ export function createMockIpc(): IpcBackend {
       k,
       previewResolvedUrlLocally(v, merged, new Set(secrets.keys())).maskedUrl,
     ]);
+    const variables: ResolvedVariableInfoDto[] = [];
+    const seen = new Set<string>();
+    const pushLayer = (
+      record: Record<string, string>,
+      layer: ResolvedVariableInfoDto["layer"],
+    ) => {
+      for (const [key, val] of Object.entries(record)) {
+        if (seen.has(key)) continue;
+        seen.add(key);
+        variables.push({ key, maskedValue: val, layer, isSecret: false });
+      }
+    };
+    pushLayer(overrides, "runtime");
+    pushLayer(envVars, "env");
+    pushLayer(baseVars, "base");
+    pushLayer(globalVariables, "global");
+    for (const [secName, meta] of secrets.entries()) {
+      variables.push({
+        key: `secret.${secName}`,
+        maskedValue: `••••••••${meta.value.slice(-4)}`,
+        layer: "vault",
+        isSecret: true,
+      });
+    }
     return {
       resolvedUrl: preview.maskedUrl,
       maskedUrl: preview.maskedUrl,
@@ -1060,6 +1238,7 @@ export function createMockIpc(): IpcBackend {
       unresolvedVars: preview.unresolvedVars,
       isProduction:
         envMeta?.isProduction ?? isProductionEnvName(envName, teamPolicy.productionEnvNames),
+      variables,
     };
   };
 
@@ -1386,8 +1565,8 @@ export function createMockIpc(): IpcBackend {
     relativePath: string,
     spec: SaveWorkspaceRequestSpec,
   ): Promise<CollectionNode> => {
-    const item: CollectionNode = {
-      id: `req-saved-${++sequence}`,
+    const item: CollectionRequestItem = {
+      id: spec.id || `req-saved-${++sequence}`,
       kind: "request",
       name: spec.name,
       protocol: spec.protocol ?? "http",
@@ -1397,6 +1576,27 @@ export function createMockIpc(): IpcBackend {
       headers: spec.headers,
       body: spec.body ?? undefined,
       relativePath,
+      description: spec.description,
+      headerItems: spec.headerItems,
+      queryParams: spec.queryParams,
+      bodyMode: spec.bodyMode,
+      formFields: spec.formFields,
+      multipartFields: spec.multipartFields,
+      binaryFilePath: spec.binaryFilePath,
+      binaryFileName: spec.binaryFileName,
+      binaryContentType: spec.binaryContentType,
+      auth: spec.auth,
+      assertions: spec.assertions,
+      preScript: spec.preScript,
+      postScript: spec.postScript,
+      chainRules: spec.chainRules,
+      settings: spec.settings,
+      examples: spec.examples,
+      graphql: spec.graphql,
+      grpc: spec.grpc,
+      websocket: spec.websocket,
+      sse: spec.sse,
+      mcp: spec.mcp,
     };
     const existingIdx = customTreeNodes.findIndex(
       (n) => n.kind === "request" && n.relativePath === relativePath,
@@ -1439,53 +1639,305 @@ export function createMockIpc(): IpcBackend {
     return folder;
   };
 
+  const moveWorkspaceNode = async (
+    sourcePath: string,
+    targetFolderPath: string,
+  ): Promise<CollectionNode> => {
+    const filename = sourcePath.split("/").pop() ?? "moved.req.yaml";
+    const cleanTarget = targetFolderPath.trim().replace(/^\/+|\/+$/g, "");
+    const nextPath = cleanTarget ? `${cleanTarget}/${filename}` : `collections/${filename}`;
+    const existingIdx = customTreeNodes.findIndex((n) => n.relativePath === sourcePath);
+    if (existingIdx >= 0 && customTreeNodes[existingIdx]) {
+      const updated = { ...customTreeNodes[existingIdx], relativePath: nextPath };
+      customTreeNodes[existingIdx] = updated;
+      return updated;
+    }
+    return {
+      id: `moved-${++sequence}`,
+      kind: "request",
+      name: filename.replace(/\.req\.yaml$/, ""),
+      protocol: "http",
+      method: "GET",
+      url: "https://api.example.invalid/v1/moved",
+      tags: [],
+      relativePath: nextPath,
+    };
+  };
+
+  const renameWorkspaceNode = async (
+    relativePath: string,
+    newName: string,
+  ): Promise<CollectionNode> => {
+    const clean = newName.trim();
+    const existingIdx = customTreeNodes.findIndex((n) => n.relativePath === relativePath);
+    if (existingIdx >= 0 && customTreeNodes[existingIdx]) {
+      const updated = { ...customTreeNodes[existingIdx], name: clean };
+      customTreeNodes[existingIdx] = updated;
+      return updated;
+    }
+    return {
+      id: `renamed-${++sequence}`,
+      kind: relativePath.endsWith(".req.yaml") ? "request" : "folder",
+      name: clean,
+      ...(relativePath.endsWith(".req.yaml")
+        ? { protocol: "http" as const, method: "GET", url: "", tags: [] }
+        : { children: [] }),
+      relativePath,
+    } as CollectionNode;
+  };
+
+  const duplicateWorkspaceRequest = async (relativePath: string): Promise<CollectionNode> => {
+    const copyPath = relativePath.replace(/\.req\.yaml$/, `_copy_${++sequence}.req.yaml`);
+    const existing = customTreeNodes.find(
+      (n): n is CollectionRequestItem => n.kind === "request" && n.relativePath === relativePath,
+    );
+    const dup: CollectionRequestItem = existing
+      ? { ...existing, id: `req-dup-${sequence}`, name: `${existing.name} (Copy)`, relativePath: copyPath }
+      : {
+          id: `req-dup-${sequence}`,
+          kind: "request",
+          name: "Duplicated Request (Copy)",
+          protocol: "http",
+          method: "GET",
+          url: "https://api.example.invalid/v1/resource",
+          tags: [],
+          relativePath: copyPath,
+        };
+    customTreeNodes.push(dup);
+    return dup;
+  };
+
+  const deleteWorkspaceFolder = async (relativePath: string): Promise<void> => {
+    const idx = customTreeNodes.findIndex(
+      (n) => n.kind === "folder" && n.relativePath === relativePath,
+    );
+    if (idx >= 0) {
+      customTreeNodes.splice(idx, 1);
+    }
+  };
+
+  const saveFolderMeta = async (args: SaveFolderMetaArgs): Promise<CollectionNode> => {
+    const idx = customTreeNodes.findIndex(
+      (n) => n.kind === "folder" && n.relativePath === args.relativePath,
+    );
+    const existing = idx >= 0 ? (customTreeNodes[idx] as CollectionFolderItem) : null;
+    const updated: CollectionFolderItem = {
+      id: existing?.id ?? `fld-meta-${++sequence}`,
+      kind: "folder",
+      name: args.name?.trim() || existing?.name || args.relativePath.split("/").pop() || "Folder",
+      children: existing?.children ?? [],
+      relativePath: args.relativePath,
+      headers: args.headers,
+      auth: args.auth,
+      variables: args.variables,
+    };
+    if (idx >= 0) {
+      customTreeNodes[idx] = updated;
+    } else {
+      customTreeNodes.push(updated);
+    }
+    return updated;
+  };
+
+  const getGlobalVariables = async (): Promise<Record<string, string>> => ({
+    ...globalVariables,
+  });
+
+  const saveGlobalVariables = async (
+    variables: Record<string, string>,
+  ): Promise<Record<string, string>> => {
+    globalVariables = { ...variables };
+    return { ...globalVariables };
+  };
+
+  const saveResponseExample = async (
+    relativePath: string,
+    example: SaveResponseExampleInput,
+  ): Promise<CollectionNode> => {
+    const savedEx = {
+      id: example.id || `ex-${++sequence}`,
+      name: example.name,
+      status: example.status,
+      headers: example.headers ?? [],
+      body: example.body ?? "",
+      contentType: example.contentType,
+      createdAt: new Date().toISOString(),
+    };
+    const idx = customTreeNodes.findIndex(
+      (n) => n.kind === "request" && n.relativePath === relativePath,
+    );
+    if (idx >= 0 && customTreeNodes[idx]?.kind === "request") {
+      const req = customTreeNodes[idx] as CollectionRequestItem;
+      const next: CollectionRequestItem = {
+        ...req,
+        examples: [...(req.examples ?? []), savedEx],
+      };
+      customTreeNodes[idx] = next;
+      return next;
+    }
+    const synthetic: CollectionRequestItem = {
+      id: `req-ex-${++sequence}`,
+      kind: "request",
+      name: relativePath.split("/").pop()?.replace(/\.req\.yaml$/, "") || "Request",
+      protocol: "http",
+      method: "GET",
+      url: "https://api.example.invalid/v1/resource",
+      tags: [],
+      relativePath,
+      examples: [savedEx],
+    };
+    customTreeNodes.push(synthetic);
+    return synthetic;
+  };
+
+  const deleteResponseExample = async (
+    relativePath: string,
+    exampleId: string,
+  ): Promise<void> => {
+    const idx = customTreeNodes.findIndex(
+      (n) => n.kind === "request" && n.relativePath === relativePath,
+    );
+    if (idx >= 0 && customTreeNodes[idx]?.kind === "request") {
+      const req = customTreeNodes[idx] as CollectionRequestItem;
+      customTreeNodes[idx] = {
+        ...req,
+        examples: (req.examples ?? []).filter((e) => e.id !== exampleId),
+      };
+    }
+  };
+
+  const serveExamplesInMock = async (port = 4010): Promise<MockServerState> => {
+    mockServerState = {
+      ...mockServerState,
+      running: true,
+      listenAddr: `127.0.0.1:${port}`,
+    };
+    return { ...mockServerState };
+  };
+
+  const exportWorkspaceCollection = async (
+    format: WorkspaceExportFormat,
+    maskSecrets = true,
+  ): Promise<ExportWorkspaceDto> => {
+    const ext = format === "openapi_31" ? "yaml" : "json";
+    const content =
+      format === "openapi_31"
+        ? `openapi: 3.1.0\ninfo:\n  title: ${activeWorkspaceConfig?.name ?? "Radome"}\n  version: 1.0.0\npaths:\n  /v1/users:\n    get:\n      summary: List Users\n`
+        : JSON.stringify(
+            {
+              format,
+              workspace: activeWorkspaceConfig?.name ?? "radome-workspace",
+              maskSecrets,
+              requests: 8 + customTreeNodes.length,
+            },
+            null,
+            2,
+          );
+    return {
+      format,
+      filename: `radome-export.${format}.${ext}`,
+      content,
+      requestCount: 8 + customTreeNodes.length,
+      environmentCount: environments.size,
+      maskedSecretCount: maskSecrets ? secrets.size : 0,
+    };
+  };
+
+  const generateCollectionFromOpenApi = async (
+    specYaml: string,
+    targetFolder?: string,
+  ): Promise<OpenApiCollectionSyncDto> => {
+    const folder = targetFolder?.trim() || "collections/openapi";
+    const hasPaths = specYaml.includes("paths:");
+    return {
+      requestsCreated: hasPaths ? 2 : 0,
+      writtenPaths: hasPaths
+        ? [`${folder}/list_users.req.yaml`, `${folder}/create_user.req.yaml`]
+        : [],
+      warnings: hasPaths ? [] : ["No paths found in OpenAPI YAML"],
+    };
+  };
+
+  const generateOpenApiFromWorkspace = async (title?: string, version?: string): Promise<string> =>
+    `openapi: 3.1.0\ninfo:\n  title: ${title || activeWorkspaceConfig?.name || "Radome API"}\n  version: ${version || "1.0.0"}\npaths:\n  /v1/users:\n    get:\n      operationId: listUsers\n      responses:\n        "200":\n          description: OK\n`;
+
+  const generateMockRoutesFromOpenApi = async (specYaml: string): Promise<MockRouteConfig[]> => {
+    if (!specYaml.trim()) return [];
+    return [
+      {
+        id: `mr-oas-${++sequence}`,
+        method: "GET",
+        path: "/v1/users",
+        status: 200,
+        latencyMs: 10,
+        errorRate: 0,
+        body: '{"items":[{"id":"u1"}]}',
+        enabled: true,
+      },
+    ];
+  };
+
   const runCollection = async (
     folderPath: string,
     envName: string,
     _stopOnError: boolean,
+    options?: RunCollectionOptions,
   ): Promise<CollectionRunReportDto> => {
-    const cases = [
-      {
-        id: "req-get-users",
-        name: "List Users",
-        relativePath: `${folderPath || "collections"}/list_users.req.yaml`,
-        method: "GET",
-        url: "http://mock.invalid/v1/users",
-        passed: true,
-        status: 200,
-        durationMs: 14.2,
-        failures: [],
-        logs: ["[assert] status == 200 PASS"],
-      },
-      {
-        id: "req-create-session",
-        name: "Create Session",
-        relativePath: `${folderPath || "collections"}/create_session.req.yaml`,
-        method: "POST",
-        url: "http://mock.invalid/v1/sessions",
-        passed: true,
-        status: 200,
-        durationMs: 18.6,
-        failures: [],
-        logs: ["[assert] status == 200 PASS"],
-      },
-    ];
-    return {
+    const iterations = Math.max(1, Math.min(100, options?.iterations ?? 1));
+    const cases: CollectionRunReportDto["cases"] = [];
+    for (let iter = 1; iter <= iterations; iter += 1) {
+      cases.push(
+        {
+          id: `req-get-users-${iter}`,
+          name: "List Users",
+          relativePath: `${folderPath || "collections"}/list_users.req.yaml`,
+          method: "GET",
+          url: "http://mock.invalid/v1/users",
+          passed: true,
+          status: 200,
+          durationMs: 14.2,
+          failures: [],
+          logs: ["[assert] status == 200 PASS"],
+          iteration: iter,
+        },
+        {
+          id: `req-create-session-${iter}`,
+          name: "Create Session",
+          relativePath: `${folderPath || "collections"}/create_session.req.yaml`,
+          method: "POST",
+          url: "http://mock.invalid/v1/sessions",
+          passed: true,
+          status: 200,
+          durationMs: 18.6,
+          failures: [],
+          logs: ["[assert] status == 200 PASS"],
+          iteration: iter,
+        },
+      );
+    }
+    const report: CollectionRunReportDto = {
       folderPath: folderPath || "collections",
       envName,
       total: cases.length,
       passed: cases.length,
       failed: 0,
-      totalDurationMs: 32.8,
+      totalDurationMs: Number((32.8 * iterations).toFixed(1)),
       stoppedEarly: false,
       cases,
+      iterations,
+      junitXml: `<?xml version="1.0" encoding="UTF-8"?><testsuite name="${folderPath || "collections"}" tests="${cases.length}" failures="0"></testsuite>`,
+      reportJson: "",
     };
+    report.reportJson = JSON.stringify({ ...report, reportJson: undefined }, null, 2);
+    return report;
   };
 
   return {
     execute,
     fetchLines,
+    readPayloadRawSlice,
     initWorkspace,
+    updateWorkspaceConfig,
     openWorkspace,
     listWorkspaces,
     removeWorkspaceEntry,
@@ -1536,5 +1988,19 @@ export function createMockIpc(): IpcBackend {
     deleteWorkspaceRequest,
     createWorkspaceFolder,
     runCollection,
+    moveWorkspaceNode,
+    renameWorkspaceNode,
+    duplicateWorkspaceRequest,
+    deleteWorkspaceFolder,
+    saveFolderMeta,
+    getGlobalVariables,
+    saveGlobalVariables,
+    saveResponseExample,
+    deleteResponseExample,
+    serveExamplesInMock,
+    exportWorkspaceCollection,
+    generateCollectionFromOpenApi,
+    generateOpenApiFromWorkspace,
+    generateMockRoutesFromOpenApi,
   };
 }

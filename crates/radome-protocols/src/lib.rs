@@ -79,6 +79,12 @@ pub const MAX_LINES_PER_READ: usize = 2_000;
 /// corrupt offset table) cannot force an unbounded allocation.
 pub const MAX_RANGE_BYTES: usize = 4 * 1024 * 1024;
 
+/// Maximum number of raw bytes returned by a single `read_byte_range` call (HEX viewer).
+pub const MAX_RAW_SLICE_BYTES: usize = 256 * 1024;
+
+/// Upper bound on redirects followed per request even if a caller specifies a larger value.
+pub const MAX_ALLOWED_REDIRECTS: usize = 50;
+
 /// Connect timeout for protocol clients (no global timeout: large bodies stream).
 pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -351,6 +357,16 @@ fn no_proxy_host_matches(host_lower: &str, pattern: &str) -> bool {
     false
 }
 
+/// Recorded redirect hop metadata for wire-level inspection.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RedirectHop {
+    pub from_url: String,
+    pub to_url: String,
+    pub status: u16,
+    #[serde(default)]
+    pub stripped_headers: Vec<String>,
+}
+
 /// Optional per-request overrides for [`HttpEngine::execute_with_options`] and
 /// [`HttpEngine::execute_detailed`].
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -367,6 +383,15 @@ pub struct HttpExecutionOptions {
     /// When `true`, measures DNS lookup and TCP connect latency on direct connections.
     #[serde(default)]
     pub measure_connection_timing: bool,
+    /// When `Some(false)`, disables redirect following and returns 3xx responses directly.
+    #[serde(default)]
+    pub follow_redirects: Option<bool>,
+    /// Overrides `HttpRequestInput.max_redirects` when `Some` (clamped to [`MAX_ALLOWED_REDIRECTS`]).
+    #[serde(default)]
+    pub max_redirects: Option<usize>,
+    /// Optional per-request total timeout in milliseconds.
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
 }
 
 /// Measured DNS lookup and TCP connect timing probe (in milliseconds).
@@ -388,17 +413,25 @@ pub struct TimingBreakdown {
 
 impl TimingBreakdown {
     /// Combines this timing summary with an optional [`NetworkTimingProbe`] into a
-    /// [`DetailedTimingBreakdown`].
+    /// [`DetailedTimingBreakdown`], guaranteeing waterfall consistency
+    /// (`total_ms >= dns_lookup_ms + tcp_connect_ms + ttfb_ms + download_ms`).
     pub fn with_connection_timing(
         &self,
         probe: Option<&NetworkTimingProbe>,
     ) -> DetailedTimingBreakdown {
+        let dns_lookup_ms = probe.map(|p| p.dns_lookup_ms);
+        let tcp_connect_ms = probe.map(|p| p.tcp_connect_ms);
+        let component_sum = dns_lookup_ms.unwrap_or(0.0)
+            + tcp_connect_ms.unwrap_or(0.0)
+            + self.ttfb_ms
+            + self.download_ms;
+        let total_ms = self.total_ms.max(component_sum);
         DetailedTimingBreakdown {
-            dns_lookup_ms: probe.map(|p| p.dns_lookup_ms),
-            tcp_connect_ms: probe.map(|p| p.tcp_connect_ms),
+            dns_lookup_ms,
+            tcp_connect_ms,
             ttfb_ms: self.ttfb_ms,
             download_ms: self.download_ms,
-            total_ms: self.total_ms,
+            total_ms,
             redirects_followed: self.redirects_followed,
         }
     }
@@ -478,6 +511,10 @@ pub struct HttpExecutionResult {
     pub status: u16,
     pub final_url: String,
     pub headers: Vec<(String, String)>,
+    #[serde(default)]
+    pub sent_headers: Vec<(String, String)>,
+    #[serde(default)]
+    pub redirect_hops: Vec<RedirectHop>,
     pub total_bytes: u64,
     pub total_lines: usize,
     pub sha256_hex: String,
@@ -486,6 +523,48 @@ pub struct HttpExecutionResult {
 }
 
 impl HttpExecutionResult {
+    /// Reads an exact raw byte slice `[offset, offset + length)` without UTF-8 lossy decoding,
+    /// clamped to [`MAX_RAW_SLICE_BYTES`]. Supports both inline and spilled payloads.
+    pub fn read_byte_range(&self, offset: u64, length: usize) -> Result<Vec<u8>, ProtocolError> {
+        let clamped_len = length.min(MAX_RAW_SLICE_BYTES);
+        if clamped_len == 0 || offset >= self.total_bytes {
+            return Ok(Vec::new());
+        }
+        let available = self.total_bytes.saturating_sub(offset);
+        let to_read = usize::try_from(available).map_or(clamped_len, |a| a.min(clamped_len));
+        if to_read == 0 {
+            return Ok(Vec::new());
+        }
+
+        match &self.payload {
+            PayloadStorage::Inline { bytes } => {
+                let start = usize::try_from(offset).map_err(|_| {
+                    ProtocolError::InvalidPayloadState("byte range offset overflow".to_owned())
+                })?;
+                if start >= bytes.len() {
+                    return Ok(Vec::new());
+                }
+                let end = start.saturating_add(to_read).min(bytes.len());
+                Ok(bytes[start..end].to_vec())
+            }
+            PayloadStorage::SpilledFile { path, .. } => {
+                let mut file = File::open(path)?;
+                file.seek(SeekFrom::Start(offset))?;
+                let mut buf = vec![0u8; to_read];
+                let mut filled = 0usize;
+                while filled < to_read {
+                    let n = file.read(&mut buf[filled..])?;
+                    if n == 0 {
+                        break;
+                    }
+                    filled += n;
+                }
+                buf.truncate(filled);
+                Ok(buf)
+            }
+        }
+    }
+
     /// Reads a slice of lines `[start_line, start_line + count)` without loading
     /// the entire spilled file into memory.
     ///
@@ -662,9 +741,28 @@ impl HttpEngine {
         };
 
         let started = Instant::now();
-        let (response, redirects_followed) = self
-            .send_following_redirects(input, options, active_proxy)
-            .await?;
+        let timeout_budget = options
+            .timeout_ms
+            .filter(|&ms| ms > 0)
+            .map(Duration::from_millis);
+
+        let (response, redirects_followed, sent_headers, redirect_hops) =
+            if let Some(budget) = timeout_budget {
+                tokio::time::timeout(
+                    budget,
+                    self.send_following_redirects(input, options, active_proxy, Some(budget)),
+                )
+                .await
+                .map_err(|_| {
+                    ProtocolError::Timeout(format!(
+                        "HTTP request timed out after {}ms",
+                        budget.as_millis()
+                    ))
+                })??
+            } else {
+                self.send_following_redirects(input, options, active_proxy, None)
+                    .await?
+            };
 
         let ttfb_ms = started.elapsed().as_secs_f64() * 1000.0;
         let download_started = Instant::now();
@@ -682,25 +780,41 @@ impl HttpEngine {
             })
             .collect();
 
-        let (payload, total_bytes, total_lines, sha256_hex) =
-            self.capture_response_body(response).await?;
+        let (payload, total_bytes, total_lines, sha256_hex) = if let Some(budget) = timeout_budget {
+            let remaining = budget
+                .checked_sub(started.elapsed())
+                .unwrap_or(Duration::from_millis(1));
+            tokio::time::timeout(remaining, self.capture_response_body(response))
+                .await
+                .map_err(|_| {
+                    ProtocolError::Timeout(format!(
+                        "HTTP response body timed out after {}ms",
+                        budget.as_millis()
+                    ))
+                })??
+        } else {
+            self.capture_response_body(response).await?
+        };
 
         let download_ms = download_started.elapsed().as_secs_f64() * 1000.0;
         let total_ms = started.elapsed().as_secs_f64() * 1000.0;
 
-        let timing = TimingBreakdown {
+        let mut timing = TimingBreakdown {
             ttfb_ms,
             download_ms,
             total_ms,
             redirects_followed,
         };
         let detailed_timing = timing.with_connection_timing(probe.as_ref());
+        timing.total_ms = detailed_timing.total_ms;
         let resolved_addr = probe.and_then(|p| p.resolved_addr);
 
         let result = HttpExecutionResult {
             status,
             final_url,
             headers,
+            sent_headers,
+            redirect_hops,
             total_bytes,
             total_lines,
             sha256_hex,
@@ -790,7 +904,16 @@ impl HttpEngine {
         input: &HttpRequestInput,
         options: &HttpExecutionOptions,
         active_proxy: Option<&ProxyConfig>,
-    ) -> Result<(reqwest::Response, usize), ProtocolError> {
+        per_hop_timeout: Option<Duration>,
+    ) -> Result<
+        (
+            reqwest::Response,
+            usize,
+            Vec<(String, String)>,
+            Vec<RedirectHop>,
+        ),
+        ProtocolError,
+    > {
         let mut current_url = Url::parse(&input.url)?;
         ensure_http_scheme(&current_url)?;
         let mut current_method = Method::from_bytes(input.method.as_bytes())
@@ -806,23 +929,42 @@ impl HttpEngine {
         let mut merged_tls: Vec<HostTlsConfig> = options.tls_configs.clone();
         merged_tls.extend(self.tls_configs.iter().cloned());
 
+        let follow_redirects = options.follow_redirects.unwrap_or(true);
+        let max_redirects = options
+            .max_redirects
+            .unwrap_or(input.max_redirects)
+            .min(MAX_ALLOWED_REDIRECTS);
+
         let mut redirects_followed = 0usize;
+        let mut redirect_hops: Vec<RedirectHop> = Vec::new();
+        let mut last_sent_headers: Vec<(String, String)>;
 
         let response = loop {
             let hop_client = self.client_for_hop(&current_url, &merged_tls, active_proxy)?;
             let hop_headers = prepare_hop_headers(&current_headers, current_body.as_ref());
+            last_sent_headers = redact_headers_for_trace(&hop_headers, current_body.as_ref());
+
             let mut req_builder = hop_client
                 .request(current_method.clone(), current_url.clone())
                 .headers(hop_headers.clone());
+            if let Some(t) = per_hop_timeout {
+                req_builder = req_builder.timeout(t);
+            }
 
             req_builder = apply_resolved_body(req_builder, &hop_headers, current_body.as_ref())?;
 
-            let resp = req_builder.send().await?;
+            let resp = req_builder.send().await.map_err(|err| {
+                if err.is_timeout() {
+                    ProtocolError::Timeout(err.to_string())
+                } else {
+                    ProtocolError::Transport(err)
+                }
+            })?;
             let status = resp.status();
 
-            if is_redirect_status(status.as_u16()) {
-                if redirects_followed >= input.max_redirects {
-                    return Err(ProtocolError::TooManyRedirects(input.max_redirects));
+            if follow_redirects && is_redirect_status(status.as_u16()) {
+                if redirects_followed >= max_redirects {
+                    return Err(ProtocolError::TooManyRedirects(max_redirects));
                 }
 
                 let location_val = resp
@@ -835,9 +977,18 @@ impl HttpEngine {
                 let next_url = current_url.join(location_str)?;
                 ensure_http_scheme(&next_url)?;
 
-                if !same_origin(&current_url, &next_url) {
-                    strip_sensitive_redirect_headers(&mut current_headers);
-                }
+                let stripped_headers = if same_origin(&current_url, &next_url) {
+                    Vec::new()
+                } else {
+                    strip_sensitive_redirect_headers_tracked(&mut current_headers)
+                };
+
+                redirect_hops.push(RedirectHop {
+                    from_url: current_url.to_string(),
+                    to_url: next_url.to_string(),
+                    status: status.as_u16(),
+                    stripped_headers,
+                });
 
                 // RFC 9110: 301/302/303 change non-GET/HEAD to GET and drop body.
                 if matches!(status.as_u16(), 301..=303)
@@ -858,7 +1009,12 @@ impl HttpEngine {
             break resp;
         };
 
-        Ok((response, redirects_followed))
+        Ok((
+            response,
+            redirects_followed,
+            last_sent_headers,
+            redirect_hops,
+        ))
     }
 
     fn client_for_hop(
@@ -1155,12 +1311,99 @@ pub fn same_origin(a: &Url, b: &Url) -> bool {
 /// Strips authentication, cookie, and origin-specific headers (including `Content-Length`)
 /// on cross-origin redirects per Guardrail §2.
 pub fn strip_sensitive_redirect_headers(headers: &mut HeaderMap) {
-    headers.remove(reqwest::header::AUTHORIZATION);
-    headers.remove(reqwest::header::PROXY_AUTHORIZATION);
-    headers.remove(reqwest::header::COOKIE);
-    headers.remove(reqwest::header::HOST);
-    headers.remove(reqwest::header::CONTENT_LENGTH);
-    headers.remove(HeaderName::from_static("x-api-key"));
+    let _ = strip_sensitive_redirect_headers_tracked(headers);
+}
+
+fn strip_sensitive_redirect_headers_tracked(headers: &mut HeaderMap) -> Vec<String> {
+    let mut stripped = Vec::new();
+    let targets = [
+        reqwest::header::AUTHORIZATION,
+        reqwest::header::PROXY_AUTHORIZATION,
+        reqwest::header::COOKIE,
+        reqwest::header::HOST,
+        reqwest::header::CONTENT_LENGTH,
+        HeaderName::from_static("x-api-key"),
+    ];
+    for name in targets {
+        if headers.remove(&name).is_some() {
+            stripped.push(name.as_str().to_owned());
+        }
+    }
+    stripped
+}
+
+fn is_sensitive_trace_header(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "authorization"
+            | "proxy-authorization"
+            | "cookie"
+            | "x-api-key"
+            | "api-key"
+            | "x-auth-token"
+            | "x-access-token"
+    ) || lower.contains("secret")
+        || lower.contains("token")
+}
+
+fn redact_trace_header_value(name: &str, raw_value: &str) -> String {
+    if !is_sensitive_trace_header(name) || raw_value.trim().is_empty() {
+        return raw_value.to_owned();
+    }
+    if (name.eq_ignore_ascii_case("authorization")
+        || name.eq_ignore_ascii_case("proxy-authorization"))
+        && let Some((scheme, _)) = raw_value.trim().split_once(' ')
+    {
+        return format!("{scheme} ••••");
+    }
+    "••••".to_owned()
+}
+
+fn redact_headers_for_trace(
+    headers: &HeaderMap,
+    body: Option<&ResolvedBody>,
+) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = headers
+        .iter()
+        .map(|(k, v)| {
+            let key = k.as_str().to_owned();
+            let raw = String::from_utf8_lossy(v.as_bytes());
+            let val = redact_trace_header_value(&key, &raw);
+            (key, val)
+        })
+        .collect();
+    let has_ct = headers.contains_key(reqwest::header::CONTENT_TYPE);
+    if !has_ct {
+        match body {
+            Some(ResolvedBody::Typed(HttpBody::Text { content_type, .. })) => {
+                out.push((
+                    "content-type".to_owned(),
+                    content_type
+                        .as_deref()
+                        .unwrap_or("text/plain; charset=utf-8")
+                        .to_owned(),
+                ));
+            }
+            Some(ResolvedBody::Typed(HttpBody::Json { .. })) => {
+                out.push(("content-type".to_owned(), "application/json".to_owned()));
+            }
+            Some(ResolvedBody::Typed(HttpBody::Binary { content_type, .. })) => {
+                out.push((
+                    "content-type".to_owned(),
+                    content_type
+                        .as_deref()
+                        .unwrap_or("application/octet-stream")
+                        .to_owned(),
+                ));
+            }
+            Some(ResolvedBody::Typed(HttpBody::Multipart { .. })) => {
+                out.push(("content-type".to_owned(), "multipart/form-data".to_owned()));
+            }
+            _ => {}
+        }
+    }
+    out
 }
 
 /// Rejects any URL whose scheme is not `http` or `https`.
@@ -1544,6 +1787,13 @@ mod tests {
                 },
             ],
             body: Some("hello".to_owned()),
+            body_mode: None,
+            query_params: Vec::new(),
+            form_fields: Vec::new(),
+            multipart_fields: Vec::new(),
+            binary_file_path: None,
+            binary_file_name: None,
+            binary_content_type: None,
         };
         let converted = HttpRequestInput::from_http_spec(&spec);
         assert_eq!(converted.headers, vec![("X-On".to_owned(), "1".to_owned())]);
@@ -1948,6 +2198,8 @@ mod tests {
             status: 200,
             final_url: "http://example.test/".to_owned(),
             headers: Vec::new(),
+            sent_headers: Vec::new(),
+            redirect_hops: Vec::new(),
             total_bytes: u64::try_from(bytes.len()).unwrap(),
             total_lines: line_offsets.len(),
             sha256_hex: String::new(),
@@ -2003,6 +2255,8 @@ mod tests {
             status: 200,
             final_url: "http://example.test/".to_owned(),
             headers: Vec::new(),
+            sent_headers: Vec::new(),
+            redirect_hops: Vec::new(),
             total_bytes: u64::try_from(huge_len).unwrap(),
             total_lines: 1,
             sha256_hex: String::new(),
@@ -2128,6 +2382,8 @@ mod tests {
             status: 200,
             final_url: "http://example.test/".to_owned(),
             headers: Vec::new(),
+            sent_headers: Vec::new(),
+            redirect_hops: Vec::new(),
             total_bytes: 3,
             total_lines: 1,
             sha256_hex: String::new(),
@@ -2560,5 +2816,181 @@ mod tests {
             .unwrap_err();
         server.await.unwrap();
         assert!(matches!(err, ProtocolError::TooManyRedirects(2)));
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn per_request_options_wire_trace_timing_math_and_raw_byte_slice() {
+        // 1) Waterfall timing invariant: total_ms >= dns + tcp + ttfb + download.
+        let raw_timing = TimingBreakdown {
+            ttfb_ms: 0.6,
+            download_ms: 0.4,
+            total_ms: 1.0,
+            redirects_followed: 0,
+        };
+        let probe = NetworkTimingProbe {
+            dns_lookup_ms: 4.1,
+            tcp_connect_ms: 0.5,
+            resolved_addr: Some("127.0.0.1:80".to_owned()),
+        };
+        let detailed_timing = raw_timing.with_connection_timing(Some(&probe));
+        assert!(
+            detailed_timing.total_ms >= 4.1 + 0.5 + 0.6 + 0.4 - f64::EPSILON,
+            "total_ms ({}) must be >= component sum",
+            detailed_timing.total_ms
+        );
+
+        // 2) Exact binary byte slice without UTF-8 lossy corruption (inline + spilled).
+        let png_bytes: Vec<u8> = vec![0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0xFF, 0xFE];
+        let inline = inline_result(&png_bytes);
+        assert_eq!(
+            inline.read_byte_range(0, 4).unwrap(),
+            vec![0x89, 0x50, 0x4E, 0x47]
+        );
+        assert_eq!(inline.read_byte_range(8, 10).unwrap(), vec![0xFF, 0xFE]);
+        assert_eq!(inline.read_byte_range(100, 10).unwrap(), Vec::<u8>::new());
+
+        let spill_dir = tempfile::tempdir().unwrap();
+        let spill_file = spill_dir.path().join("png.bin");
+        fs::write(&spill_file, &png_bytes).unwrap();
+        let spilled = HttpExecutionResult {
+            status: 200,
+            final_url: "http://example.test/img.png".to_owned(),
+            headers: Vec::new(),
+            sent_headers: Vec::new(),
+            redirect_hops: Vec::new(),
+            total_bytes: u64::try_from(png_bytes.len()).unwrap(),
+            total_lines: 1,
+            sha256_hex: String::new(),
+            timing: raw_timing,
+            payload: PayloadStorage::SpilledFile {
+                path: spill_file,
+                line_offsets: vec![0],
+            },
+        };
+        assert_eq!(
+            spilled.read_byte_range(0, 4).unwrap(),
+            vec![0x89, 0x50, 0x4E, 0x47]
+        );
+
+        // 3) follow_redirects=false returns 302 directly; cross-origin hop records stripped_headers & redacted sent_headers.
+        let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = target_listener.local_addr().unwrap();
+        let target_srv = tokio::spawn(async move {
+            let (mut socket, _) = target_listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 2048];
+            let _ = socket.read(&mut buf).await.unwrap();
+            let resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+            socket.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        let redir_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let redir_addr = redir_listener.local_addr().unwrap();
+        let redir_srv = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut socket, _) = redir_listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 2048];
+                let _ = socket.read(&mut buf).await.unwrap();
+                let resp = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: http://{target_addr}/done\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                socket.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let engine = HttpEngine::new(spill_dir.path().to_path_buf()).unwrap();
+        let input = HttpRequestInput {
+            method: "GET".to_owned(),
+            url: format!("http://{redir_addr}/go"),
+            headers: vec![
+                (
+                    "Authorization".to_owned(),
+                    "Bearer top_secret_tok".to_owned(),
+                ),
+                ("Cookie".to_owned(), "sid=abc".to_owned()),
+                ("X-Api-Key".to_owned(), "k_live_999".to_owned()),
+                ("X-Trace".to_owned(), "keep-me".to_owned()),
+            ],
+            body: None,
+            max_redirects: 5,
+        };
+
+        // 3a) follow_redirects = false
+        let no_follow = engine
+            .execute_with_options(
+                &input,
+                &HttpExecutionOptions {
+                    follow_redirects: Some(false),
+                    ..HttpExecutionOptions::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(no_follow.status, 302);
+        assert_eq!(no_follow.redirect_hops, Vec::<RedirectHop>::new());
+        let auth_trace = no_follow
+            .sent_headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("authorization"))
+            .map(|(_, v)| v.as_str());
+        assert_eq!(auth_trace, Some("Bearer ••••"));
+        assert!(
+            no_follow
+                .sent_headers
+                .iter()
+                .all(|(_, v)| !v.contains("top_secret_tok") && !v.contains("k_live_999"))
+        );
+
+        // 3b) follow_redirects = true across origins -> records stripped headers
+        let followed = engine
+            .execute_with_options(&input, &HttpExecutionOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(followed.status, 200);
+        assert_eq!(followed.redirect_hops.len(), 1);
+        assert_eq!(followed.redirect_hops[0].status, 302);
+        assert!(
+            followed.redirect_hops[0]
+                .stripped_headers
+                .contains(&"authorization".to_owned())
+        );
+        assert!(
+            followed.redirect_hops[0]
+                .stripped_headers
+                .contains(&"cookie".to_owned())
+        );
+        assert!(
+            followed.redirect_hops[0]
+                .stripped_headers
+                .contains(&"x-api-key".to_owned())
+        );
+
+        redir_srv.await.unwrap();
+        target_srv.await.unwrap();
+
+        // 4) Per-request timeout_ms fires cleanly.
+        let slow_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let slow_addr = slow_listener.local_addr().unwrap();
+        let _slow_srv = tokio::spawn(async move {
+            let (_socket, _) = slow_listener.accept().await.unwrap();
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        });
+        let timeout_err = engine
+            .execute_with_options(
+                &HttpRequestInput {
+                    method: "GET".to_owned(),
+                    url: format!("http://{slow_addr}/slow"),
+                    headers: Vec::new(),
+                    body: None,
+                    max_redirects: 0,
+                },
+                &HttpExecutionOptions {
+                    timeout_ms: Some(80),
+                    ..HttpExecutionOptions::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(timeout_err, ProtocolError::Timeout(_)));
     }
 }
