@@ -15,8 +15,10 @@ import {
   lintOpenApiSpec,
   listEnvironments,
   listVaultSecrets,
+  listWorkspaces,
   listWorkspaceTree,
   openRadomeWorkspace,
+  removeWorkspaceEntry,
   previewAiScrub,
   previewMigration,
   revealVaultSecret,
@@ -63,12 +65,15 @@ import type {
   VaultStatusDto,
   WorkspaceAiPolicy,
   WorkspaceConfigDto,
+  WorkspaceEntryDto,
 } from "../lib/types";
 
 interface WorkspaceState {
   workspace: WorkspaceConfigDto;
   workspaceReady: boolean;
   startupStatus: string;
+  workspaces: WorkspaceEntryDto[];
+  workspaceListError: string | null;
   theme: ThemeMode;
   locale: Locale;
   tree: CollectionNode[];
@@ -137,6 +142,9 @@ interface WorkspaceState {
   setLocale: (locale: Locale) => void;
   initWorkspace: (path: string, name: string) => Promise<void>;
   openWorkspace: (path: string) => Promise<void>;
+  refreshWorkspaces: () => Promise<void>;
+  switchWorkspace: (path: string) => Promise<void>;
+  removeWorkspace: (path: string) => Promise<void>;
   setSidebarFilter: (filter: string) => void;
   setActiveEnv: (env: EnvironmentLayerName) => void;
   isActiveEnvProduction: () => boolean;
@@ -368,6 +376,8 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   },
   workspaceReady: false,
   startupStatus: "",
+  workspaces: [],
+  workspaceListError: null,
   theme: initialTheme(),
   locale: detectInitialLocale(),
   tree: [],
@@ -477,18 +487,31 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   loadInitialWorkspace: async () => {
     set({ startupStatus: "" });
     try {
-      const [treeRes, secretsRes, vaultStatusRes, policyRes, envsRes] = await Promise.allSettled([
-        typeof listWorkspaceTree === "function" ? listWorkspaceTree() : Promise.resolve([]),
-        typeof listVaultSecrets === "function" ? listVaultSecrets() : Promise.resolve([]),
-        typeof getVaultStatus === "function" ? getVaultStatus() : Promise.resolve(null),
-        typeof getTeamPolicy === "function" ? getTeamPolicy() : Promise.resolve(null),
-        typeof listEnvironments === "function" ? listEnvironments() : Promise.resolve([]),
-      ]);
+      const [treeRes, secretsRes, vaultStatusRes, policyRes, envsRes, workspacesRes] =
+        await Promise.allSettled([
+          typeof listWorkspaceTree === "function" ? listWorkspaceTree() : Promise.resolve([]),
+          typeof listVaultSecrets === "function" ? listVaultSecrets() : Promise.resolve([]),
+          typeof getVaultStatus === "function" ? getVaultStatus() : Promise.resolve(null),
+          typeof getTeamPolicy === "function" ? getTeamPolicy() : Promise.resolve(null),
+          typeof listEnvironments === "function" ? listEnvironments() : Promise.resolve([]),
+          typeof listWorkspaces === "function" ? listWorkspaces() : Promise.resolve(null),
+        ]);
 
       const patch: Partial<WorkspaceState> = {
         workspaceReady: true,
         startupStatus: "Workspace ready",
       };
+      if (workspacesRes.status === "fulfilled" && workspacesRes.value) {
+        patch.workspaces = workspacesRes.value.workspaces;
+        patch.workspaceListError = null;
+        if (workspacesRes.value.current) {
+          const current = workspacesRes.value.current;
+          patch.workspace = {
+            ...current,
+            path: current.path ?? workspacesRes.value.activePath ?? get().workspace.path,
+          };
+        }
+      }
       if (treeRes.status === "fulfilled") {
         patch.tree = treeRes.value;
       }
@@ -525,18 +548,57 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
 
   initWorkspace: async (path, name) => {
     const cfg = await initRadomeWorkspace(path, name);
-    set({ workspace: { ...cfg, path } });
+    set({ workspace: { ...cfg, path: cfg.path ?? path } });
+    await Promise.allSettled([
+      (async () => {
+        const tree = await listWorkspaceTree();
+        set({ tree });
+      })(),
+      get().refreshEnvironments(),
+      get().refreshVaultStatus(),
+      get().refreshTeamPolicy(),
+      get().refreshWorkspaces(),
+    ]);
   },
 
   openWorkspace: async (path) => {
     const cfg = await openRadomeWorkspace(path);
     const tree = await listWorkspaceTree();
-    set({ workspace: { ...cfg, path }, tree });
+    set({ workspace: { ...cfg, path: cfg.path ?? path }, tree });
     await Promise.allSettled([
       get().refreshEnvironments(),
       get().refreshVaultStatus(),
       get().refreshTeamPolicy(),
+      get().refreshWorkspaces(),
     ]);
+  },
+
+  refreshWorkspaces: async () => {
+    try {
+      const list = await listWorkspaces();
+      set({ workspaces: list.workspaces, workspaceListError: null });
+    } catch (err) {
+      set({ workspaceListError: err instanceof Error ? err.message : String(err) });
+    }
+  },
+
+  switchWorkspace: async (path) => {
+    try {
+      await get().openWorkspace(path);
+    } catch (err) {
+      set({ workspaceListError: err instanceof Error ? err.message : String(err) });
+      throw err;
+    }
+  },
+
+  removeWorkspace: async (path) => {
+    try {
+      const list = await removeWorkspaceEntry(path);
+      set({ workspaces: list.workspaces, workspaceListError: null });
+    } catch (err) {
+      set({ workspaceListError: err instanceof Error ? err.message : String(err) });
+      throw err;
+    }
   },
 
   setSidebarFilter: (sidebarFilter) => set({ sidebarFilter }),

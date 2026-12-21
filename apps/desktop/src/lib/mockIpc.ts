@@ -45,6 +45,8 @@ import type {
   VaultSecretEntry,
   VaultStatusDto,
   WorkspaceConfigDto,
+  WorkspaceEntryDto,
+  WorkspaceListDto,
   WsMessageItem,
 } from "./types";
 
@@ -59,6 +61,8 @@ export interface IpcBackend {
   fetchLines(executionId: string, startLine: number, count: number): Promise<string>;
   initWorkspace(path: string, name: string): Promise<WorkspaceConfigDto>;
   openWorkspace(path: string): Promise<WorkspaceConfigDto>;
+  listWorkspaces(): Promise<WorkspaceListDto>;
+  removeWorkspaceEntry(path: string): Promise<WorkspaceListDto>;
   listWorkspaceTree(): Promise<CollectionNode[]>;
   listVaultSecrets(): Promise<VaultSecretEntry[]>;
   setVaultSecret(name: string, value: string): Promise<VaultSecretEntry>;
@@ -324,21 +328,71 @@ export function createMockIpc(): IpcBackend {
     return slice.length === 0 ? "" : `${slice.join("\n")}\n`;
   };
 
-  const initWorkspace = async (path: string, name: string): Promise<WorkspaceConfigDto> => ({
+  const workspaceEntries = new Map<string, WorkspaceEntryDto>([
+    ["./workspace", { path: "./workspace", name: "radome-workspace", available: true }],
+  ]);
+  let activeWorkspacePath: string | null = "./workspace";
+  let activeWorkspaceConfig: WorkspaceConfigDto | null = {
     schema_version: 1,
-    id: `ws_${mockDigestHex(`${path}:${name}`).slice(0, 12)}`,
-    name: name.trim() || "Radome Workspace",
-    ai_policy: "disabled",
-    path,
+    id: "ws_local_default",
+    name: "radome-workspace",
+    ai_policy: "local_only",
+    path: "./workspace",
+  };
+
+  const upsertWorkspaceEntry = (entry: WorkspaceEntryDto): void => {
+    // Keep the registry most-recent-first: move an existing entry to the front.
+    workspaceEntries.delete(entry.path);
+    workspaceEntries.set(entry.path, entry);
+  };
+
+  const initWorkspace = async (path: string, name: string): Promise<WorkspaceConfigDto> => {
+    const cleanName = name.trim() || "Radome Workspace";
+    const cfg: WorkspaceConfigDto = {
+      schema_version: 1,
+      id: `ws_${mockDigestHex(`${path}:${name}`).slice(0, 12)}`,
+      name: cleanName,
+      ai_policy: "disabled",
+      path,
+    };
+    upsertWorkspaceEntry({ path, name: cleanName, available: true });
+    activeWorkspacePath = path;
+    activeWorkspaceConfig = cfg;
+    return cfg;
+  };
+
+  const openWorkspace = async (path: string): Promise<WorkspaceConfigDto> => {
+    const existing = workspaceEntries.get(path);
+    const name =
+      existing?.name ?? path.split(/[\\/]/).filter(Boolean).pop() ?? "Radome Workspace";
+    const cfg: WorkspaceConfigDto = {
+      schema_version: 1,
+      id: `ws_${mockDigestHex(path).slice(0, 12)}`,
+      name,
+      ai_policy: "local_only",
+      path,
+    };
+    upsertWorkspaceEntry({ path, name, available: true });
+    activeWorkspacePath = path;
+    activeWorkspaceConfig = cfg;
+    return cfg;
+  };
+
+  const listWorkspaces = async (): Promise<WorkspaceListDto> => ({
+    activePath: activeWorkspacePath,
+    current: activeWorkspaceConfig ? { ...activeWorkspaceConfig } : null,
+    workspaces: Array.from(workspaceEntries.values())
+      .reverse()
+      .map((entry) => ({ ...entry })),
   });
 
-  const openWorkspace = async (path: string): Promise<WorkspaceConfigDto> => ({
-    schema_version: 1,
-    id: `ws_${mockDigestHex(path).slice(0, 12)}`,
-    name: path.split(/[\\/]/).filter(Boolean).pop() ?? "Radome Workspace",
-    ai_policy: "local_only",
-    path,
-  });
+  const removeWorkspaceEntry = async (path: string): Promise<WorkspaceListDto> => {
+    if (path === activeWorkspacePath) {
+      throw new Error("cannot remove the active workspace from the list");
+    }
+    workspaceEntries.delete(path);
+    return listWorkspaces();
+  };
 
   const listWorkspaceTree = async (): Promise<CollectionNode[]> => [
     {
@@ -1386,6 +1440,8 @@ export function createMockIpc(): IpcBackend {
     fetchLines,
     initWorkspace,
     openWorkspace,
+    listWorkspaces,
+    removeWorkspaceEntry,
     listWorkspaceTree: listWorkspaceTreeWithCustom,
     listVaultSecrets,
     setVaultSecret,

@@ -3,7 +3,7 @@
 Fast, local-first, security-hardened cross-platform API client (Windows / macOS / Linux) built with **Rust + Tauri v2 + React + CodeMirror 6**, with privacy-preserving **BYOK AI** support.
 
 - **App Identifier**: `dev.radome.app` / **CLI**: `radome`
-- **Status**: Milestones 1–6 implemented across all 12 Rust workspace crates (including shared `radome-app-core`, headless browser bridge `radome-server`, and multi-protocol `radome-sandbox`), the Tauri v2 desktop backend (28 IPC commands), the React/TypeScript/CodeMirror 6 desktop UI, Docker Compose hands-on stack, and 3-OS CI + supply-chain checks.
+- **Status**: Milestones 1–6 implemented across all 12 Rust workspace crates (including shared `radome-app-core`, headless browser bridge `radome-server`, and multi-protocol `radome-sandbox`), the Tauri v2 desktop backend (53 IPC commands, including multi-workspace switcher/recent registry), the React/TypeScript/CodeMirror 6 desktop UI (en/ja i18n, migration wizard, Collection Runner, dark/light theme, multi-workspace sidebar), Docker Compose hands-on stack, and 3-OS CI + supply-chain checks.
 
 ## Documentation
 
@@ -12,7 +12,7 @@ Fast, local-first, security-hardened cross-platform API client (Windows / macOS 
 - Technical Architecture & Design: `docs/ARCHITECTURE.md`
 - Project Guardrails: `.agent/rules/guardrails.md`
 - Initial Specification Prompt: `docs/ANTIGRAVITY_PROMPT.md`
-- Documentation & Compliance: [LEGAL.md](LEGAL.md), [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md), [PRIVACY.md](PRIVACY.md), [SECURITY.md](SECURITY.md), [docs/LEGAL_COMPLIANCE.md](docs/LEGAL_COMPLIANCE.md), [docs/COMMERCIAL_READINESS.md](docs/COMMERCIAL_READINESS.md), [docs/DEPENDENCY_POLICY.md](docs/DEPENDENCY_POLICY.md), [docs/TEAM_SHARING.md](docs/TEAM_SHARING.md), [docs/PARITY_AUDIT.md](docs/PARITY_AUDIT.md)
+- Documentation & Compliance: [LEGAL.md](LEGAL.md), [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md), [PRIVACY.md](PRIVACY.md), [SECURITY.md](SECURITY.md), [docs/LEGAL_COMPLIANCE.md](docs/LEGAL_COMPLIANCE.md), [docs/COMMERCIAL_READINESS.md](docs/COMMERCIAL_READINESS.md), [docs/DEPENDENCY_POLICY.md](docs/DEPENDENCY_POLICY.md), [docs/TEAM_SHARING.md](docs/TEAM_SHARING.md), [docs/WORKSPACES.md](docs/WORKSPACES.md), [docs/PARITY_AUDIT.md](docs/PARITY_AUDIT.md)
 
 ## Repository Layout
 
@@ -36,7 +36,7 @@ radome/
 ├── docker-compose.yml          # One-command stack: Radome UI (`1420`) + OpenAPI Mock (`4010`) + Multi-protocol Sandbox (`4020-4022`)
 ├── apps/desktop/               # Tauri v2 + Vite + React 19 + TypeScript + CodeMirror 6 + Tailwind v4
 │   ├── src/                    # Full M1–M6 IDE shell, pooled CM6, bounded-LRU virtualized viewer, multi-protocol consoles, Tools & BYOK AI scrubber preview drawers
-│   └── src-tauri/              # radome-desktop crate (28 IPC commands, radome-payload:// line-range & ?raw=1 protocol, vault-wired SecretScrubber)
+│   └── src-tauri/              # radome-desktop crate (53 IPC commands, radome-payload:// line-range & ?raw=1 protocol, vault-wired SecretScrubber)
 ├── docs/                       # PRD, REQUIREMENTS, ARCHITECTURE, ANTIGRAVITY_PROMPT
 ├── .agent/rules/guardrails.md  # Security/performance invariants
 ├── .github/workflows/ci.yml    # 3-OS CI (5 SHA-pinned jobs)

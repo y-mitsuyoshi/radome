@@ -8,6 +8,7 @@ pub mod media;
 pub mod migration;
 pub mod vault_team;
 pub mod workspace_ops;
+pub mod workspace_registry;
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::Read as _;
@@ -28,6 +29,9 @@ pub use vault_team::{TeamBundleExportDto, TeamBundleImportResult, TeamPolicyDto,
 pub use workspace_ops::{
     CollectionRunCaseDto, CollectionRunReportDto, CookieEntryDto, EnvironmentFileDto,
     ResolvedPreviewDto, SaveWorkspaceRequestSpecDto,
+};
+pub use workspace_registry::{
+    WorkspaceEntryDto, WorkspaceListDto, default_workspace_registry_path,
 };
 
 use radome_ai::{
@@ -117,6 +121,7 @@ pub struct AppCoreState {
     executions: RwLock<ExecutionStore>,
     pub(crate) workspace_root: RwLock<Option<PathBuf>>,
     pub(crate) workspace_ai_policy: RwLock<WorkspaceAiPolicy>,
+    pub(crate) workspace_registry_path: RwLock<Option<PathBuf>>,
     pub(crate) vault_secrets: RwLock<BTreeMap<String, StoredVaultSecret>>,
     pub(crate) unlocked_vault: RwLock<Option<vault_team::UnlockedVaultSlot>>,
     pub(crate) cookie_jar: RwLock<CookieJar>,
@@ -159,6 +164,7 @@ impl AppCoreState {
             executions: RwLock::new(ExecutionStore::new()),
             workspace_root: RwLock::new(None),
             workspace_ai_policy: RwLock::new(WorkspaceAiPolicy::Disabled),
+            workspace_registry_path: RwLock::new(None),
             vault_secrets: RwLock::new(BTreeMap::new()),
             unlocked_vault: RwLock::new(None),
             cookie_jar: RwLock::new(CookieJar::default()),
@@ -731,24 +737,23 @@ impl AppCoreState {
         Ok((bytes, content_type))
     }
 
-    fn set_workspace_state(
-        &self,
-        root: PathBuf,
-        ai_policy: WorkspaceAiPolicy,
-    ) -> Result<(), String> {
-        let mut policy_guard = self
-            .workspace_ai_policy
-            .write()
-            .map_err(|_| "failed to acquire workspace AI policy lock".to_owned())?;
-        let mut root_guard = self
-            .workspace_root
-            .write()
-            .map_err(|_| "failed to acquire workspace lock".to_owned())?;
-        if let Ok(mut vault_guard) = self.unlocked_vault.write() {
-            *vault_guard = None;
+    fn set_workspace_state(&self, root: &Path, ai_policy: WorkspaceAiPolicy) -> Result<(), String> {
+        {
+            let mut policy_guard = self
+                .workspace_ai_policy
+                .write()
+                .map_err(|_| "failed to acquire workspace AI policy lock".to_owned())?;
+            let mut root_guard = self
+                .workspace_root
+                .write()
+                .map_err(|_| "failed to acquire workspace lock".to_owned())?;
+            if let Ok(mut vault_guard) = self.unlocked_vault.write() {
+                *vault_guard = None;
+            }
+            *root_guard = Some(root.to_path_buf());
+            *policy_guard = ai_policy;
         }
-        *root_guard = Some(root);
-        *policy_guard = ai_policy;
+        self.record_workspace_opened(root);
         Ok(())
     }
 
@@ -763,7 +768,7 @@ impl AppCoreState {
     pub fn init_workspace(&self, path: String, name: &str) -> Result<String, String> {
         let root = PathBuf::from(&path);
         let cfg = init_workspace_dir(&root, name).map_err(|err| err.to_string())?;
-        self.set_workspace_state(root, cfg.ai_policy)?;
+        self.set_workspace_state(&root, cfg.ai_policy)?;
         let dto = WorkspaceConfigDto {
             schema_version: cfg.schema_version,
             id: cfg.id,
@@ -778,7 +783,7 @@ impl AppCoreState {
         let root = PathBuf::from(&path);
         let ws_file = root.join(WORKSPACE_META_DIR).join("workspace.yaml");
         let cfg: WorkspaceConfig = read_yaml(&ws_file).map_err(|err| err.to_string())?;
-        self.set_workspace_state(root, cfg.ai_policy)?;
+        self.set_workspace_state(&root, cfg.ai_policy)?;
         Ok(WorkspaceConfigDto {
             schema_version: cfg.schema_version,
             id: cfg.id,
@@ -808,7 +813,7 @@ impl AppCoreState {
             self.open_workspace(path_str)
         } else {
             let cfg = init_workspace_dir(root, default_name).map_err(|err| err.to_string())?;
-            self.set_workspace_state(root.to_path_buf(), cfg.ai_policy)?;
+            self.set_workspace_state(root, cfg.ai_policy)?;
             Ok(WorkspaceConfigDto {
                 schema_version: cfg.schema_version,
                 id: cfg.id,

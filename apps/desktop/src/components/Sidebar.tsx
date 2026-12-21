@@ -1,5 +1,6 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useI18n } from "../lib/useI18n";
+import { pickWorkspaceDirectory } from "../lib/tauri";
 import { useRadomeStore } from "../store/useRadomeStore";
 import { useWorkspaceStore } from "../store/useWorkspaceStore";
 import type { CollectionNode, CollectionRequestItem, ProtocolKind } from "../lib/types";
@@ -48,6 +49,7 @@ function filterTree(nodes: readonly CollectionNode[], query: string): Collection
 export function Sidebar() {
   const {
     workspace,
+    workspaces,
     tree,
     sidebarFilter,
     setSidebarFilter,
@@ -55,6 +57,9 @@ export function Sidebar() {
     setRunnerFolderPath,
     initWorkspace,
     openWorkspace,
+    switchWorkspace,
+    removeWorkspace,
+    refreshWorkspaces,
     addCollectionRequest,
     createFolderInWorkspace,
     deleteRequestFromWorkspace,
@@ -75,6 +80,8 @@ export function Sidebar() {
   const [wsPathInput, setWsPathInput] = useState(workspace.path ?? "./radome-workspace");
   const [wsNameInput, setWsNameInput] = useState(workspace.name);
   const [wsStatusMsg, setWsStatusMsg] = useState<string | null>(null);
+  const [wsSwitcherOpen, setWsSwitcherOpen] = useState(false);
+  const [wsBusy, setWsBusy] = useState(false);
   const [section, setSection] = useState<"collections" | "history">("collections");
   const [creatingFolder, setCreatingFolder] = useState(false);
   const [newFolderName, setNewFolderName] = useState("");
@@ -82,6 +89,10 @@ export function Sidebar() {
   const [renameDraft, setRenameDraft] = useState("");
 
   const filteredTree = filterTree(tree, sidebarFilter);
+
+  useEffect(() => {
+    void refreshWorkspaces();
+  }, [refreshWorkspaces]);
 
   const toggleFolder = (id: string) => {
     setCollapsedFolders((prev) => {
@@ -144,8 +155,53 @@ export function Sidebar() {
         await openWorkspace(wsPathInput);
       }
       setWsModalMode("closed");
+      setWsSwitcherOpen(false);
+      setWsStatusMsg(null);
     } catch (err) {
       setWsStatusMsg(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleToggleWsSwitcher = () => {
+    const next = !wsSwitcherOpen;
+    setWsSwitcherOpen(next);
+    if (next) {
+      setWsModalMode("closed");
+      setWsStatusMsg(null);
+      void refreshWorkspaces();
+    }
+  };
+
+  const handleSwitchWorkspace = async (path: string) => {
+    if (path === workspace.path) return;
+    setWsBusy(true);
+    setWsStatusMsg(null);
+    try {
+      await switchWorkspace(path);
+      setWsSwitcherOpen(false);
+    } catch (err) {
+      setWsStatusMsg(err instanceof Error ? err.message : String(err));
+    } finally {
+      setWsBusy(false);
+    }
+  };
+
+  const handleRemoveWorkspace = async (path: string) => {
+    setWsBusy(true);
+    setWsStatusMsg(null);
+    try {
+      await removeWorkspace(path);
+    } catch (err) {
+      setWsStatusMsg(err instanceof Error ? err.message : String(err));
+    } finally {
+      setWsBusy(false);
+    }
+  };
+
+  const handleBrowseWorkspace = async () => {
+    const picked = await pickWorkspaceDirectory();
+    if (picked) {
+      setWsPathInput(picked);
     }
   };
 
@@ -285,43 +341,159 @@ export function Sidebar() {
       className="radome-surface-panel flex h-full w-64 shrink-0 flex-col border-r border-[#1F2B42] bg-[#0F1626]"
     >
       <div className="border-b border-[#1F2B42] p-2.5">
-        <div className="flex items-center justify-between gap-1">
-          <div className="min-w-0 truncate text-xs font-semibold text-slate-100">
-            {workspace.name}
-          </div>
-          <div className="flex shrink-0 items-center gap-1">
-            <button
-              type="button"
-              onClick={() => setWsModalMode(wsModalMode === "open" ? "closed" : "open")}
-              className="whitespace-nowrap rounded border border-[#1F2B42] px-1.5 py-0.5 text-[10px] text-slate-300 hover:bg-[#141E33]"
-              title={t("sidebar.openTitle")}
+        <div className="flex items-start justify-between gap-1">
+          <div className="min-w-0 flex-1">
+            <div
+              className="truncate text-xs font-semibold text-slate-100"
+              title={workspace.path}
             >
-              {t("sidebar.openBtn")}
-            </button>
-            <button
-              type="button"
-              onClick={() => setWsModalMode(wsModalMode === "init" ? "closed" : "init")}
-              className="whitespace-nowrap rounded border border-[#1F2B42] px-1.5 py-0.5 text-[10px] text-slate-300 hover:bg-[#141E33]"
-              title={t("sidebar.initTitle")}
+              {workspace.name}
+            </div>
+            <div
+              className="truncate font-mono text-[10px] text-slate-500"
+              title={workspace.path}
             >
-              {t("sidebar.initBtn")}
-            </button>
+              {workspace.path}
+            </div>
           </div>
+          <button
+            type="button"
+            data-testid="workspace-switcher-toggle"
+            aria-expanded={wsSwitcherOpen}
+            aria-controls="workspace-switcher-panel"
+            onClick={handleToggleWsSwitcher}
+            title={t("sidebar.workspacesTitle")}
+            className="shrink-0 whitespace-nowrap rounded border border-[#1F2B42] px-1.5 py-0.5 text-[10px] text-slate-300 hover:bg-[#141E33]"
+          >
+            {t("sidebar.workspaces")} ▾
+          </button>
         </div>
+
+        {wsSwitcherOpen && (
+          <div
+            id="workspace-switcher-panel"
+            data-testid="workspace-switcher-panel"
+            aria-busy={wsBusy}
+            aria-label={t("sidebar.workspacesTitle")}
+            className="mt-2 space-y-1 rounded border border-[#1F2B42] bg-[#141E33] p-1.5 text-xs"
+          >
+            <div className="px-1 text-[10px] font-semibold uppercase tracking-wide text-slate-400">
+              {t("sidebar.workspacesTitle")}
+            </div>
+            {workspaces.length === 0 ? (
+              <div className="px-1 py-2 text-[11px] text-slate-500">
+                {t("sidebar.workspaceEmpty")}
+              </div>
+            ) : (
+              <div className="max-h-48 space-y-0.5 overflow-auto">
+                {workspaces.map((entry, idx) => {
+                  const active = entry.path === workspace.path;
+                  return (
+                    <div
+                      key={entry.path}
+                      className="flex items-center gap-1 rounded hover:bg-[#1F2B42]/60"
+                    >
+                      <button
+                        type="button"
+                        disabled={active || wsBusy}
+                        aria-current={active ? "page" : undefined}
+                        data-testid={`workspace-item-${idx}`}
+                        onClick={() => void handleSwitchWorkspace(entry.path)}
+                        className="flex min-w-0 flex-1 flex-col items-start rounded px-1.5 py-1 text-left text-[11px] text-slate-200 disabled:cursor-default disabled:opacity-90"
+                      >
+                        <span className="flex min-w-0 max-w-full items-center gap-1">
+                          <span className="truncate font-medium">{entry.name}</span>
+                          {active && (
+                            <span className="shrink-0 rounded bg-emerald-950/70 px-1 text-[9px] font-semibold text-emerald-300">
+                              {t("sidebar.workspaceActive")}
+                            </span>
+                          )}
+                          {!entry.available && (
+                            <span className="shrink-0 rounded bg-amber-950/70 px-1 text-[9px] font-semibold text-amber-300">
+                              {t("sidebar.workspaceUnavailable")}
+                            </span>
+                          )}
+                        </span>
+                        <span className="w-full truncate font-mono text-[10px] text-slate-500">
+                          {entry.path}
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        aria-label={t("sidebar.workspaceRemove")}
+                        title={t("sidebar.workspaceRemove")}
+                        data-testid={`workspace-remove-${idx}`}
+                        disabled={active || wsBusy}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          void handleRemoveWorkspace(entry.path);
+                        }}
+                        className="shrink-0 rounded px-1.5 py-0.5 text-[11px] text-slate-400 hover:bg-rose-950/60 hover:text-rose-300 disabled:cursor-default disabled:opacity-40"
+                      >
+                        ×
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+            {wsStatusMsg && (
+              <div role="alert" className="px-1 text-[11px] text-rose-300">
+                {wsStatusMsg}
+              </div>
+            )}
+            <div className="flex gap-1 border-t border-[#1F2B42] pt-1.5">
+              <button
+                type="button"
+                data-testid="workspace-open"
+                onClick={() => {
+                  setWsModalMode("open");
+                  setWsSwitcherOpen(false);
+                  setWsStatusMsg(null);
+                }}
+                className="flex-1 whitespace-nowrap rounded border border-[#1F2B42] px-1.5 py-0.5 text-[10px] text-slate-300 hover:bg-[#1F2B42]"
+              >
+                {t("sidebar.workspaceOpenPath")}
+              </button>
+              <button
+                type="button"
+                data-testid="workspace-new"
+                onClick={() => {
+                  setWsModalMode("init");
+                  setWsSwitcherOpen(false);
+                  setWsStatusMsg(null);
+                }}
+                className="flex-1 whitespace-nowrap rounded border border-[#1F2B42] px-1.5 py-0.5 text-[10px] text-slate-300 hover:bg-[#1F2B42]"
+              >
+                {t("sidebar.workspaceNew")}
+              </button>
+            </div>
+          </div>
+        )}
 
         {wsModalMode !== "closed" && (
           <div className="mt-2 space-y-1.5 rounded border border-[#1F2B42] bg-[#141E33] p-2 text-xs">
             <div className="font-medium text-slate-200">
               {wsModalMode === "init" ? t("sidebar.initHeading") : t("sidebar.openHeading")}
             </div>
-            <input
-              type="text"
-              aria-label={t("sidebar.workspacePath")}
-              value={wsPathInput}
-              onChange={(e) => setWsPathInput(e.target.value)}
-              placeholder="/path/to/workspace"
-              className="radome-input w-full rounded border border-[#1F2B42] bg-[#0B1120] px-2 py-1 font-mono text-[11px] text-slate-100"
-            />
+            <div className="flex items-center gap-1">
+              <input
+                type="text"
+                aria-label={t("sidebar.workspacePath")}
+                value={wsPathInput}
+                onChange={(e) => setWsPathInput(e.target.value)}
+                placeholder="/path/to/workspace"
+                className="radome-input min-w-0 flex-1 rounded border border-[#1F2B42] bg-[#0B1120] px-2 py-1 font-mono text-[11px] text-slate-100 placeholder:text-slate-500"
+              />
+              <button
+                type="button"
+                data-testid="workspace-browse"
+                onClick={() => void handleBrowseWorkspace()}
+                className="shrink-0 whitespace-nowrap rounded border border-[#1F2B42] px-2 py-1 text-[10px] text-slate-300 hover:bg-[#1F2B42]"
+              >
+                {t("sidebar.browse")}
+              </button>
+            </div>
             {wsModalMode === "init" && (
               <input
                 type="text"
@@ -329,7 +501,7 @@ export function Sidebar() {
                 value={wsNameInput}
                 onChange={(e) => setWsNameInput(e.target.value)}
                 placeholder={t("sidebar.workspaceNamePlaceholder")}
-                className="radome-input w-full rounded border border-[#1F2B42] bg-[#0B1120] px-2 py-1 text-[11px] text-slate-100"
+                className="radome-input w-full rounded border border-[#1F2B42] bg-[#0B1120] px-2 py-1 text-[11px] text-slate-100 placeholder:text-slate-500"
               />
             )}
             {wsStatusMsg && (
@@ -340,7 +512,10 @@ export function Sidebar() {
             <div className="flex justify-end gap-1">
               <button
                 type="button"
-                onClick={() => setWsModalMode("closed")}
+                onClick={() => {
+                  setWsModalMode("closed");
+                  setWsStatusMsg(null);
+                }}
                 className="rounded px-2 py-0.5 text-[11px] text-slate-400 hover:text-slate-200"
               >
                 {t("common.cancel")}

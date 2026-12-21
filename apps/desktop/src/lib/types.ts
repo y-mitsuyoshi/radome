@@ -202,6 +202,18 @@ export interface WorkspaceConfigDto {
   path?: string;
 }
 
+export interface WorkspaceEntryDto {
+  path: string;
+  name: string;
+  available: boolean;
+}
+
+export interface WorkspaceListDto {
+  activePath: string | null;
+  current: WorkspaceConfigDto | null;
+  workspaces: WorkspaceEntryDto[];
+}
+
 export interface CollectionRequestItem {
   id: string;
   kind: "request";

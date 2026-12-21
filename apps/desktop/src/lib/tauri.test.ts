@@ -10,6 +10,9 @@ import {
   executeHttpRequest,
   fetchPayloadLines,
   isTauriRuntime,
+  listWorkspaces,
+  pickWorkspaceDirectory,
+  removeWorkspaceEntry,
   shouldUseMockIpc,
   type ExecuteHttpArgs,
   type ExecutionSummary,
@@ -194,5 +197,78 @@ describe("fetchPayloadLines", () => {
       "mock: unknown execution missing-exec",
     );
     expect(invokeMock).not.toHaveBeenCalled();
+  });
+});
+
+describe("workspace list IPC", () => {
+  const sampleList = {
+    activePath: "/ws/a",
+    current: {
+      schema_version: 1,
+      id: "ws_a",
+      name: "Alpha",
+      ai_policy: "local_only" as const,
+      path: "/ws/a",
+    },
+    workspaces: [
+      { path: "/ws/a", name: "Alpha", available: true },
+      { path: "/ws/b", name: "Beta", available: false },
+    ],
+  };
+
+  it("forwards list_workspaces and remove_workspace_entry to Tauri invoke", async () => {
+    setTauriRuntime();
+    invokeMock.mockResolvedValueOnce(sampleList);
+    await expect(listWorkspaces()).resolves.toEqual(sampleList);
+    expect(invokeMock).toHaveBeenCalledWith("list_workspaces");
+
+    const updated = { ...sampleList, workspaces: [sampleList.workspaces[0]] };
+    invokeMock.mockResolvedValueOnce(updated);
+    await expect(removeWorkspaceEntry("/ws/b")).resolves.toEqual(updated);
+    expect(invokeMock).toHaveBeenCalledWith("remove_workspace_entry", { path: "/ws/b" });
+  });
+
+  it("uses the dev mock backend for workspace list in a browser without Tauri", async () => {
+    const list = await listWorkspaces();
+    expect(list.activePath).toBe("./workspace");
+    expect(list.current?.name).toBe("radome-workspace");
+    expect(list.workspaces).toContainEqual({
+      path: "./workspace",
+      name: "radome-workspace",
+      available: true,
+    });
+    expect(invokeMock).not.toHaveBeenCalled();
+  });
+});
+
+describe("pickWorkspaceDirectory", () => {
+  it("returns null in dev mock mode without invoking", async () => {
+    await expect(pickWorkspaceDirectory()).resolves.toBeNull();
+    expect(invokeMock).not.toHaveBeenCalled();
+  });
+
+  it("opens the dialog plugin and normalizes string, array, null, and error results", async () => {
+    setTauriRuntime();
+    invokeMock.mockResolvedValueOnce("/home/user/workspace");
+    await expect(pickWorkspaceDirectory()).resolves.toBe("/home/user/workspace");
+    expect(invokeMock).toHaveBeenCalledWith("plugin:dialog|open", {
+      options: {
+        directory: true,
+        multiple: false,
+        title: "Select workspace folder",
+      },
+    });
+
+    invokeMock.mockResolvedValueOnce(["/first", "/second"]);
+    await expect(pickWorkspaceDirectory()).resolves.toBe("/first");
+
+    invokeMock.mockResolvedValueOnce([]);
+    await expect(pickWorkspaceDirectory()).resolves.toBeNull();
+
+    invokeMock.mockResolvedValueOnce(null);
+    await expect(pickWorkspaceDirectory()).resolves.toBeNull();
+
+    invokeMock.mockRejectedValueOnce(new Error("dialog denied"));
+    await expect(pickWorkspaceDirectory()).resolves.toBeNull();
   });
 });

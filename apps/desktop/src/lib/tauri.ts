@@ -42,6 +42,8 @@ import type {
   VaultSecretEntry,
   VaultStatusDto,
   WorkspaceConfigDto,
+  WorkspaceEntryDto,
+  WorkspaceListDto,
   WsMessageItem,
 } from "./types";
 
@@ -87,6 +89,8 @@ export type {
   VaultSecretEntry,
   VaultStatusDto,
   WorkspaceConfigDto,
+  WorkspaceEntryDto,
+  WorkspaceListDto,
   WsMessageItem,
 };
 
@@ -211,6 +215,38 @@ export async function openRadomeWorkspace(path: string): Promise<WorkspaceConfig
     return getMockBackend().openWorkspace(path);
   }
   return invoke<WorkspaceConfigDto>("open_radome_workspace", { path });
+}
+
+export async function listWorkspaces(): Promise<WorkspaceListDto> {
+  if (import.meta.env.DEV && isDevMockActive()) {
+    return getMockBackend().listWorkspaces();
+  }
+  return invoke<WorkspaceListDto>("list_workspaces");
+}
+
+export async function removeWorkspaceEntry(path: string): Promise<WorkspaceListDto> {
+  if (import.meta.env.DEV && isDevMockActive()) {
+    return getMockBackend().removeWorkspaceEntry(path);
+  }
+  return invoke<WorkspaceListDto>("remove_workspace_entry", { path });
+}
+
+export async function pickWorkspaceDirectory(): Promise<string | null> {
+  if (import.meta.env.DEV && isDevMockActive()) {
+    return null;
+  }
+  try {
+    const res = await invoke<string | string[] | null>("plugin:dialog|open", {
+      options: {
+        directory: true,
+        multiple: false,
+        title: "Select workspace folder",
+      },
+    });
+    return typeof res === "string" ? res : Array.isArray(res) ? (res[0] ?? null) : null;
+  } catch {
+    return null;
+  }
 }
 
 export async function listWorkspaceTree(): Promise<CollectionNode[]> {

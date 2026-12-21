@@ -2,7 +2,7 @@
 //!
 //! Serves the unmodified production `apps/desktop/dist` bundle while injecting a
 //! runtime-only `window.__TAURI_INTERNALS__` shim on `index.html` responses that
-//! dispatches all 28 Tauri IPC commands to the real `radome-app-core` Rust backend.
+//! dispatches all 53 Tauri IPC commands to the real `radome-app-core` Rust backend.
 //!
 //! Security model: the binary binds to loopback by default (`127.0.0.1:1420`,
 //! overridable through `RADOME_BIND` for containerized demos), and every route
@@ -642,6 +642,11 @@ struct OpenWorkspaceArgs {
 }
 
 #[derive(Deserialize)]
+struct RemoveWorkspaceEntryArgs {
+    path: String,
+}
+
+#[derive(Deserialize)]
 struct SetVaultSecretArgs {
     name: String,
     value: String,
@@ -882,6 +887,11 @@ async fn ipc_handler(
         },
         "open_radome_workspace" => match parse_args::<OpenWorkspaceArgs>(payload) {
             Ok(req) => map_json_result(state.core.open_workspace(req.path)),
+            Err(err) => text_error_response(StatusCode::BAD_REQUEST, &err),
+        },
+        "list_workspaces" => map_json_result(state.core.list_workspaces()),
+        "remove_workspace_entry" => match parse_args::<RemoveWorkspaceEntryArgs>(payload) {
+            Ok(req) => map_json_result(state.core.remove_workspace_entry(&req.path)),
             Err(err) => text_error_response(StatusCode::BAD_REQUEST, &err),
         },
         "list_workspace_tree" => map_json_result(state.core.list_workspace_tree()),
@@ -1506,6 +1516,49 @@ mod tests {
             verify_ipc_request(&headers, token).unwrap_err().0,
             StatusCode::FORBIDDEN
         );
+    }
+
+    #[tokio::test]
+    async fn list_workspaces_and_remove_workspace_entry_work_over_http_bridge() {
+        let dist = tempfile::tempdir().unwrap();
+        std::fs::write(dist.path().join("index.html"), "<html><head></head></html>").unwrap();
+        let (addr, token, _spill) = spawn_test_server(dist.path().to_path_buf(), None).await;
+        let client = reqwest::Client::new();
+
+        let list_resp = client
+            .post(format!("http://{addr}/__radome_ipc/list_workspaces"))
+            .header("X-Radome-Bridge-Token", &token)
+            .body("{}")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(list_resp.status(), 200);
+        let list: Value = list_resp.json().await.unwrap();
+        assert!(list.get("activePath").is_some());
+        assert!(list["activePath"].is_null());
+        assert!(list["current"].is_null());
+        assert!(list["workspaces"].as_array().is_some_and(Vec::is_empty));
+
+        let remove_resp = client
+            .post(format!("http://{addr}/__radome_ipc/remove_workspace_entry"))
+            .header("X-Radome-Bridge-Token", &token)
+            .json(&serde_json::json!({ "path": "/nonexistent/workspace" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(remove_resp.status(), 200);
+        let removed: Value = remove_resp.json().await.unwrap();
+        assert!(removed.get("activePath").is_some());
+        assert!(removed["workspaces"].as_array().is_some_and(Vec::is_empty));
+
+        let invalid_resp = client
+            .post(format!("http://{addr}/__radome_ipc/remove_workspace_entry"))
+            .header("X-Radome-Bridge-Token", &token)
+            .body("{}")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(invalid_resp.status(), 400);
     }
 
     #[tokio::test]

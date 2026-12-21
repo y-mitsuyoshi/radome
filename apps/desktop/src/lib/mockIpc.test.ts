@@ -152,3 +152,101 @@ describe("createMockIpc", () => {
     expect(RADOME_MOCK_MARKER).toBe("radome-mock-fixture");
   });
 });
+
+describe("createMockIpc workspace registry", () => {
+  it("starts with the default active workspace", async () => {
+    const backend = createMockIpc();
+    const list = await backend.listWorkspaces();
+    expect(list.activePath).toBe("./workspace");
+    expect(list.current).toEqual({
+      schema_version: 1,
+      id: "ws_local_default",
+      name: "radome-workspace",
+      ai_policy: "local_only",
+      path: "./workspace",
+    });
+    expect(list.workspaces).toEqual([
+      { path: "./workspace", name: "radome-workspace", available: true },
+    ]);
+  });
+
+  it("upserts and activates workspaces on initWorkspace and openWorkspace", async () => {
+    const backend = createMockIpc();
+
+    const initialized = await backend.initWorkspace("/tmp/new-ws", "   ");
+    expect(initialized.name).toBe("Radome Workspace");
+    expect(initialized.path).toBe("/tmp/new-ws");
+    let list = await backend.listWorkspaces();
+    expect(list.activePath).toBe("/tmp/new-ws");
+    expect(list.current).toEqual(initialized);
+    expect(list.workspaces.map((entry) => entry.path)).toEqual(["/tmp/new-ws", "./workspace"]);
+    expect(list.workspaces[0]).toEqual({
+      path: "/tmp/new-ws",
+      name: "Radome Workspace",
+      available: true,
+    });
+
+    const opened = await backend.openWorkspace("/tmp/other/alpha");
+    expect(opened.name).toBe("alpha");
+    expect(opened.path).toBe("/tmp/other/alpha");
+    list = await backend.listWorkspaces();
+    expect(list.activePath).toBe("/tmp/other/alpha");
+    expect(list.current).toEqual(opened);
+    expect(list.workspaces).toHaveLength(3);
+    expect(list.workspaces.map((entry) => entry.path)).toEqual([
+      "/tmp/other/alpha",
+      "/tmp/new-ws",
+      "./workspace",
+    ]);
+
+    // Re-opening an existing path moves it to the front without duplicating it
+    // and preserves its stored display name.
+    const reopened = await backend.openWorkspace("/tmp/new-ws");
+    expect(reopened.name).toBe("Radome Workspace");
+    list = await backend.listWorkspaces();
+    expect(list.workspaces).toHaveLength(3);
+    expect(list.workspaces.map((entry) => entry.path)).toEqual([
+      "/tmp/new-ws",
+      "/tmp/other/alpha",
+      "./workspace",
+    ]);
+    expect(list.workspaces[0]).toEqual({
+      path: "/tmp/new-ws",
+      name: "Radome Workspace",
+      available: true,
+    });
+
+    await backend.openWorkspace("/tmp/other/alpha");
+    list = await backend.listWorkspaces();
+    expect(list.workspaces).toHaveLength(3);
+    expect(list.workspaces.map((entry) => entry.path)).toEqual([
+      "/tmp/other/alpha",
+      "/tmp/new-ws",
+      "./workspace",
+    ]);
+
+    const root = await backend.openWorkspace("/");
+    expect(root.name).toBe("Radome Workspace");
+  });
+
+  it("removes non-active entries and rejects removing the active workspace", async () => {
+    const backend = createMockIpc();
+    await backend.openWorkspace("/tmp/second");
+    const afterOpen = await backend.listWorkspaces();
+    expect(afterOpen.workspaces.map((entry) => entry.path)).toEqual([
+      "/tmp/second",
+      "./workspace",
+    ]);
+
+    await expect(backend.removeWorkspaceEntry("/tmp/second")).rejects.toThrow(
+      "cannot remove the active workspace from the list",
+    );
+
+    const afterRemove = await backend.removeWorkspaceEntry("./workspace");
+    expect(afterRemove.activePath).toBe("/tmp/second");
+    expect(afterRemove.workspaces).toEqual([
+      { path: "/tmp/second", name: "second", available: true },
+    ]);
+    expect(afterRemove.current?.path).toBe("/tmp/second");
+  });
+});

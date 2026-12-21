@@ -178,6 +178,7 @@ html.radome-light [class~="bg-emerald-950/30"],
 html.radome-light [class~="bg-emerald-950/40"],
 html.radome-light [class~="bg-emerald-950/50"],
 html.radome-light [class~="bg-emerald-950/60"],
+html.radome-light [class~="bg-emerald-950/70"],
 html.radome-light [class~="bg-emerald-900/70"],
 html.radome-light [class~="hover:bg-emerald-900/50"]:hover { background-color: #ecfdf5 !important; }
 html.radome-light [class~="bg-amber-950"],
@@ -215,6 +216,7 @@ html.radome-light [class~="border-amber-800/60"],
 html.radome-light [class~="border-amber-700/70"],
 html.radome-light [class~="border-amber-700/80"] { border-color: #fcd34d !important; }
 html.radome-light [class~="border-amber-500/60"] { border-color: #f59e0b !important; }
+html.radome-light .radome-input::placeholder { color: #64748b !important; }
 
 html.dark [class~="text-slate-500"] { color: #94a3b8 !important; }
 html.dark [class~="placeholder:text-slate-500"]::placeholder { color: #94a3b8 !important; }

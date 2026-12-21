@@ -19,9 +19,10 @@ use radome_app_core::{
     OpenApiLintIssueDto, PayloadUriError, ResolvedPreviewDto, SaveWorkspaceRequestSpecDto,
     ScriptExecutionReportDto, ScriptRunArgsDto, ScrubPreviewDto, SseEventItemDto,
     TeamBundleExportDto, TeamBundleImportResult, TeamPolicyDto, VaultSecretEntryDto,
-    VaultStatusDto, WorkspaceConfigDto, WsMessageItemDto, cleanup_stale_spill_files,
-    execute_grpc_request_standalone, import_collection_standalone, lint_openapi_spec_standalone,
-    parse_payload_uri, payload_security_headers_for_content_type, preview_migration_standalone,
+    VaultStatusDto, WorkspaceConfigDto, WorkspaceListDto, WsMessageItemDto,
+    cleanup_stale_spill_files, default_workspace_registry_path, execute_grpc_request_standalone,
+    import_collection_standalone, lint_openapi_spec_standalone, parse_payload_uri,
+    payload_security_headers_for_content_type, preview_migration_standalone,
     reflect_grpc_services_standalone, run_quickjs_script_standalone,
 };
 use radome_core::WorkspaceAiPolicy;
@@ -67,6 +68,19 @@ fn open_radome_workspace(
     path: String,
 ) -> Result<WorkspaceConfigDto, String> {
     state.0.open_workspace(path)
+}
+
+#[tauri::command]
+fn list_workspaces(state: State<'_, AppState>) -> Result<WorkspaceListDto, String> {
+    state.0.list_workspaces()
+}
+
+#[tauri::command]
+fn remove_workspace_entry(
+    state: State<'_, AppState>,
+    path: String,
+) -> Result<WorkspaceListDto, String> {
+    state.0.remove_workspace_entry(&path)
 }
 
 #[tauri::command]
@@ -505,7 +519,10 @@ pub fn run() {
             cleanup_stale_spill_files(&spill_dir);
             let http_engine = HttpEngine::new(spill_dir)
                 .map_err(|err| format!("failed to initialize payload spill directory: {err}"))?;
-            app.manage(AppState(AppCoreState::new(http_engine)));
+            let core = AppCoreState::new(http_engine);
+            let _ = core.set_workspace_registry_path(default_workspace_registry_path());
+            let _ = core.restore_last_workspace();
+            app.manage(AppState(core));
             Ok(())
         })
         .register_uri_scheme_protocol("radome-payload", |ctx, request| {
@@ -516,6 +533,8 @@ pub fn run() {
             read_payload_lines,
             init_radome_workspace,
             open_radome_workspace,
+            list_workspaces,
+            remove_workspace_entry,
             list_workspace_tree,
             list_vault_secrets,
             set_vault_secret,

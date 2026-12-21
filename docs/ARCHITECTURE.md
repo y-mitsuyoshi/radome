@@ -323,6 +323,14 @@ CREATE INDEX IF NOT EXISTS idx_history_req_time
 
 - スピルファイルは `create_new` で作成し Unix `0600`。スピルディレクトリはプライベート必須（シンボリックリンク・非ディレクトリを拒否、Unix で `0700`、新規作成時は `0700`）で、ストリーム／書込みエラー時は部分ファイルを削除する。Tauri は保持上限を超えて退去した実行結果のスピルファイルを best-effort で削除し、起動時に前回残存の `payload_*.bin` をクリーンアップする（`cleanup_stale_spill_files`）。CLI は終了時に自プロセスのスピルディレクトリを削除する。Windows の ACL 制限は計画（既知の制限を §12 に記載）。
 
+### 4.4 マルチワークスペース管理（`workspace_registry.rs`）
+
+- `crates/radome-app-core/src/workspace_registry.rs` がローカル JSON レジストリ（`{ schema_version, active_path, workspaces: [{ path, name }] }`）を管理する。保存先は `RADOME_WORKSPACE_REGISTRY`（フルパス）優先、未設定時は Windows `%APPDATA%\Radome\workspaces.json`、macOS `$HOME/Library/Application Support/Radome/workspaces.json`、Linux `$XDG_CONFIG_HOME/radome/workspaces.json`（未設定時 `$HOME/.config/radome/workspaces.json`）。
+- 直近 20 件（`MAX_REGISTRY_ENTRIES = 20`）を新しい順で保持し、保存するのはパスと表示名のみ（シークレット・トークン・Vault パスフレーズは保存しない）。破損・未知スキーマは空として扱い、重複パスは正規化して排除、保存は一時ファイル + rename で原子的。
+- `init_workspace` / `open_workspace` 成功時に `record_workspace_opened` がレジストリを更新し、`list_workspaces` / `remove_workspace_entry` / `restore_last_workspace` を提供する。アクティブなワークスペースの一覧削除は拒否し、一覧からの削除はディスク上のファイルを削除しない。
+- Tauri `.setup()` が `set_workspace_registry_path(default_workspace_registry_path())` と `restore_last_workspace()` を実行し、前回のアクティブワークスペースを自動復元する。Tauri IPC と `radome-server` の両方に `list_workspaces` / `remove_workspace_entry` を配線（Tauri `generate_handler!` と server の IPC match はともに 53 コマンド）。`radome-server` はレジストリ未設定のままデモワークスペース（`RADOME_DEMO_WORKSPACE`）を開き、`set_workspace_registry_path` で設定した場合のみレジストリを有効化する。
+- ワークスペース切替・初期化時は `set_workspace_state` が `workspace_root` / AI ポリシーを差し替え、アンロード済みチーム Vault スロット（`unlocked_vault`）をクリアする。フロントエンドは `useWorkspaceStore` の `switchWorkspace` / `openWorkspace` でツリー・環境・Vault 状態・チームポリシー・ワークスペース一覧を再取得する。詳細は `docs/WORKSPACES.md`。
+
 ---
 
 ## 5. 巨大レスポンスのストリーミング＆IPC 設計
