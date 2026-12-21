@@ -9,6 +9,7 @@ import {
 } from "../lib/payloadRange";
 import { getResponseContentType, tryPrettyResponseBody } from "../lib/responseUtils";
 import { fetchPayloadLines, type ExecutionSummary } from "../lib/tauri";
+import { useI18n } from "../lib/useI18n";
 
 interface VirtualizedResponseViewerProps {
   summary: ExecutionSummary;
@@ -58,6 +59,7 @@ export function VirtualizedResponseViewer({
   searchQuery = "",
   prettyPrint = false,
 }: VirtualizedResponseViewerProps) {
+  const { t } = useI18n();
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const [pages, setPages] = useState<Map<number, PageState>>(() => new Map());
   const inFlightRef = useRef<Set<string>>(new Set());
@@ -162,8 +164,8 @@ export function VirtualizedResponseViewer({
 
   if (effectiveTotalLines === 0) {
     return (
-      <div className="flex h-full items-center justify-center text-sm text-zinc-400">
-        Empty response body (0 bytes)
+      <div className="flex h-full items-center justify-center text-xs text-slate-400">
+        {t("viewer.empty")}
       </div>
     );
   }
@@ -172,7 +174,7 @@ export function VirtualizedResponseViewer({
   const alertPages = new Set<number>();
 
   return (
-    <div className="radome-surface-canvas flex h-full w-full flex-col overflow-hidden rounded border border-[#24324E] bg-[#0B1120]">
+    <div className="radome-surface-canvas flex h-full w-full flex-col overflow-hidden rounded border border-[#1F2B42] bg-[#0B1120]">
       <div
         ref={scrollRef}
         className="min-h-0 flex-1 overflow-auto font-mono text-xs"
@@ -214,29 +216,31 @@ export function VirtualizedResponseViewer({
                   transform: `translateY(${row.start}px)`,
                 }}
                 className={`flex items-center whitespace-pre px-2 leading-5 ${
-                  isMatch ? "bg-amber-500/15" : "hover:bg-zinc-900/70"
+                  isMatch ? "bg-amber-500/15" : "hover:bg-[#141E33]/70"
                 }`}
               >
-                <span className="mr-3 inline-block w-14 shrink-0 select-none text-right text-zinc-500">
+                <span className="mr-3 inline-block w-14 shrink-0 select-none text-right text-slate-500">
                   {row.index + 1}
                 </span>
                 {showErrorAlert && pageState?.status === "error" ? (
                   <span
                     role="alert"
                     title={pageState.message}
-                    className="flex min-w-0 items-center gap-2 text-red-300"
+                    className="flex min-w-0 items-center gap-2 text-rose-300"
                   >
-                    <span className="truncate">Failed to load lines: {pageState.message}</span>
+                    <span className="truncate">
+                      {t("viewer.loadError", { message: pageState.message })}
+                    </span>
                     <button
                       type="button"
                       onClick={() => retryPage(pageIndex)}
-                      className="shrink-0 rounded border border-red-800 px-1.5 py-0.5 text-[11px] text-red-200 hover:bg-red-900/50"
+                      className="shrink-0 rounded border border-rose-800 px-1.5 py-0.5 text-[11px] text-rose-200 hover:bg-rose-900/50"
                     >
-                      Retry
+                      {t("common.retry")}
                     </button>
                   </span>
                 ) : (
-                  <span className={isMatch ? "text-amber-200" : "text-zinc-200"}>{lineText}</span>
+                  <span className={isMatch ? "text-amber-200" : "text-slate-200"}>{lineText}</span>
                 )}
               </div>
             );
@@ -244,12 +248,15 @@ export function VirtualizedResponseViewer({
         </div>
       </div>
       {inlineLines === null && (
-        <div className="flex items-center justify-between border-t border-zinc-800 bg-zinc-900/60 px-2.5 py-1 font-mono text-[10px] text-zinc-400">
+        <div className="flex items-center justify-between border-t border-[#1F2B42] bg-[#0F1626] px-2.5 py-1 font-mono text-[10px] text-slate-400">
           <span>
-            Range IPC: {summary.totalLines.toLocaleString()} lines ({PAYLOAD_PAGE_SIZE}/page)
+            {t("viewer.rangeStatus", {
+              lines: summary.totalLines.toLocaleString(),
+              pageSize: PAYLOAD_PAGE_SIZE,
+            })}
           </span>
           <span>
-            Cache: {pages.size}/{MAX_CACHED_PAGES} pages
+            {t("viewer.cacheStatus", { cached: pages.size, max: MAX_CACHED_PAGES })}
           </span>
         </div>
       )}

@@ -1,34 +1,40 @@
 import { useEffect, useMemo } from "react";
 import { isLoopbackEndpointUrl, toSchemaOnlyJsonText } from "../lib/responseUtils";
+import { useI18n } from "../lib/useI18n";
 import { useRadomeStore } from "../store/useRadomeStore";
 import { useWorkspaceStore } from "../store/useWorkspaceStore";
+import type { TranslationKey } from "../lib/i18n";
 import type { AiProviderKind, AiWorkflowKind, WorkspaceAiPolicy } from "../lib/types";
 
-const AI_WORKFLOWS: Array<{ id: AiWorkflowKind; label: string; description: string }> = [
+const AI_WORKFLOWS: Array<{
+  id: AiWorkflowKind;
+  labelKey: TranslationKey;
+  descKey: TranslationKey;
+}> = [
   {
     id: "generate_request",
-    label: "1. Generate Request",
-    description: "Convert docs or snippet into structured Radome YAML request",
+    labelKey: "ai.wf.generate_request.label",
+    descKey: "ai.wf.generate_request.desc",
   },
   {
     id: "generate_tests_and_schema",
-    label: "2. Generate Tests & JSON Schema",
-    description: "Create declarative assertions and JSON Schema from response",
+    labelKey: "ai.wf.generate_tests_and_schema.label",
+    descKey: "ai.wf.generate_tests_and_schema.desc",
   },
   {
     id: "diagnose_error",
-    label: "3. Diagnose API Error",
-    description: "Analyze failed status/headers/payload for root cause & fix",
+    labelKey: "ai.wf.diagnose_error.label",
+    descKey: "ai.wf.diagnose_error.desc",
   },
   {
     id: "generate_mock_and_fuzz",
-    label: "4. Generate Mock & Fuzz Cases",
-    description: "Synthesize realistic mock payloads & boundary test inputs",
+    labelKey: "ai.wf.generate_mock_and_fuzz.label",
+    descKey: "ai.wf.generate_mock_and_fuzz.desc",
   },
   {
     id: "synthesize_open_api",
-    label: "5. Synthesize OpenAPI 3.1",
-    description: "Generate OpenAPI 3.1 path operation from observed exchange",
+    labelKey: "ai.wf.synthesize_open_api.label",
+    descKey: "ai.wf.synthesize_open_api.desc",
   },
 ];
 
@@ -62,6 +68,7 @@ export function AiAssistantDrawer() {
   } = useWorkspaceStore();
 
   const { method, url, response } = useRadomeStore();
+  const { t } = useI18n();
 
   const policy = workspace.ai_policy;
   const isLocalEndpoint = isLoopbackEndpointUrl(aiEndpoint);
@@ -102,37 +109,33 @@ export function AiAssistantDrawer() {
     <div
       role="dialog"
       aria-modal="true"
-      aria-label="BYOK AI Assistant"
-      className="fixed inset-0 z-40 flex justify-end bg-[#0B1120]/70 backdrop-blur-xs"
+      aria-label={t("ai.aria")}
+      className="fixed inset-0 z-40 flex justify-end bg-[#0B1120]/70"
       onClick={() => setAiDrawerOpen(false)}
     >
       <div
-        className="flex h-full w-full max-w-2xl flex-col border-l border-[#24324E] bg-[#0F172A] text-slate-100 shadow-2xl"
+        className="radome-surface-panel flex h-full w-full max-w-2xl flex-col border-l border-[#1F2B42] bg-[#0F1626] text-slate-100 shadow-xl"
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="flex items-center justify-between border-b border-[#24324E] bg-[#131D33] px-4 py-3">
+        <div className="flex items-center justify-between border-b border-[#1F2B42] px-4 py-3">
           <div>
-            <h2 className="text-sm font-semibold text-zinc-100">
-              BYOK AI Assistant (Rust-Core SecretScrubber Gate)
-            </h2>
-            <p className="text-[11px] text-zinc-400">
-              Direct WebView AI calls are forbidden. Every prompt is scrubbed and dry-run approved first.
-            </p>
+            <h2 className="text-sm font-semibold text-slate-100">{t("ai.title")}</h2>
+            <p className="text-[11px] text-slate-400">{t("ai.subtitle")}</p>
           </div>
           <button
             type="button"
             onClick={() => setAiDrawerOpen(false)}
-            className="rounded px-2 py-1 text-xs text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100"
+            className="rounded border border-[#1F2B42] px-2.5 py-1 text-xs text-slate-300 hover:bg-[#141E33]"
           >
-            Close
+            {t("common.close")}
           </button>
         </div>
 
         <div className="min-h-0 flex-1 space-y-4 overflow-auto p-4 text-xs">
-          <div className="rounded border border-zinc-800 bg-zinc-900/60 p-3">
+          <div className="rounded border border-[#1F2B42] bg-[#141E33]/50 p-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2">
-                <span className="font-semibold text-zinc-200">Workspace AI Policy:</span>
+                <span className="font-semibold text-slate-200">{t("ai.policyLabel")}</span>
                 <span
                   data-testid="ai-policy-badge"
                   className={`rounded px-2 py-0.5 font-mono text-[11px] font-semibold ${
@@ -147,10 +150,10 @@ export function AiAssistantDrawer() {
                 </span>
               </div>
               <select
-                aria-label="Workspace AI Policy"
+                aria-label={t("ai.policyAria")}
                 value={policy}
                 onChange={(e) => setWorkspaceAiPolicy(e.target.value as WorkspaceAiPolicy)}
-                className="rounded border border-zinc-700 bg-zinc-950 px-2 py-1 font-mono text-xs"
+                className="radome-input rounded border border-[#1F2B42] bg-[#0B1120] px-2 py-1 font-mono text-xs"
               >
                 <option value="disabled">disabled</option>
                 <option value="local_only">local_only</option>
@@ -163,7 +166,7 @@ export function AiAssistantDrawer() {
                 role="alert"
                 className="mt-2 rounded border border-rose-900 bg-rose-950/50 p-2 text-rose-200"
               >
-                AI features are disabled by workspace policy (`ai_policy: disabled`). Switch policy to `local_only` or `cloud_allowed` to enable dry-run scrubbing.
+                {t("ai.blockedDisabled")}
               </div>
             )}
             {blockedByLocalOnly && (
@@ -171,67 +174,67 @@ export function AiAssistantDrawer() {
                 role="alert"
                 className="mt-2 rounded border border-amber-900 bg-amber-950/50 p-2 text-amber-200"
               >
-                Workspace policy `local_only` blocks non-loopback endpoint `{aiEndpoint}`. Use a local loopback provider (e.g. Ollama on `http://127.0.0.1:11434/api/chat`).
+                {t("ai.blockedLocalOnly", { endpoint: aiEndpoint })}
               </div>
             )}
           </div>
 
           <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
             <label className="flex flex-col gap-1">
-              <span className="text-[11px] text-zinc-400">BYOK Provider</span>
+              <span className="text-[11px] text-slate-400">{t("ai.provider")}</span>
               <select
-                aria-label="AI Provider"
+                aria-label={t("ai.providerAria")}
                 value={aiProvider}
                 onChange={(e) => setAiProvider(e.target.value as AiProviderKind)}
-                className="rounded border border-zinc-800 bg-zinc-900 px-2 py-1.5"
+                className="radome-input rounded border border-[#1F2B42] bg-[#0B1120] px-2 py-1.5"
               >
-                <option value="ollama">Ollama (Local)</option>
-                <option value="open_ai">OpenAI (BYOK)</option>
-                <option value="anthropic">Anthropic (BYOK)</option>
-                <option value="gemini">Google Gemini (BYOK)</option>
-                <option value="open_ai_compatible">OpenAI-Compatible (vLLM/LM Studio)</option>
+                <option value="ollama">{t("ai.provider.ollama")}</option>
+                <option value="open_ai">{t("ai.provider.openai")}</option>
+                <option value="anthropic">{t("ai.provider.anthropic")}</option>
+                <option value="gemini">{t("ai.provider.gemini")}</option>
+                <option value="open_ai_compatible">{t("ai.provider.compat")}</option>
               </select>
             </label>
             <label className="flex flex-col gap-1">
-              <span className="text-[11px] text-zinc-400">Model</span>
+              <span className="text-[11px] text-slate-400">{t("ai.model")}</span>
               <input
                 type="text"
                 aria-label="AI Model"
                 value={aiModel}
                 onChange={(e) => setAiModel(e.target.value)}
-                className="rounded border border-zinc-800 bg-zinc-900 px-2 py-1.5 font-mono"
+                className="radome-input rounded border border-[#1F2B42] bg-[#0B1120] px-2 py-1.5 font-mono"
               />
             </label>
             <label className="flex flex-col gap-1">
-              <span className="text-[11px] text-zinc-400">Endpoint URL</span>
+              <span className="text-[11px] text-slate-400">{t("ai.endpoint")}</span>
               <input
                 type="text"
                 aria-label="AI Endpoint URL"
                 value={aiEndpoint}
                 onChange={(e) => setAiEndpoint(e.target.value)}
-                className="rounded border border-zinc-800 bg-zinc-900 px-2 py-1.5 font-mono"
+                className="radome-input rounded border border-[#1F2B42] bg-[#0B1120] px-2 py-1.5 font-mono"
               />
             </label>
           </div>
 
-          <div className="flex flex-wrap items-center justify-between gap-2 rounded border border-zinc-800 bg-zinc-900/40 px-3 py-2">
-            <label className="flex items-center gap-2 text-zinc-200">
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded border border-[#1F2B42] bg-[#141E33]/40 px-3 py-2">
+            <label className="flex items-center gap-2 text-slate-200">
               <input
                 type="checkbox"
-                aria-label="Schema-Only Mode"
+                aria-label={t("ai.schemaOnlyAria")}
                 checked={aiSchemaOnly}
                 onChange={(e) => setAiSchemaOnly(e.target.checked)}
-                className="accent-indigo-500"
+                className="accent-[#22D3EE]"
               />
-              <span>Schema-Only Mode (strip raw PII values; default ON for cloud)</span>
+              <span>{t("ai.schemaOnlyLabel")}</span>
             </label>
-            <span className="font-mono text-[10px] text-zinc-400">
-              {aiSchemaOnly ? "VALUES STRIPPED" : "RAW CONTEXT (SCRUBBED)"}
+            <span className="font-mono text-[10px] text-slate-400">
+              {aiSchemaOnly ? t("ai.schemaOnlyOn") : t("ai.schemaOnlyOff")}
             </span>
           </div>
 
           <div className="space-y-1.5">
-            <div className="font-semibold text-zinc-200">Select AI Workflow</div>
+            <div className="font-semibold text-slate-200">{t("ai.workflowHeading")}</div>
             <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
               {AI_WORKFLOWS.map((wf) => (
                 <button
@@ -241,29 +244,29 @@ export function AiAssistantDrawer() {
                   onClick={() => setAiWorkflow(wf.id)}
                   className={`rounded border p-2 text-left ${
                     aiWorkflow === wf.id
-                      ? "border-indigo-500 bg-indigo-950/40 text-white"
-                      : "border-zinc-800 bg-zinc-900/50 text-zinc-300 hover:bg-zinc-900"
+                      ? "border-[#22D3EE] bg-[#141E33] text-white"
+                      : "border-[#1F2B42] bg-[#0B1120]/50 text-slate-300 hover:bg-[#141E33]"
                   }`}
                 >
-                  <div className="font-medium">{wf.label}</div>
-                  <div className="text-[10px] text-zinc-400">{wf.description}</div>
+                  <div className="font-medium">{t(wf.labelKey)}</div>
+                  <div className="text-[10px] text-slate-400">{t(wf.descKey)}</div>
                 </button>
               ))}
             </div>
           </div>
 
           <div className="space-y-1.5">
-            <label htmlFor="ai-raw-prompt" className="font-semibold text-zinc-200">
-              Prompt Context (leave blank to auto-attach active exchange)
+            <label htmlFor="ai-raw-prompt" className="font-semibold text-slate-200">
+              {t("ai.promptLabel")}
             </label>
             <textarea
               id="ai-raw-prompt"
-              aria-label="AI Raw Prompt"
+              aria-label={t("ai.promptAria")}
               value={aiRawPrompt}
               onChange={(e) => setAiRawPrompt(e.target.value)}
               rows={4}
-              placeholder="Paste docs, headers, or error JSON here to test SecretScrubber dry-run..."
-              className="w-full rounded border border-zinc-800 bg-zinc-900 p-2 font-mono text-[11px]"
+              placeholder={t("ai.promptPlaceholder")}
+              className="radome-input w-full rounded border border-[#1F2B42] bg-[#0B1120] p-2 font-mono text-[11px]"
             />
           </div>
 
@@ -272,14 +275,17 @@ export function AiAssistantDrawer() {
               type="button"
               disabled={aiBusy || policyBlocked}
               onClick={() => void runAiScrubPreview(effectiveContextPrompt)}
-              className="rounded bg-indigo-600 px-3 py-1.5 font-medium text-white hover:bg-indigo-500 disabled:opacity-40"
+              className="rounded border border-[#1F2B42] bg-[#141E33] px-3 py-1.5 font-medium text-slate-100 hover:border-[#22D3EE]/60 disabled:opacity-40"
             >
-              {aiBusy ? "Scrubbing..." : "Step 1: Dry-Run SecretScrubber Preview"}
+              {aiBusy ? t("ai.scrubbing") : t("ai.step1Btn")}
             </button>
           </div>
 
           {aiError && (
-            <div role="alert" className="rounded border border-rose-900 bg-rose-950/60 p-2.5 text-rose-200">
+            <div
+              role="alert"
+              className="rounded border border-rose-900 bg-rose-950/60 p-2.5 text-rose-200"
+            >
               {aiError}
             </div>
           )}
@@ -289,7 +295,7 @@ export function AiAssistantDrawer() {
               role="alert"
               className="rounded border border-amber-900 bg-amber-950/50 p-2.5 text-amber-200"
             >
-              Active request/response context changed since the last scrub preview. Re-run Step 1 before approving transmission.
+              {t("ai.staleWarning")}
             </div>
           )}
 
@@ -300,55 +306,55 @@ export function AiAssistantDrawer() {
             >
               <div className="flex items-center justify-between">
                 <span className="font-semibold text-emerald-300">
-                  Dry-Run Scrub Preview ({aiScrubPreview.redactionCount} redaction(s))
+                  {t("ai.previewHeading", { count: aiScrubPreview.redactionCount })}
                 </span>
-                <span className="font-mono text-[10px] text-zinc-400">
+                <span className="font-mono text-[10px] text-slate-400">
                   model={aiScrubPreview.model}
                 </span>
               </div>
               <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                 <div>
-                  <div className="mb-1 text-[10px] uppercase text-zinc-500">Before Scrub</div>
-                  <pre className="max-h-36 overflow-auto rounded border border-zinc-800 bg-zinc-950 p-2 font-mono text-[10px] text-zinc-400">
+                  <div className="mb-1 text-[10px] uppercase text-slate-500">
+                    {t("ai.beforeScrub")}
+                  </div>
+                  <pre className="max-h-36 overflow-auto rounded border border-[#1F2B42] bg-[#0B1120] p-2 font-mono text-[10px] text-slate-400">
                     {effectiveContextPrompt}
                   </pre>
                 </div>
                 <div>
                   <div className="mb-1 text-[10px] uppercase text-emerald-400">
-                    Outbound Scrubbed Payload
+                    {t("ai.afterScrub")}
                   </div>
-                  <pre className="max-h-36 overflow-auto rounded border border-emerald-900/60 bg-zinc-950 p-2 font-mono text-[10px] text-emerald-200">
+                  <pre className="max-h-36 overflow-auto rounded border border-emerald-900/60 bg-[#0B1120] p-2 font-mono text-[10px] text-emerald-200">
                     {aiScrubPreview.scrubbedPrompt}
                   </pre>
                 </div>
               </div>
-              <label className="flex items-center gap-2 pt-1 text-zinc-200">
+              <label className="flex items-center gap-2 pt-1 text-slate-200">
                 <input
                   type="checkbox"
-                  aria-label="Approve scrubbed prompt transmission"
+                  aria-label={t("ai.approveAria")}
                   checked={aiApprovedForPreview}
                   onChange={(e) => setAiApprovedForPreview(e.target.checked)}
                   className="accent-emerald-500"
                 />
-                <span>
-                  I verified the scrubbed payload above contains zero secrets and approve sending it.
-                </span>
+                <span>{t("ai.approveLabel")}</span>
               </label>
               <button
                 type="button"
                 disabled={aiBusy || !aiApprovedForPreview || policyBlocked || !previewIsFresh}
                 onClick={() => void sendApprovedAiPrompt(effectiveContextPrompt)}
-                className="rounded bg-emerald-600 px-3 py-1.5 font-medium text-white hover:bg-emerald-500 disabled:opacity-40"
+                className="rounded bg-[#22D3EE] px-3 py-1.5 font-semibold text-[#0B1120] hover:bg-cyan-300 disabled:opacity-40"
               >
-                Step 2: Approve & Send Scrubbed Prompt
+                {t("ai.step2Btn")}
               </button>
             </div>
           )}
 
           {aiResult && (
-            <div className="rounded border border-indigo-900/70 bg-indigo-950/20 p-3">
-              <div className="mb-1 font-semibold text-indigo-300">AI Assistant Response</div>
-              <pre className="whitespace-pre-wrap font-mono text-[11px] text-zinc-200">
+            <div className="rounded border border-[#1F2B42] bg-[#141E33]/50 p-3">
+              <div className="mb-1 font-semibold text-slate-200">{t("ai.responseHeading")}</div>
+              <pre className="whitespace-pre-wrap font-mono text-[11px] text-slate-200">
                 {aiResult.output}
               </pre>
             </div>

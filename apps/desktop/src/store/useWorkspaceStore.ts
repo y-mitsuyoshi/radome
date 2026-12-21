@@ -32,6 +32,7 @@ import {
   vaultRotatePassphrase,
   vaultUnlockOrInit,
 } from "../lib/tauri";
+import { detectInitialLocale, type Locale } from "../lib/i18n";
 import { isProductionEnvName } from "../lib/responseUtils";
 import type {
   AiProviderKind,
@@ -68,6 +69,7 @@ interface WorkspaceState {
   workspaceReady: boolean;
   startupStatus: string;
   theme: ThemeMode;
+  locale: Locale;
   tree: CollectionNode[];
   sidebarFilter: string;
   activeEnv: EnvironmentLayerName;
@@ -92,6 +94,7 @@ interface WorkspaceState {
   aiDrawerOpen: boolean;
   migrationModalOpen: boolean;
   runnerDrawerOpen: boolean;
+  settingsModalOpen: boolean;
 
   // Migration Wizard
   migrationPreview: MigrationPreviewDto | null;
@@ -130,6 +133,7 @@ interface WorkspaceState {
   loadInitialWorkspace: () => Promise<void>;
   setTheme: (theme: ThemeMode) => void;
   toggleTheme: () => void;
+  setLocale: (locale: Locale) => void;
   initWorkspace: (path: string, name: string) => Promise<void>;
   openWorkspace: (path: string) => Promise<void>;
   setSidebarFilter: (filter: string) => void;
@@ -197,6 +201,7 @@ interface WorkspaceState {
   setAiDrawerOpen: (open: boolean) => void;
   setMigrationModalOpen: (open: boolean) => void;
   setRunnerDrawerOpen: (open: boolean) => void;
+  setSettingsModalOpen: (open: boolean) => void;
 
   // Tools actions
   runImportCollection: (format: ImportFormat, rawContent: string) => Promise<void>;
@@ -361,8 +366,9 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     path: "./workspace",
   },
   workspaceReady: false,
-  startupStatus: "Initializing encrypted vault & workspace...",
+  startupStatus: "",
   theme: "dark",
+  locale: detectInitialLocale(),
   tree: [],
   sidebarFilter: "",
   activeEnv: "dev",
@@ -410,6 +416,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   aiDrawerOpen: false,
   migrationModalOpen: false,
   runnerDrawerOpen: false,
+  settingsModalOpen: false,
 
   migrationPreview: null,
   migrationApplyResult: null,
@@ -467,7 +474,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   aiResult: null,
 
   loadInitialWorkspace: async () => {
-    set({ startupStatus: "Initializing encrypted vault & workspace..." });
+    set({ startupStatus: "" });
     try {
       const [treeRes, secretsRes, vaultStatusRes, policyRes, envsRes] = await Promise.allSettled([
         typeof listWorkspaceTree === "function" ? listWorkspaceTree() : Promise.resolve([]),
@@ -513,6 +520,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
 
   setTheme: (theme) => set({ theme }),
   toggleTheme: () => set((state) => ({ theme: state.theme === "dark" ? "light" : "dark" })),
+  setLocale: (locale) => set({ locale }),
 
   initWorkspace: async (path, name) => {
     const cfg = await initRadomeWorkspace(path, name);
@@ -973,6 +981,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   setAiDrawerOpen: (aiDrawerOpen) => set({ aiDrawerOpen }),
   setMigrationModalOpen: (migrationModalOpen) => set({ migrationModalOpen }),
   setRunnerDrawerOpen: (runnerDrawerOpen) => set({ runnerDrawerOpen }),
+  setSettingsModalOpen: (settingsModalOpen) => set({ settingsModalOpen }),
 
   runImportCollection: async (format, rawContent) => {
     const result = await importCollection(format, rawContent);

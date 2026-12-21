@@ -7,25 +7,27 @@ import { MigrationWizardModal } from "./components/MigrationWizardModal";
 import { ProductionConfirmModal } from "./components/ProductionConfirmModal";
 import { RequestPane } from "./components/RequestPane";
 import { ResponsePane } from "./components/ResponsePane";
+import { SettingsModal } from "./components/SettingsModal";
 import { Sidebar } from "./components/Sidebar";
 import { SplashScreen } from "./components/SplashScreen";
 import { ToolsDrawer } from "./components/ToolsDrawer";
 import { isProductionEnvName } from "./lib/responseUtils";
+import { useI18n } from "./lib/useI18n";
 import { useRadomeStore } from "./store/useRadomeStore";
 import { useWorkspaceStore } from "./store/useWorkspaceStore";
 
 function envSelectTone(envName: string, isProd: boolean): string {
   const lower = envName.toLowerCase();
   if (isProd || isProductionEnvName(envName)) {
-    return "border-rose-500/80 bg-rose-950/70 text-rose-200";
+    return "border-rose-500/70 bg-rose-950/60 text-rose-200";
   }
   if (lower === "staging" || lower.includes("stage")) {
-    return "border-amber-500/70 bg-amber-950/60 text-amber-200";
+    return "border-amber-500/60 bg-amber-950/50 text-amber-200";
   }
   if (lower === "sandbox" || lower === "dev") {
-    return "border-emerald-500/60 bg-emerald-950/60 text-emerald-200";
+    return "border-emerald-500/50 bg-emerald-950/50 text-emerald-200";
   }
-  return "border-[#24324E] bg-[#0B1120] text-slate-200";
+  return "border-[#1F2B42] bg-[#0B1120] text-slate-200";
 }
 
 export function App() {
@@ -50,11 +52,8 @@ export function App() {
   } = useRadomeStore();
 
   const {
-    workspace,
     workspaceReady,
-    startupStatus,
     theme,
-    toggleTheme,
     activeEnv,
     environments,
     vaultStatus,
@@ -67,10 +66,11 @@ export function App() {
     setEnvDrawerOpen,
     setToolsDrawerOpen,
     setAiDrawerOpen,
-    setMigrationModalOpen,
     setRunnerDrawerOpen,
+    setSettingsModalOpen,
   } = useWorkspaceStore();
 
+  const { locale, t } = useI18n();
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const isProd = isActiveEnvProduction();
   const safeFallbackEnv =
@@ -83,6 +83,10 @@ export function App() {
   useEffect(() => {
     void loadInitialWorkspace();
   }, [loadInitialWorkspace]);
+
+  useEffect(() => {
+    document.documentElement.lang = locale;
+  }, [locale]);
 
   useEffect(() => {
     const html = document.documentElement;
@@ -103,7 +107,7 @@ export function App() {
     const relPath = activeRelativePath || `collections/${slug || "untitled"}.req.yaml`;
     try {
       await saveRequestToWorkspace(relPath, {
-        name: activeRequestTitle || "Untitled Request",
+        name: activeRequestTitle || t("header.untitledRequest"),
         protocol,
         method,
         url,
@@ -113,7 +117,7 @@ export function App() {
         body: ["GET", "HEAD"].includes(method.trim().toUpperCase()) ? null : body,
       });
       markActiveTabClean(relPath, activeRequestTitle);
-      setToastMessage(`Saved ${relPath}`);
+      setToastMessage(t("header.savedToast", { path: relPath }));
     } catch (err) {
       setToastMessage(err instanceof Error ? err.message : String(err));
     }
@@ -128,6 +132,7 @@ export function App() {
     saveRequestToWorkspace,
     markActiveTabClean,
     setToastMessage,
+    t,
   ]);
 
   useEffect(() => {
@@ -152,51 +157,46 @@ export function App() {
 
   return (
     <div className="radome-app-shell flex h-screen w-screen flex-col overflow-hidden bg-[#0B1120] text-slate-100">
-      <SplashScreen ready={workspaceReady} statusText={startupStatus} />
+      <SplashScreen ready={workspaceReady} />
 
-      {/* Top Brand Header Bar */}
-      <header className="radome-surface-panel flex flex-wrap items-center justify-between gap-2 border-b border-[#24324E] bg-[#0F172A] px-3 py-2">
+      {/* Top Header Bar */}
+      <header className="radome-surface-panel flex flex-wrap items-center justify-between gap-2 border-b border-[#1F2B42] bg-[#0F1626] px-3 py-1.5">
         <div className="flex items-center gap-2">
           <button
             type="button"
-            aria-label="Toggle Sidebar"
+            aria-label={t("header.toggleSidebar")}
             aria-pressed={sidebarOpen}
             onClick={() => setSidebarOpen((open) => !open)}
-            className="rounded border border-[#24324E] px-2 py-1 text-xs text-slate-300 hover:bg-[#131D33]"
+            className="rounded border border-[#1F2B42] px-2 py-1 text-xs text-slate-300 hover:bg-[#141E33] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#22D3EE]/50"
           >
             ☰
           </button>
           <img
             src="/radome-icon.png"
             alt="Radome"
-            width={24}
-            height={24}
-            className="h-6 w-6 rounded-md border border-[#24324E]"
+            width={20}
+            height={20}
+            className="h-5 w-5 rounded border border-[#1F2B42]"
           />
-          <span className="bg-gradient-to-r from-[#22D3EE] to-[#6366F1] bg-clip-text font-bold tracking-tight text-transparent">
-            Radome
-          </span>
-          <span className="hidden rounded border border-[#24324E] bg-[#131D33] px-1.5 py-0.5 font-mono text-[10px] text-cyan-300/90 sm:inline">
-            local-first
-          </span>
+          <span className="text-sm font-semibold tracking-tight text-slate-100">Radome</span>
         </div>
 
         <div className="flex flex-wrap items-center gap-1.5 text-xs">
-          <label className="flex items-center gap-1 text-slate-400">
-            <span className="sr-only">Active Environment</span>
+          <label className="flex items-center">
+            <span className="sr-only">{t("header.activeEnv")}</span>
             <select
-              aria-label="Active Environment"
+              aria-label={t("header.activeEnv")}
               value={activeEnv}
               onChange={(e) => setActiveEnv(e.target.value)}
-              className={`rounded border px-2 py-1 font-mono text-xs font-medium transition-colors ${envSelectTone(
+              className={`rounded border px-2 py-1 font-mono text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#22D3EE]/50 ${envSelectTone(
                 activeEnv,
                 isProd,
               )}`}
             >
               {environments.map((env) => (
                 <option key={env.name} value={env.name}>
-                  env:{env.name}
-                  {env.isProduction ? " [PROD]" : ""}
+                  {env.name}
+                  {env.isProduction ? ` [${t("prod.badge")}]` : ""}
                 </option>
               ))}
             </select>
@@ -206,106 +206,85 @@ export function App() {
             type="button"
             onClick={() => setEnvDrawerOpen(true)}
             data-testid="vault-status-pill"
-            className={`flex items-center gap-1.5 rounded border px-2.5 py-1 text-xs transition-colors ${
+            className={`whitespace-nowrap rounded border px-2.5 py-1 text-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#22D3EE]/50 ${
               vaultUnlocked
-                ? "border-emerald-700/60 bg-emerald-950/35 text-emerald-200 hover:bg-emerald-950/60"
+                ? "border-[#1F2B42] bg-[#141E33] text-slate-200 hover:bg-[#1B2840]"
                 : "border-amber-700/70 bg-amber-950/40 text-amber-200 hover:bg-amber-950/70"
             }`}
-            title="Environments, Encrypted Vault & Team Sharing"
+            title={t("header.vaultTitle")}
           >
-            <span>{vaultUnlocked ? "🔓" : "🔒"}</span>
-            <span>Vault &amp; Env</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setMigrationModalOpen(true)}
-            className="rounded border border-[#6366F1]/50 bg-[#6366F1]/15 px-2.5 py-1 text-indigo-200 hover:bg-[#6366F1]/25"
-          >
-            Migrate
+            {vaultUnlocked ? "" : "🔒 "}
+            {t("header.vault")}
           </button>
 
           <button
             type="button"
             onClick={() => setRunnerDrawerOpen(true)}
-            className="rounded border border-[#24324E] bg-[#131D33] px-2.5 py-1 text-slate-200 hover:bg-[#1E293B]"
+            className="whitespace-nowrap rounded border border-[#1F2B42] bg-[#141E33] px-2.5 py-1 text-slate-200 hover:bg-[#1B2840] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#22D3EE]/50"
           >
-            Runner
+            {t("header.runner")}
           </button>
 
           <button
             type="button"
             onClick={() => setToolsDrawerOpen(true)}
-            className="rounded border border-[#24324E] bg-[#131D33] px-2.5 py-1 text-slate-200 hover:bg-[#1E293B]"
+            className="whitespace-nowrap rounded border border-[#1F2B42] bg-[#141E33] px-2.5 py-1 text-slate-200 hover:bg-[#1B2840] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#22D3EE]/50"
           >
-            Tools
+            {t("header.tools")}
           </button>
 
           <button
             type="button"
             onClick={() => setAiDrawerOpen(true)}
-            className="flex items-center gap-1.5 rounded border border-[#24324E] bg-[#131D33] px-2.5 py-1 text-slate-200 hover:bg-[#1E293B]"
+            className="whitespace-nowrap rounded border border-[#1F2B42] bg-[#141E33] px-2.5 py-1 text-slate-200 hover:bg-[#1B2840] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#22D3EE]/50"
           >
-            <span>AI</span>
-            <span
-              className={`rounded px-1 font-mono text-[10px] ${
-                workspace.ai_policy === "disabled"
-                  ? "bg-rose-950 text-rose-300"
-                  : workspace.ai_policy === "local_only"
-                    ? "bg-amber-950 text-amber-300"
-                    : "bg-emerald-950 text-emerald-300"
-              }`}
-            >
-              {workspace.ai_policy}
-            </span>
-          </button>
-
-          <button
-            type="button"
-            aria-label="Toggle Light/Dark Theme"
-            onClick={toggleTheme}
-            className="rounded border border-[#24324E] bg-[#131D33] px-2 py-1 text-xs text-slate-300 hover:bg-[#1E293B]"
-            title={`Switch to ${theme === "dark" ? "Light" : "Dark"} Mode`}
-          >
-            {theme === "dark" ? "☀" : "☾"}
+            {t("header.ai")}
           </button>
 
           <button
             type="button"
             onClick={() => setCommandPaletteOpen(true)}
-            className="rounded border border-[#24324E] bg-[#0B1120] px-2 py-1 font-mono text-[11px] text-slate-400 hover:bg-[#131D33] hover:text-slate-200"
-            title="Command Palette (Ctrl/Cmd+K)"
+            className="whitespace-nowrap rounded border border-[#1F2B42] bg-[#0B1120] px-2 py-1 font-mono text-[11px] text-slate-400 hover:bg-[#141E33] hover:text-slate-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#22D3EE]/50"
+            title={t("header.commandPaletteTitle")}
           >
             ⌘K
+          </button>
+
+          <button
+            type="button"
+            aria-label={t("header.settings")}
+            title={t("header.settings")}
+            data-testid="open-settings-btn"
+            onClick={() => setSettingsModalOpen(true)}
+            className="rounded border border-[#1F2B42] bg-[#141E33] px-2 py-1 text-xs text-slate-300 hover:bg-[#1B2840] hover:text-slate-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#22D3EE]/50"
+          >
+            ⚙
           </button>
         </div>
       </header>
 
-      {/* Production Safety Warning Bar */}
+      {/* Production Warning Bar */}
       {isProd && (
         <div
           role="status"
           data-testid="production-env-banner"
-          className="flex items-center justify-between gap-2 border-b border-rose-600/80 bg-rose-950/80 px-4 py-1.5 text-xs font-medium text-rose-100"
+          className="flex items-center justify-between gap-2 border-b border-rose-700/70 bg-rose-950/75 px-3 py-1.5 text-xs text-rose-100"
         >
           <div className="flex items-center gap-2">
             <span className="rounded bg-rose-600 px-1.5 py-0.5 font-mono text-[10px] font-bold uppercase text-white">
-              PRODUCTION ENVIRONMENT
+              {t("prod.badge")}
             </span>
             <span>
-              Active environment <code className="font-mono font-bold">{activeEnv}</code> targets
-              production systems.
-              {teamPolicy.requireProdConfirmation
-                ? " Mutating requests (POST/PUT/PATCH/DELETE) require confirmation."
-                : ""}
+              {t("prod.bannerText", { env: activeEnv })}
+              {teamPolicy.requireProdConfirmation ? t("prod.bannerConfirmNote") : ""}
             </span>
           </div>
           <button
             type="button"
             onClick={() => setActiveEnv(safeFallbackEnv)}
-            className="rounded border border-rose-400/60 bg-rose-900/60 px-2 py-0.5 text-[11px] text-rose-100 hover:bg-rose-800/80"
+            className="shrink-0 whitespace-nowrap rounded border border-rose-500/60 bg-rose-900/60 px-2 py-0.5 text-[11px] text-rose-100 hover:bg-rose-800/80"
           >
-            {safeFallbackEnv === "sandbox" ? "Switch to Sandbox" : `Switch to ${safeFallbackEnv}`}
+            {t("prod.switchEnv", { env: safeFallbackEnv })}
           </button>
         </div>
       )}
@@ -322,27 +301,29 @@ export function App() {
       <div className="flex min-h-0 flex-1 overflow-hidden">
         {sidebarOpen && <Sidebar />}
         <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
-          {/* Multi-Request Tab Bar */}
+          {/* Request Tab Bar */}
           <div
             role="tablist"
-            aria-label="Open Request Tabs"
+            aria-label={t("header.openTabs")}
             data-testid="request-tab-bar"
-            className="radome-surface-elevated flex items-center gap-1 overflow-x-auto border-b border-[#24324E] bg-[#0F172A]/85 px-2 py-1 text-xs"
+            className="radome-surface-elevated flex items-center gap-1 overflow-x-auto border-b border-[#1F2B42] bg-[#0F1626] px-2 py-1 text-xs"
           >
             {tabs.map((tab) => {
               const isActive = tab.id === activeTabId;
               const isDirty = isActive ? activeTabDirty : tab.dirty;
               const tabMethod = isActive ? method : tab.method;
               const tabTitle = isActive ? activeRequestTitle : tab.title;
+              const displayTitle =
+                tabTitle === "Untitled Request" ? t("header.untitledRequest") : tabTitle;
               return (
                 <div
                   key={tab.id}
                   role="tab"
                   aria-selected={isActive}
-                  className={`group flex max-w-48 shrink-0 items-center gap-1.5 rounded-t-md border-b-2 px-2.5 py-1 transition-colors ${
+                  className={`group flex max-w-48 shrink-0 items-center gap-1.5 rounded-t border-b-2 px-2.5 py-1 transition-colors ${
                     isActive
-                      ? "border-[#22D3EE] bg-[#131D33] text-white"
-                      : "border-transparent text-slate-400 hover:bg-[#131D33]/50 hover:text-slate-200"
+                      ? "border-[#22D3EE] bg-[#141E33] text-white"
+                      : "border-transparent text-slate-400 hover:bg-[#141E33]/50 hover:text-slate-200"
                   }`}
                 >
                   <button
@@ -353,10 +334,10 @@ export function App() {
                     <span className="font-mono text-[10px] font-bold text-[#22D3EE]">
                       {tabMethod.slice(0, 4)}
                     </span>
-                    <span className="truncate">{tabTitle}</span>
+                    <span className="truncate">{displayTitle}</span>
                     {isDirty && (
                       <span
-                        aria-label="Unsaved changes"
+                        aria-label={t("header.unsavedChanges")}
                         data-testid="tab-dirty-dot"
                         className="h-1.5 w-1.5 shrink-0 rounded-full bg-[#22D3EE]"
                       />
@@ -364,9 +345,9 @@ export function App() {
                   </button>
                   <button
                     type="button"
-                    aria-label={`Close tab ${tabTitle}`}
+                    aria-label={t("header.closeTab", { title: displayTitle })}
                     onClick={() => closeTab(tab.id)}
-                    className="ml-1 rounded px-1 text-[10px] text-slate-500 hover:bg-[#1E293B] hover:text-slate-200"
+                    className="ml-1 rounded px-1 text-[10px] text-slate-500 hover:bg-[#1F2B42] hover:text-slate-200"
                   >
                     ×
                   </button>
@@ -376,10 +357,12 @@ export function App() {
 
             <button
               type="button"
-              aria-label="New Request Tab"
-              onClick={() => openNewTab({ title: `Request ${tabs.length + 1}` })}
-              className="shrink-0 rounded px-2 py-1 font-mono text-xs text-slate-400 hover:bg-[#131D33] hover:text-[#22D3EE]"
-              title="Open New Request Tab"
+              aria-label={t("header.newTab")}
+              onClick={() =>
+                openNewTab({ title: t("header.defaultRequestTitle", { index: tabs.length + 1 }) })
+              }
+              className="shrink-0 rounded px-2 py-1 font-mono text-xs text-slate-400 hover:bg-[#141E33] hover:text-slate-100"
+              title={t("header.newTab")}
             >
               +
             </button>
@@ -387,14 +370,14 @@ export function App() {
             <button
               type="button"
               onClick={() => void handleSaveActiveRequest()}
-              className="ml-auto shrink-0 rounded border border-[#24324E] bg-[#131D33] px-2 py-0.5 text-[11px] text-slate-200 hover:border-[#22D3EE]/50 hover:text-[#22D3EE]"
-              title="Save Request to Workspace (Cmd/Ctrl+S)"
+              className="ml-auto shrink-0 whitespace-nowrap rounded border border-[#1F2B42] bg-[#141E33] px-2 py-0.5 text-[11px] text-slate-200 hover:border-[#22D3EE]/50 hover:text-[#22D3EE]"
+              title={t("header.saveTitle")}
             >
-              Save (⌘S)
+              {t("header.saveShortcut")}
             </button>
           </div>
 
-          <main className="grid min-h-0 min-w-0 flex-1 grid-cols-1 divide-y divide-[#24324E] lg:grid-cols-2 lg:divide-x lg:divide-y-0">
+          <main className="grid min-h-0 min-w-0 flex-1 grid-cols-1 divide-y divide-[#1F2B42] lg:grid-cols-2 lg:divide-x lg:divide-y-0">
             <RequestPane />
             <ResponsePane />
           </main>
@@ -408,6 +391,7 @@ export function App() {
       <MigrationWizardModal />
       <CollectionRunnerDrawer />
       <ProductionConfirmModal />
+      <SettingsModal />
     </div>
   );
 }

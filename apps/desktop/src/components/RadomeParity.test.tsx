@@ -130,11 +130,13 @@ beforeEach(() => {
   useWorkspaceStore.setState({
     activeEnv: "dev",
     theme: "dark",
+    locale: "en",
     envDrawerOpen: false,
     toolsDrawerOpen: false,
     aiDrawerOpen: false,
     migrationModalOpen: false,
     runnerDrawerOpen: false,
+    settingsModalOpen: false,
     commandPaletteOpen: false,
     migrationPreview: null,
     migrationApplyResult: null,
@@ -166,7 +168,7 @@ afterEach(() => {
 });
 
 describe("Radome Brand, Parity & Security UI", () => {
-  it("renders SplashScreen with unified radome-icon-512.png and fades out once ready", () => {
+  it("renders minimal SplashScreen with unified radome-icon-512.png and fades out once ready", () => {
     vi.useFakeTimers();
     const container = document.createElement("div");
     document.body.appendChild(container);
@@ -181,7 +183,9 @@ describe("Radome Brand, Parity & Security UI", () => {
     expect(splash).not.toBeNull();
     const img = splash?.querySelector("img");
     expect(img?.getAttribute("src")).toBe("/radome-icon-512.png");
-    expect(container.textContent).toContain("Initializing encrypted vault & workspace...");
+    expect(splash?.textContent).toContain("Radome");
+    expect(splash?.textContent).not.toContain("Geodesic");
+    expect(splash?.textContent).not.toContain("Initializing");
 
     act(() => {
       root.render(<SplashScreen ready={true} skip={false} />);
@@ -509,15 +513,31 @@ describe("Radome Brand, Parity & Security UI", () => {
     expect(exportBox?.textContent).toContain("Encrypted Vault: INCLUDED");
   });
 
-  it("runs 1-click Insomnia/Postman Migration Wizard with masked secret detection", async () => {
+  it("hides Migrate from header/sidebar and launches Migration Wizard from Settings modal", async () => {
     const container = mountNode(<App />);
     await flushAsync();
 
+    // Migrate button must NOT clutter header or sidebar by default
+    const header = container.querySelector("header");
+    const sidebar = container.querySelector("aside");
+    expect(header?.textContent).not.toContain("Migrate");
+    expect(sidebar?.textContent).not.toContain("Migrate");
+
+    // Open Settings modal and launch Migration Wizard from Data Migration section
     act(() => {
-      findButton(container, "Migrate Insomnia / Postman").click();
+      (container.querySelector('[data-testid="open-settings-btn"]') as HTMLButtonElement).click();
+    });
+    await flushAsync();
+    expect(container.querySelector('[data-testid="settings-modal"]')).not.toBeNull();
+
+    act(() => {
+      (
+        container.querySelector('[data-testid="settings-open-migration-btn"]') as HTMLButtonElement
+      ).click();
     });
     await flushAsync();
 
+    expect(container.querySelector('[data-testid="settings-modal"]')).toBeNull();
     const modal = container.querySelector('[aria-label="Insomnia and Postman Migration Wizard"]');
     expect(modal).not.toBeNull();
 
@@ -555,6 +575,97 @@ describe("Radome Brand, Parity & Security UI", () => {
     expect(applyResult?.textContent).toContain("1 encrypted vault secret(s)");
   });
 
+  it("toggles JA <-> EN live in SettingsModal across Header, Sidebar, RequestPane, ResponsePane, and Production banner", async () => {
+    const container = mountNode(<App />);
+    await flushAsync();
+
+    // Activate production env so the Production banner is visible
+    const envSelect = container.querySelector(
+      '[aria-label="Active Environment"]',
+    ) as HTMLSelectElement;
+    act(() => {
+      setSelectValue(envSelect, "prod");
+    });
+    expect(container.querySelector('[data-testid="production-env-banner"]')?.textContent).toContain(
+      "targets production",
+    );
+
+    // Open Settings modal and switch to Japanese
+    act(() => {
+      (container.querySelector('[data-testid="open-settings-btn"]') as HTMLButtonElement).click();
+    });
+    await flushAsync();
+
+    act(() => {
+      (container.querySelector('[data-testid="locale-btn-ja"]') as HTMLButtonElement).click();
+    });
+    await flushAsync();
+
+    // Verify Settings modal, Header, Sidebar, Tab bar, RequestPane, ResponsePane, Production banner all switched to Japanese
+    expect(document.documentElement.lang).toBe("ja");
+    expect(container.querySelector('[data-testid="settings-modal"]')?.textContent).toContain("設定");
+    expect(container.querySelector('[data-testid="settings-modal"]')?.textContent).toContain(
+      "データ移行",
+    );
+    expect(container.querySelector('[data-testid="settings-modal"]')?.textContent).toContain(
+      "バージョン",
+    );
+    expect(container.querySelector('[data-testid="request-tab-bar"]')?.textContent).toContain(
+      "無題のリクエスト",
+    );
+    expect(container.querySelector("header")?.textContent).toContain("ランナー");
+    expect(container.querySelector("header")?.textContent).toContain("ツール");
+    expect(container.querySelector("aside")?.textContent).toContain("コレクション");
+    expect(container.querySelector('[data-testid="production-env-banner"]')?.textContent).toContain(
+      "本番対象です",
+    );
+    expect(container.textContent).toContain("送信");
+    expect(container.textContent).toContain("レスポンスはまだありません");
+
+    // Verify Escape closes CommandPalette even without input focus & closes ProductionConfirmModal
+    act(() => {
+      useWorkspaceStore.setState({ settingsModalOpen: false, commandPaletteOpen: true });
+    });
+    expect(container.querySelector('[aria-label="コマンドパレット"]')).not.toBeNull();
+    act(() => {
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    });
+    expect(container.querySelector('[aria-label="コマンドパレット"]')).toBeNull();
+
+    act(() => {
+      useRadomeStore.setState({
+        pendingProdConfirm: { envName: "prod", method: "DELETE", url: "https://prod.invalid/x" },
+      });
+    });
+    expect(container.querySelector('[data-testid="production-confirm-modal"]')).not.toBeNull();
+    act(() => {
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    });
+    expect(container.querySelector('[data-testid="production-confirm-modal"]')).toBeNull();
+
+    // Switch back to English via Settings modal and close with Escape
+    act(() => {
+      (container.querySelector('[data-testid="open-settings-btn"]') as HTMLButtonElement).click();
+    });
+    await flushAsync();
+    act(() => {
+      (container.querySelector('[data-testid="locale-btn-en"]') as HTMLButtonElement).click();
+    });
+    await flushAsync();
+    expect(document.documentElement.lang).toBe("en");
+    expect(container.querySelector("header")?.textContent).toContain("Runner");
+    expect(container.querySelector("aside")?.textContent).toContain("Collections");
+    expect(container.querySelector('[data-testid="request-tab-bar"]')?.textContent).toContain(
+      "Untitled Request",
+    );
+    expect(container.textContent).toContain("No response yet");
+
+    act(() => {
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    });
+    expect(container.querySelector('[data-testid="settings-modal"]')).toBeNull();
+  });
+
   it("generates Swift and Kotlin masked snippets in ToolsDrawer, runs Collection Runner, and toggles Light Mode", async () => {
     useRadomeStore.setState({
       method: "POST",
@@ -569,14 +680,18 @@ describe("Radome Brand, Parity & Security UI", () => {
     const container = mountNode(<App />);
     await flushAsync();
 
-    // Theme toggle (in-memory Zustand, zero localStorage)
+    // Theme toggle via SettingsModal (in-memory Zustand, zero localStorage)
     act(() => {
-      const themeBtn = container.querySelector(
-        '[aria-label="Toggle Light/Dark Theme"]',
-      ) as HTMLButtonElement;
-      themeBtn.click();
+      (container.querySelector('[data-testid="open-settings-btn"]') as HTMLButtonElement).click();
+    });
+    await flushAsync();
+    act(() => {
+      (container.querySelector('[data-testid="theme-btn-light"]') as HTMLButtonElement).click();
     });
     expect(document.documentElement.classList.contains("radome-light")).toBe(true);
+    act(() => {
+      findButton(container, "Close", true).click();
+    });
 
     // ToolsDrawer Swift & Kotlin snippets
     act(() => {

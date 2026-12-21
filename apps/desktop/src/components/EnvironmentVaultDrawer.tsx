@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { isProductionEnvName } from "../lib/responseUtils";
+import { useI18n } from "../lib/useI18n";
 import { useWorkspaceStore } from "../store/useWorkspaceStore";
 import type { TeamPolicyDto, WorkspaceAiPolicy } from "../lib/types";
 
@@ -9,7 +10,7 @@ function envPillClasses(name: string, isProd: boolean, active: boolean): string 
   const lower = name.toLowerCase();
   if (isProd || isProductionEnvName(name)) {
     return active
-      ? "bg-rose-600 text-white ring-1 ring-rose-400"
+      ? "bg-rose-600 text-white"
       : "bg-rose-950/60 text-rose-300 hover:bg-rose-900/60";
   }
   if (lower === "staging" || lower.includes("stage")) {
@@ -24,7 +25,7 @@ function envPillClasses(name: string, isProd: boolean, active: boolean): string 
   }
   return active
     ? "bg-[#22D3EE] text-[#0B1120] font-semibold"
-    : "bg-[#131D33] text-slate-300 hover:bg-[#1E293B]";
+    : "bg-[#141E33] text-slate-300 hover:bg-[#1B2840]";
 }
 
 export function EnvironmentVaultDrawer() {
@@ -63,13 +64,13 @@ export function EnvironmentVaultDrawer() {
     lastTeamBundleImport,
     teamError,
   } = useWorkspaceStore();
+  const { t } = useI18n();
 
   const [tab, setTab] = useState<DrawerTab>("env");
   const [newEnvName, setNewEnvName] = useState("");
   const [newEnvProd, setNewEnvProd] = useState(false);
   const [envSaveStatus, setEnvSaveStatus] = useState<string | null>(null);
 
-  // Vault state
   const [newSecretName, setNewSecretName] = useState("");
   const [newSecretValue, setNewSecretValue] = useState("");
   const [vaultPassphrase, setVaultPassphrase] = useState("");
@@ -78,7 +79,6 @@ export function EnvironmentVaultDrawer() {
   const [nextPass, setNextPass] = useState("");
   const [vaultStatusMsg, setVaultStatusMsg] = useState<string | null>(null);
 
-  // Team state
   const [policyDraft, setPolicyDraft] = useState<TeamPolicyDto>(teamPolicy);
   const [includeEncryptedVault, setIncludeEncryptedVault] = useState(true);
   const [importBundleJson, setImportBundleJson] = useState("");
@@ -142,7 +142,7 @@ export function EnvironmentVaultDrawer() {
 
   const handlePersistEnv = async () => {
     await persistEnvironment(activeEnv);
-    setEnvSaveStatus(`Saved environments/${activeEnv}.yaml`);
+    setEnvSaveStatus(t("env.savedYaml", { env: activeEnv }));
     setTimeout(() => setEnvSaveStatus(null), 2000);
   };
 
@@ -151,7 +151,7 @@ export function EnvironmentVaultDrawer() {
     const ok = await unlockOrInitVault(vaultPassphrase);
     if (ok) {
       setVaultPassphrase("");
-      setVaultStatusMsg("Encrypted vault unlocked.");
+      setVaultStatusMsg(t("env.vault.unlockedMsg"));
     }
   };
 
@@ -161,13 +161,13 @@ export function EnvironmentVaultDrawer() {
       setCurrentPass("");
       setNextPass("");
       setShowRotate(false);
-      setVaultStatusMsg("Vault passphrase rotated & re-encrypted.");
+      setVaultStatusMsg(t("env.vault.rotatedMsg"));
     }
   };
 
   const handleSaveTeamPolicy = async () => {
     await updateTeamPolicy(policyDraft);
-    setTeamSavedMsg("Saved .radome/team-policy.yaml");
+    setTeamSavedMsg(t("env.team.savedPolicy"));
     setTimeout(() => setTeamSavedMsg(null), 2000);
   };
 
@@ -177,69 +177,67 @@ export function EnvironmentVaultDrawer() {
     <div
       role="dialog"
       aria-modal="true"
-      aria-label="Environments and Vault Secrets"
-      className="fixed inset-0 z-40 flex justify-end bg-[#0B1120]/70 backdrop-blur-xs"
+      aria-label={t("env.aria")}
+      className="fixed inset-0 z-40 flex justify-end bg-[#0B1120]/70"
       onClick={() => setEnvDrawerOpen(false)}
     >
       <div
-        className="flex h-full w-full max-w-2xl flex-col border-l border-[#24324E] bg-[#0F172A] text-slate-100 shadow-2xl"
+        className="radome-surface-panel flex h-full w-full max-w-2xl flex-col border-l border-[#1F2B42] bg-[#0F1626] text-slate-100 shadow-xl"
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="flex items-center justify-between border-b border-[#24324E] bg-[#131D33] px-4 py-3">
+        <div className="flex items-center justify-between border-b border-[#1F2B42] px-4 py-3">
           <div>
-            <h2 className="text-sm font-semibold text-slate-100">
-              Environments, Encrypted Vault &amp; Team Sharing
-            </h2>
+            <h2 className="text-sm font-semibold text-slate-100">{t("env.title")}</h2>
             <p className="text-[11px] text-slate-400">
-              Precedence: base &lt; {activeEnv} &lt; folder override &lt; runtime ephemeral
+              {t("env.precedence", { env: activeEnv })}
             </p>
           </div>
           <button
             type="button"
             onClick={() => setEnvDrawerOpen(false)}
-            className="rounded border border-[#24324E] px-2.5 py-1 text-xs text-slate-300 hover:bg-[#1E293B]"
+            className="rounded border border-[#1F2B42] px-2.5 py-1 text-xs text-slate-300 hover:bg-[#141E33]"
           >
-            Close
+            {t("common.close")}
           </button>
         </div>
 
-        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#24324E] px-4 py-2 text-xs">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#1F2B42] px-4 py-2 text-xs">
           <div className="flex gap-1.5">
             <button
               type="button"
               aria-pressed={tab === "env"}
               onClick={() => setTab("env")}
-              className={`rounded px-2.5 py-1 font-medium ${
+              className={`whitespace-nowrap rounded px-2.5 py-1 font-medium ${
                 tab === "env"
-                  ? "bg-[#22D3EE]/20 text-[#22D3EE] ring-1 ring-[#22D3EE]/50"
+                  ? "border-b-2 border-[#22D3EE] bg-[#141E33] text-white"
                   : "text-slate-400 hover:text-slate-200"
               }`}
             >
-              Environments ({environments.length})
+              {t("env.tab.envs", { count: environments.length })}
             </button>
             <button
               type="button"
               aria-pressed={tab === "vault"}
               onClick={() => setTab("vault")}
-              className={`rounded px-2.5 py-1 font-medium ${
+              className={`whitespace-nowrap rounded px-2.5 py-1 font-medium ${
                 tab === "vault"
-                  ? "bg-[#22D3EE]/20 text-[#22D3EE] ring-1 ring-[#22D3EE]/50"
+                  ? "border-b-2 border-[#22D3EE] bg-[#141E33] text-white"
                   : "text-slate-400 hover:text-slate-200"
               }`}
             >
-              Vault Secrets ({vaultSecrets.length})
+              {t("env.tab.vault", { count: vaultSecrets.length })}
             </button>
             <button
               type="button"
               aria-pressed={tab === "team"}
               onClick={() => setTab("team")}
-              className={`rounded px-2.5 py-1 font-medium ${
+              className={`whitespace-nowrap rounded px-2.5 py-1 font-medium ${
                 tab === "team"
-                  ? "bg-[#6366F1]/25 text-indigo-200 ring-1 ring-[#6366F1]/50"
+                  ? "border-b-2 border-[#22D3EE] bg-[#141E33] text-white"
                   : "text-slate-400 hover:text-slate-200"
               }`}
             >
-              Team &amp; Sharing
+              {t("env.tab.team")}
             </button>
           </div>
           <div className="flex flex-wrap items-center gap-1">
@@ -264,32 +262,31 @@ export function EnvironmentVaultDrawer() {
         <div className="min-h-0 flex-1 overflow-auto p-4 text-xs">
           {tab === "env" && (
             <div className="space-y-4">
-              {/* Create new custom environment */}
-              <div className="flex flex-wrap items-center gap-2 rounded-lg border border-[#24324E] bg-[#131D33]/60 p-2.5">
+              <div className="flex flex-wrap items-center gap-2 rounded border border-[#1F2B42] bg-[#141E33]/50 p-2.5">
                 <input
                   type="text"
-                  aria-label="New environment name"
+                  aria-label={t("env.newNameAria")}
                   value={newEnvName}
                   onChange={(e) => setNewEnvName(e.target.value)}
-                  placeholder="New env name (e.g. qa, eu-prod)"
-                  className="min-w-0 flex-1 rounded border border-[#24324E] bg-[#0B1120] px-2 py-1 font-mono text-xs text-slate-100"
+                  placeholder={t("env.newNamePlaceholder")}
+                  className="radome-input min-w-0 flex-1 rounded border border-[#1F2B42] bg-[#0B1120] px-2 py-1 font-mono text-xs text-slate-100"
                 />
                 <label className="flex items-center gap-1.5 text-[11px] text-rose-300">
                   <input
                     type="checkbox"
-                    aria-label="Mark new environment as production"
+                    aria-label={t("env.markProdAria")}
                     checked={newEnvProd}
                     onChange={(e) => setNewEnvProd(e.target.checked)}
                     className="accent-rose-500"
                   />
-                  Production
+                  {t("env.production")}
                 </label>
                 <button
                   type="button"
                   onClick={() => void handleCreateEnv()}
-                  className="rounded bg-[#22D3EE] px-2.5 py-1 font-semibold text-[#0B1120] hover:bg-cyan-300"
+                  className="whitespace-nowrap rounded bg-[#22D3EE] px-2.5 py-1 font-semibold text-[#0B1120] hover:bg-cyan-300"
                 >
-                  + Create Env
+                  {t("env.createBtn")}
                 </button>
               </div>
 
@@ -297,42 +294,42 @@ export function EnvironmentVaultDrawer() {
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex items-center gap-2">
                     <span className="font-medium text-slate-200">
-                      Layer:{" "}
+                      {t("env.layer")}{" "}
                       <span className="font-mono text-[#22D3EE]">{activeEnv}</span>
                     </span>
-                    <label className="flex items-center gap-1 rounded border border-[#24324E] bg-[#0B1120] px-2 py-0.5 text-[11px] text-slate-300">
+                    <label className="flex items-center gap-1 rounded border border-[#1F2B42] bg-[#0B1120] px-2 py-0.5 text-[11px] text-slate-300">
                       <input
                         type="checkbox"
-                        aria-label="Toggle production guard for environment"
+                        aria-label={t("env.toggleProdAria")}
                         checked={activeIsProd}
                         onChange={() => void toggleEnvironmentProduction(activeEnv)}
                         className="accent-rose-500"
                       />
-                      <span>isProduction</span>
+                      <span>{t("env.production")}</span>
                     </label>
                   </div>
                   <div className="flex items-center gap-1.5">
                     <button
                       type="button"
                       onClick={() => addEnvVariable(activeEnv)}
-                      className="rounded border border-[#24324E] px-2 py-0.5 text-[11px] text-slate-200 hover:bg-[#1E293B]"
+                      className="whitespace-nowrap rounded border border-[#1F2B42] px-2 py-0.5 text-[11px] text-slate-200 hover:bg-[#141E33]"
                     >
-                      + Add Variable
+                      {t("env.addVar")}
                     </button>
                     <button
                       type="button"
                       onClick={() => void handlePersistEnv()}
-                      className="rounded bg-[#6366F1] px-2.5 py-0.5 text-[11px] font-medium text-white hover:bg-indigo-500"
+                      className="whitespace-nowrap rounded border border-[#1F2B42] bg-[#141E33] px-2.5 py-0.5 text-[11px] font-medium text-slate-100 hover:border-[#22D3EE]/60"
                     >
-                      Save YAML
+                      {t("env.saveYaml")}
                     </button>
                     {activeEnv !== "base" && (
                       <button
                         type="button"
                         onClick={() => void removeEnvironment(activeEnv)}
-                        className="rounded px-2 py-0.5 text-[11px] text-rose-300 hover:bg-rose-950/60"
+                        className="whitespace-nowrap rounded px-2 py-0.5 text-[11px] text-rose-300 hover:bg-rose-950/60"
                       >
-                        Delete Env
+                        {t("env.deleteEnv")}
                       </button>
                     )}
                   </div>
@@ -358,7 +355,7 @@ export function EnvironmentVaultDrawer() {
                         value={v.key}
                         onChange={(e) => updateEnvVariable(v.id, { key: e.target.value })}
                         placeholder="KEY"
-                        className="w-1/3 rounded border border-[#24324E] bg-[#0B1120] px-2 py-1 font-mono text-xs text-slate-100"
+                        className="radome-input w-1/3 rounded border border-[#1F2B42] bg-[#0B1120] px-2 py-1 font-mono text-xs text-slate-100"
                       />
                       <input
                         type="text"
@@ -366,29 +363,29 @@ export function EnvironmentVaultDrawer() {
                         value={v.value}
                         onChange={(e) => updateEnvVariable(v.id, { value: e.target.value })}
                         placeholder="value"
-                        className="flex-1 rounded border border-[#24324E] bg-[#0B1120] px-2 py-1 font-mono text-xs text-slate-100"
+                        className="radome-input flex-1 rounded border border-[#1F2B42] bg-[#0B1120] px-2 py-1 font-mono text-xs text-slate-100"
                       />
                       <button
                         type="button"
                         onClick={() => removeEnvVariable(v.id)}
-                        className="rounded px-2 py-1 text-slate-400 hover:bg-[#1E293B] hover:text-slate-200"
+                        className="whitespace-nowrap rounded px-2 py-1 text-slate-400 hover:bg-[#141E33] hover:text-slate-200"
                       >
-                        Remove
+                        {t("common.remove")}
                       </button>
                     </div>
                   ))}
               </div>
 
-              <div className="rounded-lg border border-[#24324E] bg-[#0B1120]/70 p-3">
-                <div className="mb-2 text-[11px] font-semibold uppercase tracking-wide text-slate-400">
-                  Effective Merged Preview ({`{{ env.* }}`})
+              <div className="rounded border border-[#1F2B42] bg-[#0B1120]/70 p-3">
+                <div className="mb-2 text-[11px] font-semibold text-slate-400">
+                  {t("env.mergedPreview")}
                 </div>
                 <div className="space-y-1 font-mono text-[11px]">
                   {Array.from(resolvedPreview.entries()).map(([k, meta]) => (
                     <div key={k} className="flex items-center justify-between gap-2">
                       <span className="text-[#22D3EE]">{k}</span>
                       <span className="truncate text-slate-200">{meta.value}</span>
-                      <span className="shrink-0 rounded bg-[#131D33] px-1.5 py-0.5 text-[10px] text-slate-400">
+                      <span className="shrink-0 rounded bg-[#141E33] px-1.5 py-0.5 text-[10px] text-slate-400">
                         {meta.source}
                       </span>
                     </div>
@@ -400,62 +397,58 @@ export function EnvironmentVaultDrawer() {
 
           {tab === "vault" && (
             <div className="space-y-4">
-              {/* Encrypted Vault Status & Passphrase Controls */}
               <div
                 data-testid="vault-status-card"
-                className={`space-y-2.5 rounded-lg border p-3 ${
+                className={`space-y-2.5 rounded border p-3 ${
                   isVaultUnlocked
-                    ? "border-emerald-800/70 bg-emerald-950/25"
-                    : "border-amber-700/70 bg-amber-950/25"
+                    ? "border-emerald-800/70 bg-emerald-950/20"
+                    : "border-amber-700/70 bg-amber-950/20"
                 }`}
               >
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex items-center gap-2">
                     <span
                       data-testid="vault-lock-state"
-                      className={`rounded-full px-2 py-0.5 font-mono text-[10px] font-bold uppercase ${
+                      className={`rounded px-2 py-0.5 font-mono text-[10px] font-semibold ${
                         isVaultUnlocked
-                          ? "bg-emerald-500/20 text-emerald-300 ring-1 ring-emerald-500/50"
-                          : "bg-amber-500/20 text-amber-300 ring-1 ring-amber-500/50"
+                          ? "bg-emerald-500/20 text-emerald-300"
+                          : "bg-amber-500/20 text-amber-300"
                       }`}
                     >
-                      {isVaultUnlocked ? "Unlocked" : "Locked"}
+                      {isVaultUnlocked ? t("env.vault.unlocked") : t("env.vault.locked")}
                     </span>
                     <span className="font-mono text-[11px] text-slate-200">
                       {vaultStatus?.vaultPath ?? ".radome/secrets.vault.enc"}
                     </span>
                   </div>
-                  <span className="rounded bg-[#131D33] px-2 py-0.5 font-mono text-[10px] text-cyan-300">
+                  <span className="rounded bg-[#141E33] px-2 py-0.5 font-mono text-[10px] text-slate-300">
                     {vaultStatus?.kdfSummary ?? "Argon2id + XChaCha20-Poly1305"}
                   </span>
                 </div>
 
-                <div className="text-[11px] text-slate-300">
-                  Secrets are encrypted at rest with Argon2id + XChaCha20-Poly1305 and zeroized on lock — never written to plaintext Git YAML or browser storage. Reference via{" "}
-                  <code className="font-mono text-cyan-300">{`{{ secret.NAME }}`}</code>.
-                </div>
+                <div className="text-[11px] text-slate-400">{t("env.vault.desc")}</div>
 
                 <div className="flex flex-wrap items-center gap-2">
                   {!isVaultUnlocked ? (
                     <>
                       <input
                         type="password"
-                        aria-label="Vault passphrase"
+                        aria-label={t("env.vault.passphraseAria")}
                         value={vaultPassphrase}
                         onChange={(e) => setVaultPassphrase(e.target.value)}
                         placeholder={
                           vaultStatus?.exists
-                            ? "Enter passphrase to unlock vault..."
-                            : "Create passphrase to initialize vault..."
+                            ? t("env.vault.passphraseUnlockPlaceholder")
+                            : t("env.vault.passphraseInitPlaceholder")
                         }
-                        className="min-w-0 flex-1 rounded border border-[#24324E] bg-[#0B1120] px-2.5 py-1.5 font-mono text-xs text-slate-100"
+                        className="radome-input min-w-0 flex-1 rounded border border-[#1F2B42] bg-[#0B1120] px-2.5 py-1.5 font-mono text-xs text-slate-100"
                       />
                       <button
                         type="button"
                         onClick={() => void handleUnlockVault()}
-                        className="rounded bg-[#22D3EE] px-3 py-1.5 font-semibold text-[#0B1120] hover:bg-cyan-300"
+                        className="whitespace-nowrap rounded bg-[#22D3EE] px-3 py-1.5 font-semibold text-[#0B1120] hover:bg-cyan-300"
                       >
-                        {vaultStatus?.exists ? "Unlock Vault" : "Initialize Vault"}
+                        {vaultStatus?.exists ? t("env.vault.unlock") : t("env.vault.init")}
                       </button>
                     </>
                   ) : (
@@ -463,45 +456,45 @@ export function EnvironmentVaultDrawer() {
                       <button
                         type="button"
                         onClick={() => void lockVault()}
-                        className="rounded border border-amber-700/80 bg-amber-950/50 px-3 py-1 font-medium text-amber-200 hover:bg-amber-900/50"
+                        className="whitespace-nowrap rounded border border-amber-700/80 bg-amber-950/50 px-3 py-1 font-medium text-amber-200 hover:bg-amber-900/50"
                       >
-                        Lock Vault
+                        {t("env.vault.lock")}
                       </button>
                       <button
                         type="button"
                         onClick={() => setShowRotate((v) => !v)}
-                        className="rounded border border-[#24324E] bg-[#131D33] px-3 py-1 text-slate-200 hover:bg-[#1E293B]"
+                        className="whitespace-nowrap rounded border border-[#1F2B42] bg-[#141E33] px-3 py-1 text-slate-200 hover:bg-[#1B2840]"
                       >
-                        Rotate Passphrase
+                        {t("env.vault.rotate")}
                       </button>
                     </>
                   )}
                 </div>
 
                 {showRotate && isVaultUnlocked && (
-                  <div className="grid grid-cols-1 gap-2 rounded border border-[#24324E] bg-[#0B1120] p-2.5 sm:grid-cols-3">
+                  <div className="grid grid-cols-1 gap-2 rounded border border-[#1F2B42] bg-[#0B1120] p-2.5 sm:grid-cols-3">
                     <input
                       type="password"
                       aria-label="Current vault passphrase"
                       value={currentPass}
                       onChange={(e) => setCurrentPass(e.target.value)}
-                      placeholder="Current passphrase"
-                      className="rounded border border-[#24324E] bg-[#131D33] px-2 py-1 font-mono"
+                      placeholder={t("env.vault.currentPass")}
+                      className="radome-input rounded border border-[#1F2B42] bg-[#141E33] px-2 py-1 font-mono"
                     />
                     <input
                       type="password"
                       aria-label="New vault passphrase"
                       value={nextPass}
                       onChange={(e) => setNextPass(e.target.value)}
-                      placeholder="New passphrase (8+ chars)"
-                      className="rounded border border-[#24324E] bg-[#131D33] px-2 py-1 font-mono"
+                      placeholder={t("env.vault.newPass")}
+                      className="radome-input rounded border border-[#1F2B42] bg-[#141E33] px-2 py-1 font-mono"
                     />
                     <button
                       type="button"
                       onClick={() => void handleRotatePassphrase()}
-                      className="rounded bg-[#6366F1] px-2.5 py-1 font-medium text-white hover:bg-indigo-500"
+                      className="rounded border border-[#1F2B42] bg-[#141E33] px-2.5 py-1 font-medium text-slate-100 hover:border-[#22D3EE]/60"
                     >
-                      Re-Encrypt Vault
+                      {t("env.vault.reencrypt")}
                     </button>
                   </div>
                 )}
@@ -526,23 +519,23 @@ export function EnvironmentVaultDrawer() {
                   aria-label="New secret name"
                   value={newSecretName}
                   onChange={(e) => setNewSecretName(e.target.value)}
-                  placeholder="SECRET_NAME"
-                  className="w-1/3 rounded border border-[#24324E] bg-[#0B1120] px-2 py-1.5 font-mono text-xs text-slate-100"
+                  placeholder={t("env.vault.secretNamePlaceholder")}
+                  className="radome-input w-1/3 rounded border border-[#1F2B42] bg-[#0B1120] px-2 py-1.5 font-mono text-xs text-slate-100"
                 />
                 <input
                   type="password"
                   aria-label="New secret value"
                   value={newSecretValue}
                   onChange={(e) => setNewSecretValue(e.target.value)}
-                  placeholder="Secret value"
-                  className="flex-1 rounded border border-[#24324E] bg-[#0B1120] px-2 py-1.5 font-mono text-xs text-slate-100"
+                  placeholder={t("env.vault.secretValuePlaceholder")}
+                  className="radome-input flex-1 rounded border border-[#1F2B42] bg-[#0B1120] px-2 py-1.5 font-mono text-xs text-slate-100"
                 />
                 <button
                   type="button"
                   onClick={() => void handleAddSecret()}
-                  className="rounded bg-[#22D3EE] px-3 py-1.5 font-semibold text-[#0B1120] hover:bg-cyan-300"
+                  className="whitespace-nowrap rounded bg-[#22D3EE] px-3 py-1.5 font-semibold text-[#0B1120] hover:bg-cyan-300"
                 >
-                  Save
+                  {t("common.save")}
                 </button>
               </div>
 
@@ -552,7 +545,7 @@ export function EnvironmentVaultDrawer() {
                   return (
                     <div
                       key={secret.name}
-                      className="flex items-center justify-between gap-2 rounded-lg border border-[#24324E] bg-[#131D33]/70 px-3 py-2"
+                      className="flex items-center justify-between gap-2 rounded border border-[#1F2B42] bg-[#141E33]/50 px-3 py-2"
                     >
                       <div className="min-w-0">
                         <div className="font-mono font-semibold text-slate-100">{secret.name}</div>
@@ -564,16 +557,16 @@ export function EnvironmentVaultDrawer() {
                         <button
                           type="button"
                           onClick={() => void toggleRevealSecret(secret.name)}
-                          className="rounded border border-[#24324E] px-2 py-1 text-[11px] text-slate-200 hover:bg-[#1E293B]"
+                          className="whitespace-nowrap rounded border border-[#1F2B42] px-2 py-1 text-[11px] text-slate-200 hover:bg-[#1B2840]"
                         >
-                          {revealed !== undefined ? "Hide" : "Reveal"}
+                          {revealed !== undefined ? t("env.vault.hide") : t("env.vault.reveal")}
                         </button>
                         <button
                           type="button"
                           onClick={() => void removeVaultSecret(secret.name)}
-                          className="rounded px-2 py-1 text-[11px] text-rose-300 hover:bg-rose-950/60"
+                          className="whitespace-nowrap rounded px-2 py-1 text-[11px] text-rose-300 hover:bg-rose-950/60"
                         >
-                          Delete
+                          {t("common.delete")}
                         </button>
                       </div>
                     </div>
@@ -585,9 +578,7 @@ export function EnvironmentVaultDrawer() {
 
           {tab === "team" && (
             <div className="space-y-4">
-              <div className="rounded-lg border border-cyan-800/60 bg-cyan-950/25 p-3 text-[11px] text-cyan-100">
-                <strong>Zero Plaintext Secrets Guarantee:</strong> Team bundles export workspace YAML, `.radome/team-policy.yaml`, collections, and environments with `$secret:` placeholders only — optionally attaching the already-encrypted `.radome/secrets.vault.enc` ciphertext.
-              </div>
+              <div className="text-[11px] text-slate-400">{t("env.team.note")}</div>
 
               {teamError && (
                 <div
@@ -598,18 +589,17 @@ export function EnvironmentVaultDrawer() {
                 </div>
               )}
 
-              {/* Team Policy Editor */}
-              <div className="space-y-2.5 rounded-lg border border-[#24324E] bg-[#131D33]/60 p-3">
+              <div className="space-y-2.5 rounded border border-[#1F2B42] bg-[#141E33]/50 p-3">
                 <div className="flex items-center justify-between">
                   <span className="font-semibold text-slate-100">
-                    Team Policy (`.radome/team-policy.yaml`)
+                    {t("env.team.policyHeading")}
                   </span>
                   <button
                     type="button"
                     onClick={() => void handleSaveTeamPolicy()}
-                    className="rounded bg-[#6366F1] px-3 py-1 font-medium text-white hover:bg-indigo-500"
+                    className="whitespace-nowrap rounded border border-[#1F2B42] bg-[#141E33] px-3 py-1 font-medium text-slate-100 hover:border-[#22D3EE]/60"
                   >
-                    Save Policy
+                    {t("env.team.savePolicy")}
                   </button>
                 </div>
                 {teamSavedMsg && (
@@ -617,7 +607,7 @@ export function EnvironmentVaultDrawer() {
                 )}
                 <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                   <label className="flex flex-col gap-1">
-                    <span className="text-[11px] text-slate-400">Team Name</span>
+                    <span className="text-[11px] text-slate-400">{t("env.team.teamName")}</span>
                     <input
                       type="text"
                       aria-label="Team name"
@@ -625,11 +615,11 @@ export function EnvironmentVaultDrawer() {
                       onChange={(e) =>
                         setPolicyDraft({ ...policyDraft, teamName: e.target.value })
                       }
-                      className="rounded border border-[#24324E] bg-[#0B1120] px-2 py-1 text-slate-100"
+                      className="radome-input rounded border border-[#1F2B42] bg-[#0B1120] px-2 py-1 text-slate-100"
                     />
                   </label>
                   <label className="flex flex-col gap-1">
-                    <span className="text-[11px] text-slate-400">Organization</span>
+                    <span className="text-[11px] text-slate-400">{t("env.team.organization")}</span>
                     <input
                       type="text"
                       aria-label="Team organization"
@@ -637,11 +627,11 @@ export function EnvironmentVaultDrawer() {
                       onChange={(e) =>
                         setPolicyDraft({ ...policyDraft, organization: e.target.value })
                       }
-                      className="rounded border border-[#24324E] bg-[#0B1120] px-2 py-1 text-slate-100"
+                      className="radome-input rounded border border-[#1F2B42] bg-[#0B1120] px-2 py-1 text-slate-100"
                     />
                   </label>
                   <label className="flex flex-col gap-1">
-                    <span className="text-[11px] text-slate-400">AI Policy Floor</span>
+                    <span className="text-[11px] text-slate-400">{t("env.team.aiPolicy")}</span>
                     <select
                       aria-label="Team AI Policy"
                       value={policyDraft.aiPolicy}
@@ -651,7 +641,7 @@ export function EnvironmentVaultDrawer() {
                           aiPolicy: e.target.value as WorkspaceAiPolicy,
                         })
                       }
-                      className="rounded border border-[#24324E] bg-[#0B1120] px-2 py-1 font-mono text-slate-100"
+                      className="radome-input rounded border border-[#1F2B42] bg-[#0B1120] px-2 py-1 font-mono text-slate-100"
                     >
                       <option value="disabled">disabled</option>
                       <option value="local_only">local_only</option>
@@ -671,11 +661,11 @@ export function EnvironmentVaultDrawer() {
                       }
                       className="accent-rose-500"
                     />
-                    <span>Require Production Confirmation Guard</span>
+                    <span>{t("env.team.prodGuard")}</span>
                   </label>
                 </div>
                 <label className="flex flex-col gap-1">
-                  <span className="text-[11px] text-slate-400">Shared Team Notes</span>
+                  <span className="text-[11px] text-slate-400">{t("env.team.notes")}</span>
                   <textarea
                     aria-label="Shared team notes"
                     rows={2}
@@ -683,14 +673,13 @@ export function EnvironmentVaultDrawer() {
                     onChange={(e) =>
                       setPolicyDraft({ ...policyDraft, sharedNotes: e.target.value })
                     }
-                    className="rounded border border-[#24324E] bg-[#0B1120] p-2 font-mono text-[11px] text-slate-100"
+                    className="radome-input rounded border border-[#1F2B42] bg-[#0B1120] p-2 font-mono text-[11px] text-slate-100"
                   />
                 </label>
               </div>
 
-              {/* Export Team Bundle */}
-              <div className="space-y-2.5 rounded-lg border border-[#24324E] bg-[#131D33]/60 p-3">
-                <div className="font-semibold text-slate-100">Export Shareable Team Bundle</div>
+              <div className="space-y-2.5 rounded border border-[#1F2B42] bg-[#141E33]/50 p-3">
+                <div className="font-semibold text-slate-100">{t("env.team.exportHeading")}</div>
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <label className="flex items-center gap-2 text-slate-200">
                     <input
@@ -700,14 +689,14 @@ export function EnvironmentVaultDrawer() {
                       onChange={(e) => setIncludeEncryptedVault(e.target.checked)}
                       className="accent-[#22D3EE]"
                     />
-                    <span>Include encrypted `secrets.vault.enc` (ciphertext only)</span>
+                    <span>{t("env.team.includeVault")}</span>
                   </label>
                   <button
                     type="button"
                     onClick={() => void runExportTeamBundle(includeEncryptedVault)}
-                    className="rounded bg-[#22D3EE] px-3 py-1.5 font-semibold text-[#0B1120] hover:bg-cyan-300"
+                    className="whitespace-nowrap rounded bg-[#22D3EE] px-3 py-1.5 font-semibold text-[#0B1120] hover:bg-cyan-300"
                   >
-                    Export Team Bundle
+                    {t("env.team.exportBtn")}
                   </button>
                 </div>
                 {lastTeamBundleExport && (
@@ -716,10 +705,14 @@ export function EnvironmentVaultDrawer() {
                     className="space-y-1.5 rounded border border-emerald-800/60 bg-[#0B1120] p-2.5 font-mono text-[11px]"
                   >
                     <div className="text-emerald-300">
-                      Exported {lastTeamBundleExport.requestCount} req(s),{" "}
-                      {lastTeamBundleExport.environmentCount} env(s),{" "}
-                      {lastTeamBundleExport.redactedSecretCount} secret(s) redacted | Encrypted Vault:{" "}
-                      {lastTeamBundleExport.includesEncryptedVault ? "INCLUDED" : "EXCLUDED"}
+                      {t("env.team.exportSummary", {
+                        reqs: lastTeamBundleExport.requestCount,
+                        envs: lastTeamBundleExport.environmentCount,
+                        redacted: lastTeamBundleExport.redactedSecretCount,
+                        vault: lastTeamBundleExport.includesEncryptedVault
+                          ? t("env.team.included")
+                          : t("env.team.excluded"),
+                      })}
                     </div>
                     <pre className="max-h-32 overflow-auto text-[10px] text-slate-300">
                       {lastTeamBundleExport.bundleJson}
@@ -728,16 +721,15 @@ export function EnvironmentVaultDrawer() {
                 )}
               </div>
 
-              {/* Import Team Bundle */}
-              <div className="space-y-2 rounded-lg border border-[#24324E] bg-[#131D33]/60 p-3">
-                <div className="font-semibold text-slate-100">Import Team Bundle</div>
+              <div className="space-y-2 rounded border border-[#1F2B42] bg-[#141E33]/50 p-3">
+                <div className="font-semibold text-slate-100">{t("env.team.importHeading")}</div>
                 <textarea
                   aria-label="Team bundle JSON"
                   rows={3}
                   value={importBundleJson}
                   onChange={(e) => setImportBundleJson(e.target.value)}
-                  placeholder="Paste exported Radome Team Bundle JSON..."
-                  className="w-full rounded border border-[#24324E] bg-[#0B1120] p-2 font-mono text-[11px] text-slate-100"
+                  placeholder={t("env.team.importPlaceholder")}
+                  className="radome-input w-full rounded border border-[#1F2B42] bg-[#0B1120] p-2 font-mono text-[11px] text-slate-100"
                 />
                 <div className="flex items-center justify-between gap-2">
                   <label className="flex items-center gap-2 text-slate-300">
@@ -745,17 +737,17 @@ export function EnvironmentVaultDrawer() {
                       type="checkbox"
                       checked={overwriteExisting}
                       onChange={(e) => setOverwriteExisting(e.target.checked)}
-                      className="accent-[#6366F1]"
+                      className="accent-[#22D3EE]"
                     />
-                    <span>Overwrite existing files</span>
+                    <span>{t("env.team.overwrite")}</span>
                   </label>
                   <button
                     type="button"
                     disabled={!importBundleJson.trim()}
                     onClick={() => void runImportTeamBundle(importBundleJson, overwriteExisting)}
-                    className="rounded bg-[#6366F1] px-3 py-1.5 font-medium text-white hover:bg-indigo-500 disabled:opacity-40"
+                    className="whitespace-nowrap rounded border border-[#1F2B42] bg-[#141E33] px-3 py-1.5 font-medium text-slate-100 hover:border-[#22D3EE]/60 disabled:opacity-40"
                   >
-                    Import Team Bundle
+                    {t("env.team.importBtn")}
                   </button>
                 </div>
                 {lastTeamBundleImport && (
@@ -763,9 +755,13 @@ export function EnvironmentVaultDrawer() {
                     data-testid="team-bundle-import-result"
                     className="rounded border border-emerald-800/60 bg-emerald-950/30 p-2 font-mono text-[11px] text-emerald-200"
                   >
-                    Imported {lastTeamBundleImport.requestsImported} req(s),{" "}
-                    {lastTeamBundleImport.environmentsImported} env(s), vault:{" "}
-                    {lastTeamBundleImport.encryptedVaultImported ? "imported" : "skipped"}.
+                    {t("env.team.importSummary", {
+                      reqs: lastTeamBundleImport.requestsImported,
+                      envs: lastTeamBundleImport.environmentsImported,
+                      vault: lastTeamBundleImport.encryptedVaultImported
+                        ? t("env.team.vaultImported")
+                        : t("env.team.vaultSkipped"),
+                    })}
                   </div>
                 )}
               </div>

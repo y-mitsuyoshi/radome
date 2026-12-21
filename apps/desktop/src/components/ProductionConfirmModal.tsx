@@ -1,7 +1,21 @@
+import { useEffect } from "react";
+import { useI18n } from "../lib/useI18n";
 import { useRadomeStore } from "../store/useRadomeStore";
 
 export function ProductionConfirmModal() {
   const { pendingProdConfirm, confirmProdSend, cancelProdSend } = useRadomeStore();
+  const { t } = useI18n();
+
+  useEffect(() => {
+    if (!pendingProdConfirm) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        cancelProdSend();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [pendingProdConfirm, cancelProdSend]);
 
   if (!pendingProdConfirm) {
     return null;
@@ -11,50 +25,45 @@ export function ProductionConfirmModal() {
     <div
       role="dialog"
       aria-modal="true"
-      aria-label="Production Environment Confirmation"
+      aria-label={t("prod.modalAria")}
       data-testid="production-confirm-modal"
-      className="fixed inset-0 z-50 flex items-center justify-center bg-[#0B1120]/80 p-4 backdrop-blur-sm"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-[#0B1120]/80 p-4"
       onClick={cancelProdSend}
     >
       <div
-        className="w-full max-w-md overflow-hidden rounded-xl border border-rose-600/80 bg-[#0F172A] shadow-2xl shadow-rose-950/60"
+        className="radome-surface-panel w-full max-w-md overflow-hidden rounded-lg border border-rose-700/80 bg-[var(--radome-surface)] text-[var(--radome-text)] shadow-xl"
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="border-b border-rose-800/70 bg-rose-950/60 px-4 py-3">
-          <div className="flex items-center gap-2 text-sm font-bold text-rose-200">
-            <span className="rounded bg-rose-600 px-1.5 py-0.5 font-mono text-[10px] uppercase text-white">
-              PRODUCTION
+        <div className="border-b border-rose-800/70 bg-rose-950/70 px-4 py-3">
+          <div className="flex items-center gap-2 text-sm font-semibold text-rose-100">
+            <span className="rounded bg-rose-600 px-1.5 py-0.5 font-mono text-[10px] font-bold uppercase text-white">
+              {t("prod.badge")}
             </span>
-            <span>Confirm Mutating Request</span>
+            <span>{t("prod.modalTitle")}</span>
           </div>
         </div>
-        <div className="space-y-3 p-4 text-xs text-slate-200">
-          <p className="text-slate-300">
-            Active environment{" "}
-            <span className="font-mono font-semibold text-rose-300">
-              {pendingProdConfirm.envName}
-            </span>{" "}
-            is protected by team policy (<code className="font-mono">requireProdConfirmation</code>).
-            Review target before sending:
+        <div className="space-y-3 p-4 text-xs">
+          <p className="text-[var(--radome-muted)]">
+            {t("prod.modalBody", { env: pendingProdConfirm.envName })}
           </p>
-          <div className="rounded border border-[#24324E] bg-[#0B1120] p-2.5 font-mono text-[11px]">
+          <div className="rounded border border-[var(--radome-border)] bg-[var(--radome-canvas)] p-2.5 font-mono text-[11px]">
             <span className="mr-2 font-bold text-rose-400">{pendingProdConfirm.method}</span>
-            <span className="break-all text-slate-100">{pendingProdConfirm.url}</span>
+            <span className="break-all text-[var(--radome-text)]">{pendingProdConfirm.url}</span>
           </div>
           <div className="flex justify-end gap-2 pt-2">
             <button
               type="button"
               onClick={cancelProdSend}
-              className="rounded border border-[#24324E] px-3 py-1.5 text-slate-300 hover:bg-[#1E293B]"
+              className="rounded border border-[var(--radome-border)] px-3 py-1.5 text-[var(--radome-text)] hover:bg-[var(--radome-elevated)]"
             >
-              Cancel
+              {t("common.cancel")}
             </button>
             <button
               type="button"
               onClick={() => void confirmProdSend()}
               className="rounded bg-rose-600 px-3.5 py-1.5 font-semibold text-white hover:bg-rose-500"
             >
-              Confirm &amp; Send to Production
+              {t("prod.modalConfirm")}
             </button>
           </div>
         </div>

@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { useI18n } from "../lib/useI18n";
 import { useRadomeStore } from "../store/useRadomeStore";
 import { useWorkspaceStore } from "../store/useWorkspaceStore";
 import type { CollectionNode, CollectionRequestItem, ProtocolKind } from "../lib/types";
@@ -50,8 +51,6 @@ export function Sidebar() {
     tree,
     sidebarFilter,
     setSidebarFilter,
-    setCommandPaletteOpen,
-    setMigrationModalOpen,
     setRunnerDrawerOpen,
     setRunnerFolderPath,
     initWorkspace,
@@ -69,6 +68,7 @@ export function Sidebar() {
     inspectHistoryEntry,
     setDiffBaselineId,
   } = useRadomeStore();
+  const { t } = useI18n();
 
   const [collapsedFolders, setCollapsedFolders] = useState<Set<string>>(() => new Set());
   const [wsModalMode, setWsModalMode] = useState<"closed" | "init" | "open">("closed");
@@ -116,7 +116,7 @@ export function Sidebar() {
     const item: CollectionRequestItem = {
       id,
       kind: "request",
-      name: "New HTTP Request",
+      name: t("sidebar.newRequestName"),
       protocol: "http",
       method: "GET",
       url: "{{ env.BASE_URL }}/v1/resource",
@@ -156,7 +156,7 @@ export function Sidebar() {
         <div key={node.id}>
           <div
             style={{ paddingLeft: `${8 + depth * 12}px` }}
-            className="group flex w-full items-center gap-1 rounded px-2 py-1 text-left text-xs font-medium text-slate-300 hover:bg-[#131D33]"
+            className="group flex w-full items-center gap-1 rounded px-2 py-1 text-left text-xs font-medium text-slate-300 hover:bg-[#141E33]"
           >
             <button
               type="button"
@@ -169,14 +169,14 @@ export function Sidebar() {
             </button>
             <button
               type="button"
-              title={`Run folder "${node.name}"`}
+              title={t("sidebar.runFolderTitle", { name: node.name })}
               onClick={() => {
                 setRunnerFolderPath(node.relativePath ?? node.name);
                 setRunnerDrawerOpen(true);
               }}
-              className="hidden rounded bg-[#22D3EE]/15 px-1.5 py-0.5 text-[10px] text-[#22D3EE] hover:bg-[#22D3EE]/25 group-hover:inline-block"
+              className="hidden whitespace-nowrap rounded bg-[#141E33] px-1.5 py-0.5 text-[10px] text-slate-200 hover:text-[#22D3EE] group-hover:inline-block"
             >
-              Run
+              {t("common.run")}
             </button>
           </div>
           {!isCollapsed && (
@@ -194,12 +194,12 @@ export function Sidebar() {
       <div
         key={node.id}
         style={{ paddingLeft: `${10 + depth * 12}px` }}
-        className="group flex w-full items-center gap-1 rounded px-1.5 py-1 text-xs text-slate-300 hover:bg-[#131D33] hover:text-white"
+        className="group flex w-full items-center gap-1 rounded px-1.5 py-1 text-xs text-slate-300 hover:bg-[#141E33] hover:text-white"
       >
         {isRenaming ? (
           <input
             type="text"
-            aria-label="Rename request"
+            aria-label={t("sidebar.renameAria")}
             value={renameDraft}
             onChange={(e) => setRenameDraft(e.target.value)}
             onKeyDown={(e) => {
@@ -237,37 +237,37 @@ export function Sidebar() {
           <div className="hidden shrink-0 items-center gap-0.5 group-hover:flex">
             <button
               type="button"
-              title="Open in New Tab"
+              title={t("sidebar.openInTab")}
               onClick={() => handleOpenInTab(node)}
-              className="rounded px-1 text-[10px] text-cyan-300 hover:bg-[#1E293B]"
+              className="rounded px-1 text-[10px] text-slate-300 hover:bg-[#1F2B42]"
             >
               ↗
             </button>
             <button
               type="button"
-              title="Rename"
+              title={t("sidebar.rename")}
               onClick={() => {
                 setRenamingId(node.id);
                 setRenameDraft(node.name);
               }}
-              className="rounded px-1 text-[10px] text-slate-400 hover:bg-[#1E293B] hover:text-slate-100"
+              className="rounded px-1 text-[10px] text-slate-400 hover:bg-[#1F2B42] hover:text-slate-100"
             >
               ✎
             </button>
             <button
               type="button"
-              title="Duplicate"
+              title={t("sidebar.duplicate")}
               onClick={() => {
                 const dup = duplicateCollectionRequest(node);
                 handleOpenInTab(dup);
               }}
-              className="rounded px-1 text-[10px] text-slate-400 hover:bg-[#1E293B] hover:text-slate-100"
+              className="rounded px-1 text-[10px] text-slate-400 hover:bg-[#1F2B42] hover:text-slate-100"
             >
               ⧉
             </button>
             <button
               type="button"
-              title="Delete"
+              title={t("common.delete")}
               onClick={() => void deleteRequestFromWorkspace(node.id, node.relativePath)}
               className="rounded px-1 text-[10px] text-rose-400 hover:bg-rose-950/60"
             >
@@ -281,58 +281,55 @@ export function Sidebar() {
 
   return (
     <aside
-      aria-label="Workspace Sidebar"
-      className="radome-surface-panel flex h-full w-64 shrink-0 flex-col border-r border-[#24324E] bg-[#0F172A]"
+      aria-label={t("sidebar.aria")}
+      className="radome-surface-panel flex h-full w-64 shrink-0 flex-col border-r border-[#1F2B42] bg-[#0F1626]"
     >
-      <div className="border-b border-[#24324E] p-2.5">
+      <div className="border-b border-[#1F2B42] p-2.5">
         <div className="flex items-center justify-between gap-1">
-          <div className="min-w-0">
-            <div className="truncate text-xs font-semibold text-slate-100">{workspace.name}</div>
-            <div className="truncate font-mono text-[10px] text-slate-400">
-              AI: {workspace.ai_policy}
-            </div>
+          <div className="min-w-0 truncate text-xs font-semibold text-slate-100">
+            {workspace.name}
           </div>
           <div className="flex shrink-0 items-center gap-1">
             <button
               type="button"
               onClick={() => setWsModalMode(wsModalMode === "open" ? "closed" : "open")}
-              className="rounded border border-[#24324E] px-1.5 py-0.5 text-[10px] text-slate-300 hover:bg-[#131D33]"
-              title="Open Workspace"
+              className="whitespace-nowrap rounded border border-[#1F2B42] px-1.5 py-0.5 text-[10px] text-slate-300 hover:bg-[#141E33]"
+              title={t("sidebar.openTitle")}
             >
-              Open
+              {t("sidebar.openBtn")}
             </button>
             <button
               type="button"
               onClick={() => setWsModalMode(wsModalMode === "init" ? "closed" : "init")}
-              className="rounded border border-[#24324E] px-1.5 py-0.5 text-[10px] text-slate-300 hover:bg-[#131D33]"
-              title="Initialize Workspace"
+              className="whitespace-nowrap rounded border border-[#1F2B42] px-1.5 py-0.5 text-[10px] text-slate-300 hover:bg-[#141E33]"
+              title={t("sidebar.initTitle")}
             >
-              Init
+              {t("sidebar.initBtn")}
             </button>
           </div>
         </div>
 
         {wsModalMode !== "closed" && (
-          <div className="mt-2 space-y-1.5 rounded border border-[#24324E] bg-[#131D33] p-2 text-xs">
+          <div className="mt-2 space-y-1.5 rounded border border-[#1F2B42] bg-[#141E33] p-2 text-xs">
             <div className="font-medium text-slate-200">
-              {wsModalMode === "init" ? "Init Radome Workspace" : "Open Workspace"}
+              {wsModalMode === "init" ? t("sidebar.initHeading") : t("sidebar.openHeading")}
             </div>
             <input
               type="text"
-              aria-label="Workspace path"
+              aria-label={t("sidebar.workspacePath")}
               value={wsPathInput}
               onChange={(e) => setWsPathInput(e.target.value)}
               placeholder="/path/to/workspace"
-              className="radome-input w-full rounded border border-[#24324E] bg-[#0B1120] px-2 py-1 font-mono text-[11px] text-slate-100"
+              className="radome-input w-full rounded border border-[#1F2B42] bg-[#0B1120] px-2 py-1 font-mono text-[11px] text-slate-100"
             />
             {wsModalMode === "init" && (
               <input
                 type="text"
-                aria-label="Workspace name"
+                aria-label={t("sidebar.workspaceName")}
                 value={wsNameInput}
                 onChange={(e) => setWsNameInput(e.target.value)}
-                placeholder="Workspace Name"
-                className="radome-input w-full rounded border border-[#24324E] bg-[#0B1120] px-2 py-1 text-[11px] text-slate-100"
+                placeholder={t("sidebar.workspaceNamePlaceholder")}
+                className="radome-input w-full rounded border border-[#1F2B42] bg-[#0B1120] px-2 py-1 text-[11px] text-slate-100"
               />
             )}
             {wsStatusMsg && (
@@ -346,72 +343,55 @@ export function Sidebar() {
                 onClick={() => setWsModalMode("closed")}
                 className="rounded px-2 py-0.5 text-[11px] text-slate-400 hover:text-slate-200"
               >
-                Cancel
+                {t("common.cancel")}
               </button>
               <button
                 type="button"
                 onClick={() => void handleWorkspaceAction()}
                 className="rounded bg-[#22D3EE] px-2 py-0.5 text-[11px] font-semibold text-[#0B1120] hover:bg-cyan-300"
               >
-                {wsModalMode === "init" ? "Initialize" : "Open"}
+                {wsModalMode === "init" ? t("sidebar.initialize") : t("common.open")}
               </button>
             </div>
           </div>
         )}
 
-        <div className="mt-2 flex items-center gap-1">
+        <div className="mt-2">
           <input
             type="text"
-            aria-label="Filter collections"
+            aria-label={t("sidebar.filterAria")}
             value={sidebarFilter}
             onChange={(e) => setSidebarFilter(e.target.value)}
-            placeholder="Filter requests..."
-            className="radome-input min-w-0 flex-1 rounded border border-[#24324E] bg-[#0B1120] px-2 py-1 text-xs text-slate-100 placeholder:text-slate-500 focus:border-[#22D3EE] focus:outline-none"
+            placeholder={t("sidebar.filterPlaceholder")}
+            className="radome-input w-full rounded border border-[#1F2B42] bg-[#0B1120] px-2 py-1 text-xs text-slate-100 placeholder:text-slate-500 focus:border-[#22D3EE] focus:outline-none"
           />
-          <button
-            type="button"
-            onClick={() => setCommandPaletteOpen(true)}
-            title="Open Command Palette (Ctrl/Cmd+K)"
-            className="shrink-0 rounded border border-[#24324E] bg-[#131D33] px-1.5 py-1 font-mono text-[10px] text-slate-400 hover:bg-[#1E293B] hover:text-slate-200"
-          >
-            ⌘K
-          </button>
         </div>
-
-        <button
-          type="button"
-          onClick={() => setMigrationModalOpen(true)}
-          className="mt-2 flex w-full items-center justify-center gap-1.5 rounded-md border border-[#6366F1]/50 bg-[#6366F1]/15 px-2 py-1 text-[11px] font-medium text-indigo-200 transition-colors hover:bg-[#6366F1]/25"
-        >
-          <span>⇄</span>
-          <span>Migrate Insomnia / Postman</span>
-        </button>
       </div>
 
-      <div className="flex border-b border-[#24324E] text-[11px]">
+      <div className="flex border-b border-[#1F2B42] text-[11px]">
         <button
           type="button"
           aria-pressed={section === "collections"}
           onClick={() => setSection("collections")}
-          className={`flex-1 py-1.5 font-medium ${
+          className={`flex-1 whitespace-nowrap py-1.5 font-medium ${
             section === "collections"
               ? "border-b-2 border-[#22D3EE] text-slate-100"
               : "text-slate-400 hover:text-slate-200"
           }`}
         >
-          Collections
+          {t("sidebar.collections")}
         </button>
         <button
           type="button"
           aria-pressed={section === "history"}
           onClick={() => setSection("history")}
-          className={`flex-1 py-1.5 font-medium ${
+          className={`flex-1 whitespace-nowrap py-1.5 font-medium ${
             section === "history"
               ? "border-b-2 border-[#22D3EE] text-slate-100"
               : "text-slate-400 hover:text-slate-200"
           }`}
         >
-          History ({history.length})
+          {t("sidebar.history", { count: history.length })}
         </button>
       </div>
 
@@ -422,17 +402,17 @@ export function Sidebar() {
               <button
                 type="button"
                 onClick={handleCreateQuickRequest}
-                className="flex-1 rounded border border-dashed border-[#24324E] px-2 py-1 text-left text-[11px] text-slate-300 hover:border-[#22D3EE]/60 hover:bg-[#131D33] hover:text-[#22D3EE]"
+                className="flex-1 whitespace-nowrap rounded border border-dashed border-[#1F2B42] px-2 py-1 text-left text-[11px] text-slate-300 hover:border-[#22D3EE]/60 hover:bg-[#141E33] hover:text-slate-100"
               >
-                + New Request
+                {t("sidebar.newRequest")}
               </button>
               <button
                 type="button"
                 onClick={() => setCreatingFolder((v) => !v)}
-                className="rounded border border-dashed border-[#24324E] px-2 py-1 text-[11px] text-slate-400 hover:border-[#22D3EE]/60 hover:bg-[#131D33] hover:text-slate-200"
-                title="Create Folder"
+                className="whitespace-nowrap rounded border border-dashed border-[#1F2B42] px-2 py-1 text-[11px] text-slate-400 hover:border-[#22D3EE]/60 hover:bg-[#141E33] hover:text-slate-200"
+                title={t("sidebar.createFolderTitle")}
               >
-                + Folder
+                {t("sidebar.newFolder")}
               </button>
             </div>
 
@@ -440,42 +420,44 @@ export function Sidebar() {
               <div className="mb-1 flex items-center gap-1">
                 <input
                   type="text"
-                  aria-label="New folder name"
+                  aria-label={t("sidebar.folderNameAria")}
                   value={newFolderName}
                   onChange={(e) => setNewFolderName(e.target.value)}
                   onKeyDown={(e) => {
                     if (e.key === "Enter") void handleCreateFolder();
                     if (e.key === "Escape") setCreatingFolder(false);
                   }}
-                  placeholder="Folder name..."
-                  className="radome-input min-w-0 flex-1 rounded border border-[#24324E] bg-[#0B1120] px-2 py-1 text-[11px]"
+                  placeholder={t("sidebar.folderNamePlaceholder")}
+                  className="radome-input min-w-0 flex-1 rounded border border-[#1F2B42] bg-[#0B1120] px-2 py-1 text-[11px]"
                 />
                 <button
                   type="button"
                   onClick={() => void handleCreateFolder()}
-                  className="rounded bg-[#22D3EE] px-2 py-1 text-[10px] font-semibold text-[#0B1120]"
+                  className="shrink-0 whitespace-nowrap rounded bg-[#22D3EE] px-2 py-1 text-[10px] font-semibold text-[#0B1120]"
                 >
-                  Add
+                  {t("common.add")}
                 </button>
               </div>
             )}
 
             {filteredTree.length === 0 ? (
               <div className="px-2 py-4 text-center text-xs text-slate-500">
-                No matching requests.
+                {t("sidebar.noRequests")}
               </div>
             ) : (
               filteredTree.map((node) => renderNode(node))
             )}
           </div>
         ) : history.length === 0 ? (
-          <div className="px-2 py-4 text-center text-xs text-slate-500">No executions yet.</div>
+          <div className="px-2 py-4 text-center text-xs text-slate-500">
+            {t("sidebar.noHistory")}
+          </div>
         ) : (
           <div className="space-y-1">
             {history.map((entry) => (
               <div
                 key={entry.executionId}
-                className="rounded border border-[#24324E]/70 bg-[#131D33]/60 p-1.5 text-[11px] hover:border-[#22D3EE]/40"
+                className="rounded border border-[#1F2B42] bg-[#141E33]/50 p-1.5 text-[11px] hover:border-[#22D3EE]/40"
               >
                 <div className="flex items-center justify-between gap-1 font-mono">
                   <span className="font-semibold text-[#22D3EE]">{entry.method}</span>
@@ -491,16 +473,16 @@ export function Sidebar() {
                   <button
                     type="button"
                     onClick={() => inspectHistoryEntry(entry)}
-                    className="rounded bg-[#1E293B] px-1.5 py-0.5 text-[10px] text-slate-200 hover:bg-[#24324E]"
+                    className="whitespace-nowrap rounded bg-[#1F2B42] px-1.5 py-0.5 text-[10px] text-slate-200 hover:bg-[#293855]"
                   >
-                    Inspect
+                    {t("sidebar.inspect")}
                   </button>
                   <button
                     type="button"
                     onClick={() => setDiffBaselineId(entry.executionId)}
-                    className="rounded border border-[#24324E] px-1.5 py-0.5 text-[10px] text-slate-300 hover:bg-[#1E293B]"
+                    className="whitespace-nowrap rounded border border-[#1F2B42] px-1.5 py-0.5 text-[10px] text-slate-300 hover:bg-[#1F2B42]"
                   >
-                    Set Diff Base
+                    {t("sidebar.setDiffBase")}
                   </button>
                 </div>
               </div>

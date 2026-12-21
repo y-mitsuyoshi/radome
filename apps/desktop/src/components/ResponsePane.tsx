@@ -8,12 +8,12 @@ import {
   evaluateJsonPath,
   evaluateXPath,
   formatHexDump,
-  getPayloadTransferBadgeLabel,
   getPayloadTransferMode,
   getResponseContentType,
   shouldDownloadViaPayloadProtocol,
 } from "../lib/responseUtils";
 import { fetchPayloadLines } from "../lib/tauri";
+import { useI18n } from "../lib/useI18n";
 import { useRadomeStore } from "../store/useRadomeStore";
 
 type ResponseTab = "body" | "waterfall" | "headers" | "tests" | "diff";
@@ -23,6 +23,7 @@ type QueryMode = "jsonpath" | "xpath";
 export function ResponsePane() {
   const { response, assertionResults, scriptReports, history, diffBaselineId, setDiffBaselineId } =
     useRadomeStore();
+  const { t } = useI18n();
 
   const [resTab, setResTab] = useState<ResponseTab>("body");
   const [bodyView, setBodyView] = useState<BodyViewMode>("pretty");
@@ -37,6 +38,7 @@ export function ResponsePane() {
   useEffect(() => {
     setImageNaturalSize(null);
   }, [response?.executionId]);
+
   const [rangedPreviewSample, setRangedPreviewSample] = useState<{
     executionId: string;
     text: string;
@@ -112,6 +114,13 @@ export function ResponsePane() {
   };
 
   const transferMode = response ? getPayloadTransferMode(response) : "inline";
+  const transferLabel =
+    transferMode === "spilled"
+      ? t("res.transfer.spilled")
+      : transferMode === "range"
+        ? t("res.transfer.range")
+        : t("res.transfer.inline");
+
   const contentType = response ? getResponseContentType(response.headers) : "";
   const imageKind = classifyImageContentType(contentType);
   const payloadProtoUrl = response ? buildPayloadProtocolUrl(response.executionId) : null;
@@ -163,25 +172,36 @@ export function ResponsePane() {
     if (!response) return "";
     if (activeBodyText) return activeBodyText;
     if (transferMode === "range") {
-      return '<p>Buffered payload (&gt;64 KiB, &le;256 KiB) fetched via Range IPC. Click "Load First 200 Lines" to preview.</p>';
+      return `<p>${t("res.htmlBuffered")}</p>`;
     }
     if (transferMode === "spilled") {
-      return '<p>Preview unavailable for spilled payloads (&gt;256 KiB). Click "Load First 200 Lines" for a safe partial preview.</p>';
+      return `<p>${t("res.htmlSpilled")}</p>`;
     }
-    return "<p>Response body is empty.</p>";
-  }, [response, activeBodyText, transferMode]);
+    return `<p>${t("res.htmlEmpty")}</p>`;
+  }, [response, activeBodyText, transferMode, t]);
+
+  const bodyViewLabels: Record<BodyViewMode, string> = {
+    pretty: t("res.view.pretty"),
+    raw: t("res.view.raw"),
+    hex: t("res.view.hex"),
+    html: t("res.view.html"),
+    image: t("res.view.image"),
+  };
 
   return (
     <section className="radome-surface-canvas flex min-h-0 flex-col bg-[#0B1120] p-3">
-      <div className="mb-2 flex flex-wrap items-center justify-between gap-2 border-b border-[#24324E] pb-2 text-xs">
+      <div className="mb-2 flex flex-wrap items-center justify-between gap-2 border-b border-[#1F2B42] pb-2 text-xs">
         <div className="flex flex-wrap items-center gap-1">
           {(
             [
-              ["body", "Body"],
-              ["waterfall", "Waterfall"],
-              ["headers", `Headers (${response?.headers.length ?? 0})`],
-              ["tests", `Tests (${passedAssertions}/${assertionResults.length})`],
-              ["diff", "Diff"],
+              ["body", t("res.tab.body")],
+              ["waterfall", t("res.tab.waterfall")],
+              ["headers", t("res.tab.headers", { count: response?.headers.length ?? 0 })],
+              [
+                "tests",
+                t("res.tab.tests", { passed: passedAssertions, total: assertionResults.length }),
+              ],
+              ["diff", t("res.tab.diff")],
             ] as Array<[ResponseTab, string]>
           ).map(([id, label]) => (
             <button
@@ -189,10 +209,10 @@ export function ResponsePane() {
               type="button"
               aria-pressed={resTab === id}
               onClick={() => setResTab(id)}
-              className={`rounded-md px-2.5 py-1 font-medium transition-colors ${
+              className={`whitespace-nowrap rounded px-2.5 py-1 font-medium transition-colors ${
                 resTab === id
-                  ? "border-b-2 border-[#22D3EE] bg-[#131D33] text-white"
-                  : "text-slate-400 hover:bg-[#0F172A] hover:text-slate-200"
+                  ? "border-b-2 border-[#22D3EE] bg-[#141E33] text-white"
+                  : "text-slate-400 hover:bg-[#0F1626] hover:text-slate-200"
               }`}
             >
               {label}
@@ -218,9 +238,9 @@ export function ResponsePane() {
             <span
               data-testid="payload-transfer-badge"
               title={`SHA-256: ${response.sha256Hex}`}
-              className="rounded border border-[#24324E] bg-[#131D33] px-1.5 py-0.5 text-slate-200"
+              className="rounded border border-[#1F2B42] bg-[#141E33] px-1.5 py-0.5 text-slate-200"
             >
-              {getPayloadTransferBadgeLabel(response)}
+              {transferLabel}
             </span>
           </div>
         )}
@@ -228,15 +248,8 @@ export function ResponsePane() {
 
       <div className="flex min-h-0 flex-1 flex-col">
         {!response ? (
-          <div className="flex h-full flex-col items-center justify-center gap-2 text-center text-sm text-slate-400">
-            <img
-              src="/radome-icon.png"
-              alt="Radome"
-              className="h-12 w-12 rounded-2xl border border-[#24324E] opacity-70"
-            />
-            <div>
-              Send a request to inspect streaming response, timing waterfall, assertions, images, and diff.
-            </div>
+          <div className="flex h-full items-center justify-center text-xs text-slate-500">
+            {t("res.empty")}
           </div>
         ) : resTab === "body" ? (
           <div className="flex min-h-0 flex-1 flex-col gap-2">
@@ -248,65 +261,69 @@ export function ResponsePane() {
                     type="button"
                     aria-pressed={bodyView === mode}
                     onClick={() => setBodyView(mode)}
-                    className={`rounded px-2 py-0.5 uppercase ${
+                    className={`whitespace-nowrap rounded px-2 py-0.5 ${
                       bodyView === mode
-                        ? "bg-[#22D3EE]/20 text-[#22D3EE] ring-1 ring-[#22D3EE]/50"
-                        : "bg-[#131D33] text-slate-400 hover:text-slate-200"
+                        ? "border-b-2 border-[#22D3EE] bg-[#141E33] text-white"
+                        : "bg-[#0F1626] text-slate-400 hover:text-slate-200"
                     }`}
                   >
-                    {mode}
+                    {bodyViewLabels[mode]}
                   </button>
                 ))}
               </div>
               <input
                 type="text"
-                aria-label="Search response"
+                aria-label={t("res.searchAria")}
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder="Search lines..."
-                className="radome-input w-28 rounded border border-[#24324E] bg-[#0F172A] px-2 py-0.5 text-xs text-slate-100 placeholder:text-slate-500"
+                placeholder={t("res.searchPlaceholder")}
+                className="radome-input w-28 rounded border border-[#1F2B42] bg-[#0F1626] px-2 py-0.5 text-xs text-slate-100 placeholder:text-slate-500"
               />
               <div className="flex min-w-0 flex-1 items-center gap-1">
                 <select
-                  aria-label="Query filter mode"
+                  aria-label={t("res.queryModeAria")}
                   value={effectiveQueryMode}
                   onChange={(e) => setQueryMode(e.target.value as QueryMode)}
-                  className="radome-input shrink-0 rounded border border-[#24324E] bg-[#131D33] px-1.5 py-0.5 font-mono text-[11px] text-slate-200"
+                  className="radome-input shrink-0 rounded border border-[#1F2B42] bg-[#141E33] px-1.5 py-0.5 font-mono text-[11px] text-slate-200"
                 >
                   <option value="jsonpath">JSONPath</option>
                   <option value="xpath">XPath</option>
                 </select>
                 <input
                   type="text"
-                  aria-label="JSONPath or XPath filter"
+                  aria-label={t("res.filterAria")}
                   value={pathExpr}
                   onChange={(e) => setPathExpr(e.target.value)}
-                  placeholder={effectiveQueryMode === "xpath" ? "XPath (e.g. //item/name)" : "JSONPath (e.g. $.ok)"}
-                  className="radome-input min-w-0 flex-1 rounded border border-[#24324E] bg-[#0F172A] px-2 py-0.5 font-mono text-xs text-slate-100 placeholder:text-slate-500"
+                  placeholder={
+                    effectiveQueryMode === "xpath"
+                      ? t("res.xpathPlaceholder")
+                      : t("res.jsonpathPlaceholder")
+                  }
+                  className="radome-input min-w-0 flex-1 rounded border border-[#1F2B42] bg-[#0F1626] px-2 py-0.5 font-mono text-xs text-slate-100 placeholder:text-slate-500"
                 />
               </div>
               <button
                 type="button"
                 disabled={!activeBodyText}
                 onClick={() => void handleCopyBody()}
-                className="shrink-0 rounded border border-[#24324E] bg-[#131D33] px-2 py-0.5 text-[11px] text-slate-200 hover:bg-[#1E293B] disabled:opacity-40"
+                className="shrink-0 whitespace-nowrap rounded border border-[#1F2B42] bg-[#141E33] px-2 py-0.5 text-[11px] text-slate-200 hover:bg-[#1B2840] disabled:opacity-40"
               >
-                {copiedBody ? "Copied" : "Copy Body"}
+                {copiedBody ? t("common.copied") : t("res.copyBody")}
               </button>
               <button
                 type="button"
                 onClick={handleDownloadInline}
-                className="shrink-0 rounded border border-[#24324E] bg-[#131D33] px-2 py-0.5 text-[11px] text-cyan-300 hover:bg-[#1E293B]"
+                className="shrink-0 whitespace-nowrap rounded border border-[#1F2B42] bg-[#141E33] px-2 py-0.5 text-[11px] text-slate-200 hover:bg-[#1B2840]"
               >
-                Download
+                {t("common.download")}
               </button>
               {response.previewText === null && (bodyView === "hex" || bodyView === "html") && (
                 <button
                   type="button"
                   onClick={() => void handleLoadPreviewSample()}
-                  className="shrink-0 rounded border border-[#24324E] px-2 py-0.5 text-[11px] text-slate-200 hover:bg-[#131D33]"
+                  className="shrink-0 whitespace-nowrap rounded border border-[#1F2B42] px-2 py-0.5 text-[11px] text-slate-200 hover:bg-[#141E33]"
                 >
-                  Load First 200 Lines
+                  {t("res.loadPreview")}
                 </button>
               )}
             </div>
@@ -314,12 +331,15 @@ export function ResponsePane() {
             {filterResult && (
               <div
                 data-testid="response-path-result"
-                className="rounded border border-[#24324E] bg-[#0F172A] p-2 font-mono text-[11px]"
+                className="rounded border border-[#1F2B42] bg-[#0F1626] p-2 font-mono text-[11px]"
               >
                 {filterResult.ok ? (
                   <div>
                     <span className="text-[#22D3EE]">
-                      {filterResult.kind} matches ({filterResult.matches.length}):{" "}
+                      {t("res.matches", {
+                        kind: filterResult.kind,
+                        count: filterResult.matches.length,
+                      })}{" "}
                     </span>
                     <span className="break-all text-slate-200">
                       {JSON.stringify(filterResult.matches)}
@@ -327,7 +347,10 @@ export function ResponsePane() {
                   </div>
                 ) : (
                   <div className="text-amber-300">
-                    {filterResult.kind} error: {filterResult.error}
+                    {t("res.filterError", {
+                      kind: filterResult.kind,
+                      error: filterResult.error ?? "",
+                    })}
                   </div>
                 )}
               </div>
@@ -342,26 +365,26 @@ export function ResponsePane() {
                   prettyPrint={bodyView === "pretty"}
                 />
               ) : bodyView === "hex" ? (
-                <pre className="h-full overflow-auto rounded border border-[#24324E] bg-[#0F172A] p-2.5 font-mono text-[11px] leading-5 text-slate-200">
+                <pre className="h-full overflow-auto rounded border border-[#1F2B42] bg-[#0F1626] p-2.5 font-mono text-[11px] leading-5 text-slate-200">
                   {hexDumpText}
                 </pre>
               ) : bodyView === "html" ? (
                 <iframe
                   sandbox=""
-                  title="Secure HTML Preview"
+                  title={t("res.htmlTitle")}
                   srcDoc={htmlSrcDoc}
-                  className="h-full w-full rounded border border-[#24324E] bg-white"
+                  className="h-full w-full rounded border border-[#1F2B42] bg-white"
                 />
               ) : (
                 <div
                   data-testid="response-image-viewer"
-                  className="flex h-full flex-col gap-2 rounded border border-[#24324E] bg-[#0F172A] p-3 text-xs text-slate-300"
+                  className="flex h-full flex-col gap-2 rounded border border-[#1F2B42] bg-[#0F1626] p-3 text-xs text-slate-300"
                 >
                   {imageKind === "raster" && payloadProtoUrl ? (
                     <>
-                      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#24324E] pb-2 font-mono text-[11px]">
+                      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#1F2B42] pb-2 font-mono text-[11px]">
                         <div className="flex items-center gap-2">
-                          <span className="rounded bg-[#131D33] px-2 py-0.5 text-cyan-300">
+                          <span className="rounded bg-[#141E33] px-2 py-0.5 text-slate-200">
                             {contentType.split(";")[0]}
                           </span>
                           <span>{response.totalBytes.toLocaleString()} B</span>
@@ -381,7 +404,7 @@ export function ResponsePane() {
                               className={`rounded px-2 py-0.5 ${
                                 imageZoom === z
                                   ? "bg-[#22D3EE] font-semibold text-[#0B1120]"
-                                  : "bg-[#131D33] text-slate-300 hover:bg-[#1E293B]"
+                                  : "bg-[#141E33] text-slate-300 hover:bg-[#1B2840]"
                               }`}
                             >
                               {z}%
@@ -390,16 +413,16 @@ export function ResponsePane() {
                           <a
                             href={payloadProtoUrl}
                             download={downloadFilename}
-                            className="ml-1 rounded border border-[#24324E] bg-[#131D33] px-2 py-0.5 text-cyan-300 hover:bg-[#1E293B]"
+                            className="ml-1 rounded border border-[#1F2B42] bg-[#141E33] px-2 py-0.5 text-slate-200 hover:bg-[#1B2840]"
                           >
-                            Download
+                            {t("common.download")}
                           </a>
                         </div>
                       </div>
                       <div className="flex min-h-0 flex-1 items-center justify-center overflow-auto rounded bg-[#0B1120] p-4">
                         <img
                           src={payloadProtoUrl}
-                          alt="Response image preview"
+                          alt={t("res.imageAlt")}
                           onLoad={(e) => {
                             const img = e.currentTarget;
                             if (img.naturalWidth && img.naturalHeight) {
@@ -413,16 +436,16 @@ export function ResponsePane() {
                             transform: `scale(${imageZoom / 100})`,
                             transformOrigin: "center",
                           }}
-                          className="max-h-full max-w-full rounded border border-[#24324E] object-contain transition-transform"
+                          className="max-h-full max-w-full rounded border border-[#1F2B42] object-contain transition-transform"
                         />
                       </div>
                     </>
                   ) : imageKind === "svg" ? (
                     <>
-                      <div className="flex items-center justify-between border-b border-[#24324E] pb-2 font-mono text-[11px]">
+                      <div className="flex items-center justify-between border-b border-[#1F2B42] pb-2 font-mono text-[11px]">
                         <div className="flex items-center gap-2">
-                          <span className="rounded bg-[#6366F1]/25 px-2 py-0.5 text-indigo-200">
-                            image/svg+xml (Sandboxed)
+                          <span className="rounded bg-[#141E33] px-2 py-0.5 text-slate-200">
+                            {t("res.svgSandboxed")}
                           </span>
                           <span>{response.totalBytes.toLocaleString()} B</span>
                         </div>
@@ -430,18 +453,18 @@ export function ResponsePane() {
                           <a
                             href={payloadProtoUrl}
                             download={downloadFilename}
-                            className="rounded border border-[#24324E] bg-[#131D33] px-2 py-0.5 text-cyan-300 hover:bg-[#1E293B]"
+                            className="rounded border border-[#1F2B42] bg-[#141E33] px-2 py-0.5 text-slate-200 hover:bg-[#1B2840]"
                           >
-                            Download SVG
+                            {t("res.downloadSvg")}
                           </a>
                         )}
                       </div>
                       <iframe
                         sandbox=""
-                        title="Secure SVG Preview"
+                        title={t("res.svgTitle")}
                         src={activeBodyText ? undefined : (payloadProtoUrl ?? undefined)}
                         srcDoc={activeBodyText || undefined}
-                        className="min-h-0 w-full flex-1 rounded border border-[#24324E] bg-white"
+                        className="min-h-0 w-full flex-1 rounded border border-[#1F2B42] bg-white"
                       />
                     </>
                   ) : imageKind === "unsupported_raster" ? (
@@ -449,14 +472,14 @@ export function ResponsePane() {
                       data-testid="unsupported-image-card"
                       className="flex h-full flex-col items-center justify-center gap-3 p-6 text-center"
                     >
-                      <span className="rounded-full border border-amber-700/70 bg-amber-950/40 px-3 py-1 font-mono text-xs font-semibold text-amber-200">
+                      <span className="rounded border border-amber-700/70 bg-amber-950/40 px-2.5 py-0.5 font-mono text-xs font-semibold text-amber-200">
                         {contentType.split(";")[0]}
                       </span>
                       <div className="max-w-md text-slate-300">
-                        This image format (<code className="font-mono">{contentType.split(";")[0]}</code>) is not natively decoded by Chromium/WebKit engines. Payload integrity was verified by Rust core.
+                        {t("res.unsupportedImage", { ct: contentType.split(";")[0] ?? "" })}
                       </div>
-                      <div className="rounded border border-[#24324E] bg-[#0B1120] px-4 py-2 font-mono text-[11px] text-slate-400">
-                        <div>Size: {response.totalBytes.toLocaleString()} bytes</div>
+                      <div className="rounded border border-[#1F2B42] bg-[#0B1120] px-4 py-2 font-mono text-[11px] text-slate-400">
+                        <div>{t("res.sizeBytes", { bytes: response.totalBytes.toLocaleString() })}</div>
                         <div>SHA-256: {response.sha256Hex.slice(0, 24)}…</div>
                       </div>
                       {payloadProtoUrl && (
@@ -465,21 +488,19 @@ export function ResponsePane() {
                           download={downloadFilename}
                           className="rounded bg-[#22D3EE] px-4 py-1.5 font-semibold text-[#0B1120] hover:bg-cyan-300"
                         >
-                          Download {downloadFilename}
+                          {t("res.downloadFile", { name: downloadFilename })}
                         </a>
                       )}
                     </div>
                   ) : (
                     <div className="flex h-full flex-col items-center justify-center gap-2 text-center text-slate-400">
                       <div>
-                        Content-Type:{" "}
+                        {t("res.contentType")}{" "}
                         <span className="font-mono text-slate-200">
-                          {contentType || "unknown"}
+                          {contentType || t("res.unknown")}
                         </span>
                       </div>
-                      <div className="text-[11px] text-slate-500">
-                        Image viewer streams `image/*` binaries via `convertFileSrc` / `radome-payload://` without JSON serialization.
-                      </div>
+                      <div className="text-[11px] text-slate-500">{t("res.imageHint")}</div>
                     </div>
                   )}
                 </div>
@@ -487,11 +508,11 @@ export function ResponsePane() {
             </div>
           </div>
         ) : resTab === "waterfall" ? (
-          <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-auto rounded border border-[#24324E] bg-[#0F172A] p-3 text-xs">
+          <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-auto rounded border border-[#1F2B42] bg-[#0F1626] p-3 text-xs">
             <div className="flex items-center justify-between font-mono text-[11px] text-slate-400">
-              <span>Total: {response.timing.total_ms.toFixed(1)} ms</span>
-              <span>TTFB: {response.timing.ttfb_ms.toFixed(1)} ms</span>
-              <span>Redirects: {response.timing.redirects_followed}</span>
+              <span>{t("res.waterfall.total", { ms: response.timing.total_ms.toFixed(1) })}</span>
+              <span>{t("res.waterfall.ttfb", { ms: response.timing.ttfb_ms.toFixed(1) })}</span>
+              <span>{t("res.waterfall.redirects", { count: response.timing.redirects_followed })}</span>
             </div>
             <div className="space-y-2">
               {waterfallSegments.map((seg) => (
@@ -512,8 +533,8 @@ export function ResponsePane() {
                 </div>
               ))}
             </div>
-            <div className="mt-2 rounded border border-[#24324E] bg-[#0B1120] p-2 font-mono text-[11px] text-slate-400">
-              <div>Final URL: {response.finalUrl}</div>
+            <div className="mt-2 rounded border border-[#1F2B42] bg-[#0B1120] p-2 font-mono text-[11px] text-slate-400">
+              <div>{t("res.waterfall.finalUrl", { url: response.finalUrl })}</div>
               <div>SHA-256: {response.sha256Hex}</div>
               <div>
                 TLS: {response.timing.tls_version ?? "rustls (native roots)"}{" "}
@@ -525,19 +546,19 @@ export function ResponsePane() {
           <div className="flex min-h-0 flex-1 flex-col gap-2">
             <input
               type="text"
-              aria-label="Filter response headers"
+              aria-label={t("res.headers.filterAria")}
               value={headerFilter}
               onChange={(e) => setHeaderFilter(e.target.value)}
-              placeholder="Filter headers..."
-              className="radome-input rounded border border-[#24324E] bg-[#0F172A] px-2.5 py-1 text-xs text-slate-100"
+              placeholder={t("res.headers.filterPlaceholder")}
+              className="radome-input rounded border border-[#1F2B42] bg-[#0F1626] px-2.5 py-1 text-xs text-slate-100"
             />
-            <div className="min-h-0 flex-1 overflow-auto rounded border border-[#24324E] bg-[#0F172A] p-2 font-mono text-xs">
+            <div className="min-h-0 flex-1 overflow-auto rounded border border-[#1F2B42] bg-[#0F1626] p-2 font-mono text-xs">
               {response.headers
                 .filter(([k, v]) =>
                   `${k} ${v}`.toLowerCase().includes(headerFilter.trim().toLowerCase()),
                 )
                 .map(([k, v], idx) => (
-                  <div key={`${k}-${idx}`} className="flex gap-2 border-b border-[#1E293B] py-1">
+                  <div key={`${k}-${idx}`} className="flex gap-2 border-b border-[#1F2B42] py-1">
                     <span className="w-48 shrink-0 text-[#22D3EE]">{k}</span>
                     <span className="break-all text-slate-300">{v}</span>
                   </div>
@@ -548,10 +569,13 @@ export function ResponsePane() {
           <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-auto text-xs">
             <div className="space-y-1.5">
               <div className="font-semibold text-slate-200">
-                Declarative Assertions ({passedAssertions}/{assertionResults.length} passed)
+                {t("res.tests.heading", {
+                  passed: passedAssertions,
+                  total: assertionResults.length,
+                })}
               </div>
               {assertionResults.length === 0 ? (
-                <div className="text-slate-500">No enabled assertions.</div>
+                <div className="text-slate-500">{t("res.tests.empty")}</div>
               ) : (
                 assertionResults.map((res) => (
                   <div
@@ -568,24 +592,22 @@ export function ResponsePane() {
               )}
             </div>
 
-            <div className="space-y-1.5 border-t border-[#24324E] pt-2">
-              <div className="font-semibold text-slate-200">QuickJS Sandbox Console</div>
+            <div className="space-y-1.5 border-t border-[#1F2B42] pt-2">
+              <div className="font-semibold text-slate-200">{t("res.tests.consoleHeading")}</div>
               {scriptReports.length === 0 ? (
-                <div className="text-slate-500">
-                  Run a Pre/Post script from the Scripts tab to inspect sandbox logs (32 MiB / 3,000 ms).
-                </div>
+                <div className="text-slate-500">{t("res.tests.consoleEmpty")}</div>
               ) : (
                 scriptReports.map((rep, idx) => (
                   <div
                     key={`${rep.phase}-${idx}`}
-                    className="rounded border border-[#24324E] bg-[#0F172A] p-2 font-mono text-[11px]"
+                    className="rounded border border-[#1F2B42] bg-[#0F1626] p-2 font-mono text-[11px]"
                   >
                     <div className="flex justify-between text-slate-400">
                       <span>
                         [{rep.phase}] {rep.durationMs.toFixed(1)} ms
                       </span>
                       <span>
-                        Limit: {rep.memoryLimitMb} MiB / {rep.timeoutMs} ms
+                        {t("res.tests.limit", { mb: rep.memoryLimitMb, ms: rep.timeoutMs })}
                       </span>
                     </div>
                     {rep.logs.map((line, i) => (
@@ -602,12 +624,12 @@ export function ResponsePane() {
         ) : (
           <div className="flex min-h-0 flex-1 flex-col gap-2 text-xs">
             <div className="flex items-center gap-2">
-              <span className="text-slate-400">Compare against baseline:</span>
+              <span className="shrink-0 text-slate-400">{t("res.diff.baseline")}</span>
               <select
-                aria-label="Diff baseline execution"
+                aria-label={t("res.diff.baselineAria")}
                 value={baselineEntry?.executionId ?? ""}
                 onChange={(e) => setDiffBaselineId(e.target.value || null)}
-                className="radome-input min-w-0 flex-1 rounded border border-[#24324E] bg-[#0F172A] px-2 py-1 font-mono text-xs"
+                className="radome-input min-w-0 flex-1 rounded border border-[#1F2B42] bg-[#0F1626] px-2 py-1 font-mono text-xs"
               >
                 {history.map((h) => (
                   <option key={h.executionId} value={h.executionId}>
@@ -616,15 +638,11 @@ export function ResponsePane() {
                 ))}
               </select>
             </div>
-            <div className="min-h-0 flex-1 overflow-auto rounded border border-[#24324E] bg-[#0F172A] p-2 font-mono text-[11px]">
+            <div className="min-h-0 flex-1 overflow-auto rounded border border-[#1F2B42] bg-[#0F1626] p-2 font-mono text-[11px]">
               {!baselineEntry ? (
-                <div className="py-6 text-center text-slate-500">
-                  Send at least two requests to compare structural JSON diffs.
-                </div>
+                <div className="py-6 text-center text-slate-500">{t("res.diff.needTwo")}</div>
               ) : diffEntries.length === 0 ? (
-                <div className="py-6 text-center text-emerald-400">
-                  No structural differences detected.
-                </div>
+                <div className="py-6 text-center text-emerald-400">{t("res.diff.noDiff")}</div>
               ) : (
                 diffEntries.map((d, idx) => (
                   <div

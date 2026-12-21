@@ -1,16 +1,18 @@
 import { useEffect, useState } from "react";
+import { useI18n } from "../lib/useI18n";
 import { useWorkspaceStore } from "../store/useWorkspaceStore";
 import type { ImportFormat } from "../lib/types";
+import type { TranslationKey } from "../lib/i18n";
 
-const FORMAT_OPTIONS: Array<{ value: ImportFormat; label: string }> = [
-  { value: "auto", label: "Auto-Detect" },
-  { value: "insomnia", label: "Insomnia v4 / v5" },
-  { value: "postman", label: "Postman v2.1 Collection" },
-  { value: "postman_environment", label: "Postman Environment" },
-  { value: "bruno", label: "Bruno (.bru)" },
-  { value: "openapi", label: "OpenAPI 3.0 / 3.1" },
-  { value: "har", label: "HAR Archive" },
-  { value: "curl", label: "cURL Command" },
+const FORMAT_OPTIONS: Array<{ value: ImportFormat; key: TranslationKey }> = [
+  { value: "auto", key: "mig.format.auto" },
+  { value: "insomnia", key: "mig.format.insomnia" },
+  { value: "postman", key: "mig.format.postman" },
+  { value: "postman_environment", key: "mig.format.postmanEnv" },
+  { value: "bruno", key: "mig.format.bruno" },
+  { value: "openapi", key: "mig.format.openapi" },
+  { value: "har", key: "mig.format.har" },
+  { value: "curl", key: "mig.format.curl" },
 ];
 
 export function MigrationWizardModal() {
@@ -25,6 +27,7 @@ export function MigrationWizardModal() {
     runApplyMigration,
     clearMigrationState,
   } = useWorkspaceStore();
+  const { t } = useI18n();
 
   const [format, setFormat] = useState<ImportFormat>("auto");
   const [rawContent, setRawContent] = useState("");
@@ -73,41 +76,30 @@ export function MigrationWizardModal() {
     <div
       role="dialog"
       aria-modal="true"
-      aria-label="Insomnia and Postman Migration Wizard"
-      className="fixed inset-0 z-50 flex items-center justify-center bg-[#0B1120]/80 p-4 backdrop-blur-sm"
+      aria-label={t("mig.aria")}
+      data-testid="migration-wizard-modal"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-[#0B1120]/80 p-4"
       onClick={handleClose}
     >
       <div
-        className="flex max-h-[90vh] w-full max-w-3xl flex-col overflow-hidden rounded-xl border border-[#24324E] bg-[#0F172A] text-slate-100 shadow-2xl"
+        className="radome-surface-panel flex max-h-[90vh] w-full max-w-3xl flex-col overflow-hidden rounded-lg border border-[#1F2B42] bg-[#0F1626] text-slate-100 shadow-xl"
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="flex items-center justify-between border-b border-[#24324E] bg-[#131D33] px-5 py-3.5">
-          <div className="flex items-center gap-3">
-            <img
-              src="/radome-icon.png"
-              alt="Radome"
-              className="h-7 w-7 rounded-lg border border-[#24324E]"
-            />
-            <div>
-              <h2 className="text-sm font-semibold text-slate-100">
-                1-Click Insomnia &amp; Postman Migration Wizard
-              </h2>
-              <p className="text-[11px] text-slate-400">
-                Preserves folders, requests, environments, scripts, and moves detected secrets into Encrypted Vault.
-              </p>
-            </div>
+        <div className="flex items-center justify-between border-b border-[#1F2B42] px-5 py-3">
+          <div>
+            <h2 className="text-sm font-semibold text-slate-100">{t("mig.title")}</h2>
+            <p className="text-[11px] text-slate-400">{t("mig.subtitle")}</p>
           </div>
           <button
             type="button"
             onClick={handleClose}
-            className="rounded border border-[#24324E] px-2.5 py-1 text-xs text-slate-300 hover:bg-[#1E293B]"
+            className="rounded border border-[#1F2B42] px-2.5 py-1 text-xs text-slate-300 hover:bg-[#141E33]"
           >
-            Close
+            {t("common.close")}
           </button>
         </div>
 
         <div className="min-h-0 flex-1 space-y-4 overflow-auto p-5 text-xs">
-          {/* Dropzone + File Picker */}
           <div
             onDragOver={(e) => {
               e.preventDefault();
@@ -122,18 +114,16 @@ export function MigrationWizardModal() {
                 handleReadFile(file);
               }
             }}
-            className={`rounded-lg border-2 border-dashed p-4 text-center transition-colors ${
+            className={`rounded border border-dashed p-4 text-center transition-colors ${
               dragActive
-                ? "border-[#22D3EE] bg-cyan-950/30"
-                : "border-[#24324E] bg-[#0B1120]/70 hover:border-cyan-500/50"
+                ? "border-[#22D3EE] bg-[#141E33]"
+                : "border-[#1F2B42] bg-[#0B1120]/70 hover:border-[#22D3EE]/50"
             }`}
           >
-            <div className="mb-2 text-xs font-medium text-slate-200">
-              Drop Insomnia (`.json`/`.yaml`), Postman v2.1 / Environment (`.json`), Bruno (`.bru`), OpenAPI, or HAR file
-            </div>
+            <div className="mb-2 text-xs text-slate-300">{t("mig.dropHint")}</div>
             <div className="flex flex-wrap items-center justify-center gap-2">
-              <label className="cursor-pointer rounded bg-[#22D3EE]/15 px-3 py-1.5 font-medium text-[#22D3EE] ring-1 ring-[#22D3EE]/40 hover:bg-[#22D3EE]/25">
-                Choose Export File
+              <label className="cursor-pointer rounded border border-[#1F2B42] bg-[#141E33] px-3 py-1.5 font-medium text-slate-100 hover:border-[#22D3EE]/60">
+                {t("mig.chooseFile")}
                 <input
                   type="file"
                   aria-label="Migration export file"
@@ -151,16 +141,16 @@ export function MigrationWizardModal() {
                 aria-label="Migration source format"
                 value={format}
                 onChange={(e) => setFormat(e.target.value as ImportFormat)}
-                className="rounded border border-[#24324E] bg-[#131D33] px-2.5 py-1.5 text-xs text-slate-100"
+                className="radome-input rounded border border-[#1F2B42] bg-[#141E33] px-2.5 py-1.5 text-xs text-slate-100"
               >
                 {FORMAT_OPTIONS.map((opt) => (
                   <option key={opt.value} value={opt.value}>
-                    {opt.label}
+                    {t(opt.key)}
                   </option>
                 ))}
               </select>
               {fileName && (
-                <span className="rounded bg-[#131D33] px-2 py-1 font-mono text-[11px] text-cyan-300">
+                <span className="rounded bg-[#141E33] px-2 py-1 font-mono text-[11px] text-slate-300">
                   {fileName}
                 </span>
               )}
@@ -170,7 +160,7 @@ export function MigrationWizardModal() {
           <div className="space-y-1.5">
             <div className="flex items-center justify-between">
               <label htmlFor="migration-raw-input" className="font-medium text-slate-300">
-                Or paste export JSON / YAML / cURL directly
+                {t("mig.pasteLabel")}
               </label>
               <button
                 type="button"
@@ -181,7 +171,7 @@ export function MigrationWizardModal() {
                 }}
                 className="text-[11px] text-slate-400 hover:text-slate-200"
               >
-                Clear
+                {t("common.clear")}
               </button>
             </div>
             <textarea
@@ -190,25 +180,25 @@ export function MigrationWizardModal() {
               value={rawContent}
               onChange={(e) => setRawContent(e.target.value)}
               rows={5}
-              placeholder='Paste Insomnia export JSON/YAML, Postman v2.1 collection, Postman environment, OpenAPI, HAR, or cURL...'
-              className="w-full rounded border border-[#24324E] bg-[#0B1120] p-2.5 font-mono text-[11px] text-slate-100 placeholder:text-slate-500 focus:border-[#22D3EE] focus:outline-none"
+              placeholder={t("mig.pastePlaceholder")}
+              className="radome-input w-full rounded border border-[#1F2B42] bg-[#0B1120] p-2.5 font-mono text-[11px] text-slate-100 placeholder:text-slate-500 focus:border-[#22D3EE] focus:outline-none"
             />
-            <div className="flex items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <input
                 type="text"
                 aria-label="Migration target folder"
                 value={targetFolder}
                 onChange={(e) => setTargetFolder(e.target.value)}
-                placeholder="Optional target folder (e.g. migrated/payments)"
-                className="w-64 rounded border border-[#24324E] bg-[#0B1120] px-2.5 py-1.5 font-mono text-[11px] text-slate-100 placeholder:text-slate-500"
+                placeholder={t("mig.targetFolderPlaceholder")}
+                className="radome-input w-64 rounded border border-[#1F2B42] bg-[#0B1120] px-2.5 py-1.5 font-mono text-[11px] text-slate-100 placeholder:text-slate-500"
               />
               <button
                 type="button"
                 disabled={migrationBusy || !rawContent.trim()}
                 onClick={() => void runPreviewMigration(format, rawContent)}
-                className="rounded bg-[#6366F1] px-3.5 py-1.5 font-medium text-white hover:bg-indigo-500 disabled:opacity-40"
+                className="whitespace-nowrap rounded border border-[#1F2B42] bg-[#141E33] px-3.5 py-1.5 font-medium text-slate-100 hover:border-[#22D3EE]/60 disabled:opacity-40"
               >
-                {migrationBusy ? "Analyzing..." : "Analyze & Preview Migration"}
+                {migrationBusy ? t("mig.analyzing") : t("mig.analyzeBtn")}
               </button>
             </div>
           </div>
@@ -225,16 +215,16 @@ export function MigrationWizardModal() {
           {migrationPreview && (
             <div
               data-testid="migration-preview-panel"
-              className="space-y-3 rounded-lg border border-[#24324E] bg-[#131D33]/80 p-4"
+              className="space-y-3 rounded border border-[#1F2B42] bg-[#141E33]/50 p-4"
             >
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex items-center gap-2">
-                  <span className="font-semibold text-slate-100">Migration Preview</span>
+                  <span className="font-semibold text-slate-100">{t("mig.previewHeading")}</span>
                   <span
                     data-testid="migration-detected-format"
-                    className="rounded-full bg-[#6366F1]/25 px-2.5 py-0.5 font-mono text-[10px] font-semibold uppercase text-indigo-200 ring-1 ring-[#6366F1]/50"
+                    className="rounded border border-[#1F2B42] bg-[#0B1120] px-2 py-0.5 font-mono text-[10px] uppercase text-slate-200"
                   >
-                    Auto-Detected: {migrationPreview.detectedFormat}
+                    {t("mig.detectedFormat", { format: migrationPreview.detectedFormat })}
                   </span>
                   {migrationPreview.sourceName && (
                     <span className="text-slate-400">{migrationPreview.sourceName}</span>
@@ -243,50 +233,46 @@ export function MigrationWizardModal() {
               </div>
 
               <div className="grid grid-cols-2 gap-2 sm:grid-cols-5">
-                <div className="rounded border border-[#24324E] bg-[#0B1120] p-2 text-center">
-                  <div className="font-mono text-base font-bold text-[#22D3EE]">
+                <div className="rounded border border-[#1F2B42] bg-[#0B1120] p-2 text-center">
+                  <div className="font-mono text-base font-semibold text-slate-100">
                     {migrationPreview.folders.length}
                   </div>
-                  <div className="text-[10px] uppercase text-slate-400">Folders</div>
+                  <div className="text-[10px] text-slate-400">{t("mig.stat.folders")}</div>
                 </div>
-                <div className="rounded border border-[#24324E] bg-[#0B1120] p-2 text-center">
-                  <div className="font-mono text-base font-bold text-[#22D3EE]">
+                <div className="rounded border border-[#1F2B42] bg-[#0B1120] p-2 text-center">
+                  <div className="font-mono text-base font-semibold text-slate-100">
                     {migrationPreview.requests.length}
                   </div>
-                  <div className="text-[10px] uppercase text-slate-400">Requests</div>
+                  <div className="text-[10px] text-slate-400">{t("mig.stat.requests")}</div>
                 </div>
-                <div className="rounded border border-[#24324E] bg-[#0B1120] p-2 text-center">
-                  <div className="font-mono text-base font-bold text-indigo-300">
+                <div className="rounded border border-[#1F2B42] bg-[#0B1120] p-2 text-center">
+                  <div className="font-mono text-base font-semibold text-slate-100">
                     {migrationPreview.environments.length}
                   </div>
-                  <div className="text-[10px] uppercase text-slate-400">Environments</div>
+                  <div className="text-[10px] text-slate-400">{t("mig.stat.environments")}</div>
                 </div>
-                <div className="rounded border border-[#24324E] bg-[#0B1120] p-2 text-center">
-                  <div className="font-mono text-base font-bold text-emerald-300">
+                <div className="rounded border border-[#1F2B42] bg-[#0B1120] p-2 text-center">
+                  <div className="font-mono text-base font-semibold text-slate-100">
                     {scriptCount}
                   </div>
-                  <div className="text-[10px] uppercase text-slate-400">Scripts</div>
+                  <div className="text-[10px] text-slate-400">{t("mig.stat.scripts")}</div>
                 </div>
-                <div className="rounded border border-[#24324E] bg-[#0B1120] p-2 text-center">
-                  <div className="font-mono text-base font-bold text-amber-300">
+                <div className="rounded border border-[#1F2B42] bg-[#0B1120] p-2 text-center">
+                  <div className="font-mono text-base font-semibold text-amber-300">
                     {migrationPreview.detectedSecrets.length}
                   </div>
-                  <div className="text-[10px] uppercase text-slate-400">Detected Secrets</div>
+                  <div className="text-[10px] text-slate-400">{t("mig.stat.secrets")}</div>
                 </div>
               </div>
 
               {migrationPreview.detectedSecrets.length > 0 && (
-                <div className="space-y-2 rounded border border-amber-700/60 bg-amber-950/25 p-3">
-                  <div className="flex items-center justify-between">
-                    <span className="font-semibold text-amber-200">
-                      Detected Secrets (Masked — Zero Plaintext Written to Git YAML)
-                    </span>
-                  </div>
+                <div className="space-y-2 rounded border border-amber-800/60 bg-amber-950/20 p-3">
+                  <div className="font-semibold text-amber-200">{t("mig.secretsHeading")}</div>
                   <div className="space-y-1 font-mono text-[11px]">
                     {migrationPreview.detectedSecrets.map((sec) => (
                       <div
                         key={`${sec.key}-${sec.source}`}
-                        className="flex items-center justify-between gap-2 rounded bg-[#0B1120]/70 px-2 py-1"
+                        className="flex items-center justify-between gap-2 rounded bg-[#0B1120]/80 px-2 py-1"
                       >
                         <span className="text-amber-300">{`{{ secret.${sec.key} }}`}</span>
                         <span className="text-slate-400">{sec.source}</span>
@@ -302,19 +288,16 @@ export function MigrationWizardModal() {
                       onChange={(e) => setStoreSecretsInVault(e.target.checked)}
                       className="accent-[#22D3EE]"
                     />
-                    <span>
-                      Store secrets in Encrypted Vault &amp; replace with{" "}
-                      <code className="font-mono text-cyan-300">{`{{ secret.* }}`}</code>
-                    </span>
+                    <span>{t("mig.storeInVault")}</span>
                   </label>
                 </div>
               )}
 
               {migrationPreview.requests.length > 0 && (
-                <div className="max-h-36 space-y-1 overflow-auto rounded border border-[#24324E] bg-[#0B1120] p-2 font-mono text-[11px]">
+                <div className="max-h-36 space-y-1 overflow-auto rounded border border-[#1F2B42] bg-[#0B1120] p-2 font-mono text-[11px]">
                   {migrationPreview.requests.slice(0, 15).map((req, idx) => (
                     <div key={`${req.name}-${idx}`} className="flex items-center gap-2">
-                      <span className="w-12 shrink-0 font-semibold text-cyan-300">
+                      <span className="w-12 shrink-0 font-semibold text-[#22D3EE]">
                         {req.method}
                       </span>
                       <span className="truncate text-slate-200">{req.name}</span>
@@ -323,7 +306,7 @@ export function MigrationWizardModal() {
                   ))}
                   {migrationPreview.requests.length > 15 && (
                     <div className="text-center text-slate-500">
-                      + {migrationPreview.requests.length - 15} more request(s)
+                      {t("mig.moreRequests", { count: migrationPreview.requests.length - 15 })}
                     </div>
                   )}
                 </div>
@@ -349,9 +332,9 @@ export function MigrationWizardModal() {
                       targetFolder.trim() || undefined,
                     )
                   }
-                  className="rounded bg-[#22D3EE] px-4 py-1.5 font-semibold text-[#0B1120] hover:bg-cyan-300 disabled:opacity-40"
+                  className="whitespace-nowrap rounded bg-[#22D3EE] px-4 py-1.5 font-semibold text-[#0B1120] hover:bg-cyan-300 disabled:opacity-40"
                 >
-                  {migrationBusy ? "Migrating..." : "Migrate into Workspace"}
+                  {migrationBusy ? t("mig.migrating") : t("mig.applyBtn")}
                 </button>
               </div>
             </div>
@@ -360,15 +343,19 @@ export function MigrationWizardModal() {
           {migrationApplyResult && (
             <div
               data-testid="migration-apply-result"
-              className="rounded-lg border border-emerald-700/70 bg-emerald-950/35 p-3 text-emerald-200"
+              className="rounded border border-emerald-800/70 bg-emerald-950/30 p-3 text-emerald-200"
             >
               <div className="font-semibold">
-                Migration Complete ({migrationApplyResult.detectedFormat.toUpperCase()})
+                {t("mig.completeTitle", {
+                  format: migrationApplyResult.detectedFormat.toUpperCase(),
+                })}
               </div>
               <div className="mt-1 font-mono text-[11px]">
-                Written {migrationApplyResult.requestsWritten} request(s),{" "}
-                {migrationApplyResult.environmentsWritten} environment(s),{" "}
-                {migrationApplyResult.secretsStored} encrypted vault secret(s).
+                {t("mig.completeSummary", {
+                  reqs: migrationApplyResult.requestsWritten,
+                  envs: migrationApplyResult.environmentsWritten,
+                  secrets: migrationApplyResult.secretsStored,
+                })}
               </div>
             </div>
           )}
