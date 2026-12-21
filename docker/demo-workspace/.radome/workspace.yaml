@@ -1,0 +1,4 @@
+schema_version: 1
+id: ws_01JRADOMEDEMOWORKSPACE0001
+name: Radome Docker Demo
+ai_policy: local_only

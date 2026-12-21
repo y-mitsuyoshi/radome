@@ -1,0 +1,26 @@
+schema_version: 1
+id: req_01JDEMO0000000000000000007
+name: Mock Create Order POST
+protocol: http
+sort_order: 2
+tags:
+  - mock
+  - openapi
+http:
+  method: POST
+  url: http://mock:4010/v1/orders
+  headers:
+    - name: Content-Type
+      value: application/json
+      enabled: true
+  body: |
+    {
+      "sku": "radome-pro",
+      "quantity": 2
+    }
+assertions:
+  - target: status_eq
+    expected: 201
+  - target: json_path_eq
+    path: $.status
+    expected: created

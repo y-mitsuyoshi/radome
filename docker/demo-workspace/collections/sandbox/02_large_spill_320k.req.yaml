@@ -1,0 +1,21 @@
+schema_version: 1
+id: req_01JDEMO0000000000000000002
+name: Large 320 KiB Spill Test
+protocol: http
+sort_order: 2
+tags:
+  - sandbox
+  - spill
+  - performance
+http:
+  method: GET
+  url: http://sandbox:4020/large
+  headers:
+    - name: Accept
+      value: application/x-ndjson
+      enabled: true
+assertions:
+  - target: status_eq
+    expected: 200
+  - target: body_contains
+    needle: line_03199_deterministic_spill_payload_padding

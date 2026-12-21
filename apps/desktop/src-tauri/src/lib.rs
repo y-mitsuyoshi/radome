@@ -5,12 +5,10 @@
 //! immediately and line ranges or raw media payloads are streamed on demand via
 //! `tauri::ipc::Response` or the custom `radome-payload://` URI protocol.
 
-mod ipc_core;
-
 use std::io::Write as _;
 use std::path::PathBuf;
 
-use ipc_core::{
+use radome_app_core::{
     AiSendArgsDto, AiSendResultDto, AppCoreState, CollectionNodeDto, ExecuteHttpArgs,
     ExecutionSummaryDto, GitWorkspaceStatusDto, GraphQlRequestArgsDto, GraphQlSchemaSummaryDto,
     GrpcExecutionResultDto, GrpcReflectedServiceDto, GrpcRequestArgsDto, ImportCollectionResultDto,
@@ -56,7 +54,7 @@ fn init_radome_workspace(
     path: String,
     name: String,
 ) -> Result<String, String> {
-    state.0.init_workspace(path, name)
+    state.0.init_workspace(path, &name)
 }
 
 #[tauri::command]
@@ -83,7 +81,7 @@ fn set_vault_secret(
     name: String,
     value: String,
 ) -> Result<VaultSecretEntryDto, String> {
-    state.0.set_vault_secret(name, value)
+    state.0.set_vault_secret(&name, value)
 }
 
 #[tauri::command]
@@ -119,7 +117,7 @@ async fn execute_grpc_request(args: GrpcRequestArgsDto) -> Result<GrpcExecutionR
 
 #[tauri::command]
 fn reflect_grpc_services(endpoint: String) -> Result<Vec<GrpcReflectedServiceDto>, String> {
-    reflect_grpc_services_standalone(endpoint)
+    reflect_grpc_services_standalone(&endpoint)
 }
 
 #[tauri::command]
@@ -154,7 +152,7 @@ fn mcp_approve_command(
     state: State<'_, AppState>,
     command_sha256: String,
 ) -> Result<McpTrustStatusDto, String> {
-    state.0.mcp_approve_command(command_sha256)
+    state.0.mcp_approve_command(&command_sha256)
 }
 
 #[tauri::command]
@@ -185,12 +183,12 @@ fn import_collection(
     format: String,
     raw_content: String,
 ) -> Result<ImportCollectionResultDto, String> {
-    import_collection_standalone(format, raw_content)
+    import_collection_standalone(format, &raw_content)
 }
 
 #[tauri::command]
 fn lint_openapi_spec(spec_yaml: String) -> Result<Vec<OpenApiLintIssueDto>, String> {
-    lint_openapi_spec_standalone(spec_yaml)
+    lint_openapi_spec_standalone(&spec_yaml)
 }
 
 #[tauri::command]
@@ -222,7 +220,7 @@ fn preview_ai_scrub(
 ) -> Result<ScrubPreviewDto, String> {
     state
         .0
-        .preview_ai_scrub(policy, endpoint, model, raw_prompt)
+        .preview_ai_scrub(policy, &endpoint, model, &raw_prompt)
 }
 
 #[tauri::command]

@@ -1,0 +1,7 @@
+schema_version: 1
+name: OpenAPI Mock Server
+sort_order: 2
+headers:
+  - name: Accept
+    value: application/json
+    enabled: true

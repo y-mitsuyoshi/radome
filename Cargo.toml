@@ -9,7 +9,10 @@ members = [
     "crates/radome-mock",
     "crates/radome-compat",
     "crates/radome-ai",
+    "crates/radome-app-core",
     "crates/radome-cli",
+    "crates/radome-server",
+    "crates/radome-sandbox",
 ]
 # Desktop Tauri crate is excluded from default workspace builds so headless/WSL CI
 # can build and test all Rust core crates without requiring WebKitGTK system libraries.
@@ -54,7 +57,7 @@ serde_json = "1"
 serde_yaml_ng = "0.10"
 url = { version = "2", features = ["serde"] }
 ulid = { version = "1", features = ["serde"] }
-time = { version = "0.3", features = ["serde", "macros"] }
+time = { version = "0.3", features = ["serde", "macros", "formatting"] }
 base64 = "0.22"
 
 # Security & Cryptography

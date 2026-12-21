@@ -1,0 +1,28 @@
+[package]
+name = "radome-server"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "radome-server"
+path = "src/main.rs"
+
+[dependencies]
+axum.workspace = true
+radome-app-core = { path = "../radome-app-core" }
+radome-core = { path = "../radome-core" }
+radome-protocols = { path = "../radome-protocols" }
+rand.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+reqwest.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,30 @@
+[package]
+name = "radome-sandbox"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "radome-sandbox"
+path = "src/main.rs"
+
+[dependencies]
+axum.workspace = true
+futures-util.workspace = true
+prost.workspace = true
+prost-reflect.workspace = true
+radome-protocols = { path = "../radome-protocols" }
+serde.workspace = true
+serde_json.workspace = true
+time.workspace = true
+tokio.workspace = true
+tokio-tungstenite.workspace = true
+tonic.workspace = true
+
+[dev-dependencies]
+reqwest.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

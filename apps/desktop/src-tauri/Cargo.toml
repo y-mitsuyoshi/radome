@@ -13,24 +13,15 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-radome-ai = { path = "../../../crates/radome-ai" }
-radome-auth = { path = "../../../crates/radome-auth" }
-radome-compat = { path = "../../../crates/radome-compat" }
+radome-app-core = { path = "../../../crates/radome-app-core" }
 radome-core = { path = "../../../crates/radome-core" }
-radome-crypto = { path = "../../../crates/radome-crypto" }
-radome-mock = { path = "../../../crates/radome-mock" }
 radome-protocols = { path = "../../../crates/radome-protocols" }
-radome-script = { path = "../../../crates/radome-script" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tauri = { version = "2", features = [] }
 tauri-plugin-clipboard-manager = "2"
 tauri-plugin-dialog = "2"
-time = { version = "0.3", features = ["formatting"] }
 tokio = { version = "1", features = ["full"] }
-ulid = "1"
-url = "2"
-zeroize = "1"
 
 [lints.rust]
 unsafe_code = "deny"

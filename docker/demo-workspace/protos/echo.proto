@@ -1,0 +1,19 @@
+syntax = "proto3";
+package radome.sandbox.v1;
+
+message EchoRequest {
+  string message = 1;
+  int32 count = 2;
+  repeated string tags = 3;
+}
+
+message EchoResponse {
+  string echoed = 1;
+  int32 doubled = 2;
+  repeated string tags = 3;
+  string server = 4;
+}
+
+service EchoService {
+  rpc Echo (EchoRequest) returns (EchoResponse);
+}

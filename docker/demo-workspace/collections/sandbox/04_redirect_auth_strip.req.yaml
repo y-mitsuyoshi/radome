@@ -1,0 +1,31 @@
+schema_version: 1
+id: req_01JDEMO0000000000000000004
+name: Redirect Auth Strip Test (302)
+protocol: http
+sort_order: 4
+tags:
+  - sandbox
+  - security
+  - redirect
+http:
+  method: GET
+  url: http://sandbox:4020/redirect-strip
+  headers:
+    - name: Authorization
+      value: Bearer demo-secret-must-be-stripped-on-cross-origin
+      enabled: true
+    - name: Cookie
+      value: session=demo-cookie-must-be-stripped
+      enabled: true
+assertions:
+  - target: status_eq
+    expected: 200
+  - target: json_path_eq
+    path: $.ok
+    expected: true
+post_script: |
+  const data = radome.response.json();
+  radome.test("Authorization stripped on cross-origin redirect", () => {
+    radome.expect(data.headers.authorization).toBeUndefined();
+    radome.expect(data.headers.cookie).toBeUndefined();
+  });

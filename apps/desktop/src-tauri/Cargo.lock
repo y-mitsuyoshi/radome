@@ -3410,6 +3410,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "radome-app-core"
+version = "0.1.0"
+dependencies = [
+ "radome-ai",
+ "radome-auth",
+ "radome-compat",
+ "radome-core",
+ "radome-crypto",
+ "radome-mock",
+ "radome-protocols",
+ "radome-script",
+ "serde",
+ "serde_json",
+ "time",
+ "tokio",
+ "ulid",
+ "url",
+ "zeroize",
+]
+
+[[package]]
 name = "radome-auth"
 version = "0.1.0"
 dependencies = [
@@ -3472,25 +3493,16 @@ dependencies = [
 name = "radome-desktop"
 version = "0.1.0"
 dependencies = [
- "radome-ai",
- "radome-auth",
- "radome-compat",
+ "radome-app-core",
  "radome-core",
- "radome-crypto",
- "radome-mock",
  "radome-protocols",
- "radome-script",
  "serde",
  "serde_json",
  "tauri",
  "tauri-build",
  "tauri-plugin-clipboard-manager",
  "tauri-plugin-dialog",
- "time",
  "tokio",
- "ulid",
- "url",
- "zeroize",
 ]
 
 [[package]]

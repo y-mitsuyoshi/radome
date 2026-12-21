@@ -85,7 +85,7 @@ struct MockServerSlot {
     routes: Vec<MockRouteConfigDto>,
 }
 
-/// Shared application core state managed by Tauri.
+/// Shared application core state managed by Tauri or `radome-server`.
 pub struct AppCoreState {
     http_engine: HttpEngine,
     executions: RwLock<ExecutionStore>,
@@ -95,6 +95,24 @@ pub struct AppCoreState {
     mcp_trust_store: RwLock<McpTrustStore>,
     ws_client: AsyncMutex<Option<WsClient>>,
     mock_server: AsyncMutex<MockServerSlot>,
+}
+
+impl std::fmt::Debug for AppCoreState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let workspace_open = self
+            .workspace_root
+            .read()
+            .is_ok_and(|guard| guard.is_some());
+        let vault_secret_count = self
+            .vault_secrets
+            .read()
+            .ok()
+            .map_or(0, |guard| guard.len());
+        f.debug_struct("AppCoreState")
+            .field("workspace_open", &workspace_open)
+            .field("vault_secret_count", &vault_secret_count)
+            .finish_non_exhaustive()
+    }
 }
 
 impl AppCoreState {
@@ -310,9 +328,9 @@ impl AppCoreState {
         Ok((bytes, content_type))
     }
 
-    pub fn init_workspace(&self, path: String, name: String) -> Result<String, String> {
+    pub fn init_workspace(&self, path: String, name: &str) -> Result<String, String> {
         let root = PathBuf::from(&path);
-        let cfg = init_workspace_dir(&root, &name).map_err(|err| err.to_string())?;
+        let cfg = init_workspace_dir(&root, name).map_err(|err| err.to_string())?;
         if let Ok(mut guard) = self.workspace_root.write() {
             *guard = Some(root);
         }
@@ -340,6 +358,55 @@ impl AppCoreState {
             ai_policy: cfg.ai_policy,
             path: Some(path),
         })
+    }
+
+    /// Returns whether a workspace directory is currently open.
+    pub fn has_workspace(&self) -> bool {
+        self.workspace_root
+            .read()
+            .is_ok_and(|guard| guard.is_some())
+    }
+
+    /// Opens an existing workspace at `path` or initializes a new one when `.radome/workspace.yaml` is absent.
+    pub fn open_or_init_workspace(
+        &self,
+        path: impl AsRef<Path>,
+        default_name: &str,
+    ) -> Result<WorkspaceConfigDto, String> {
+        let root = path.as_ref();
+        let ws_file = root.join(WORKSPACE_META_DIR).join("workspace.yaml");
+        let path_str = root.to_string_lossy().into_owned();
+        if ws_file.is_file() {
+            self.open_workspace(path_str)
+        } else {
+            let cfg = init_workspace_dir(root, default_name).map_err(|err| err.to_string())?;
+            if let Ok(mut guard) = self.workspace_root.write() {
+                *guard = Some(root.to_path_buf());
+            }
+            Ok(WorkspaceConfigDto {
+                schema_version: cfg.schema_version,
+                id: cfg.id,
+                name: cfg.name,
+                ai_policy: cfg.ai_policy,
+                path: Some(path_str),
+            })
+        }
+    }
+
+    /// Seeds a single vault secret only when the in-memory vault is currently empty.
+    pub fn seed_vault_secret_if_empty(&self, name: &str, value: &str) -> Result<bool, String> {
+        let is_empty = {
+            let guard = self
+                .vault_secrets
+                .read()
+                .map_err(|_| "failed to acquire vault read lock".to_owned())?;
+            guard.is_empty()
+        };
+        if !is_empty {
+            return Ok(false);
+        }
+        self.set_vault_secret(name, value.to_owned())?;
+        Ok(true)
     }
 
     pub fn list_workspace_tree(&self) -> Result<Vec<CollectionNodeDto>, String> {
@@ -374,7 +441,7 @@ impl AppCoreState {
 
     pub fn set_vault_secret(
         &self,
-        name: String,
+        name: &str,
         value: String,
     ) -> Result<VaultSecretEntryDto, String> {
         let trimmed = name.trim().to_owned();
@@ -573,7 +640,7 @@ impl AppCoreState {
         }
     }
 
-    pub fn mcp_approve_command(&self, command_sha256: String) -> Result<McpTrustStatusDto, String> {
+    pub fn mcp_approve_command(&self, command_sha256: &str) -> Result<McpTrustStatusDto, String> {
         let trimmed = command_sha256.trim().to_ascii_lowercase();
         if trimmed.len() != 64 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err("commandSha256 must be a 64-character hex SHA-256 digest".to_owned());
@@ -769,7 +836,7 @@ impl AppCoreState {
             last_err.unwrap_or_else(|| format!("failed to bind mock server on 127.0.0.1:{port}"))
         })?;
         let listen_addr = running.addr().to_string();
-        slot.routes = routes.clone();
+        slot.routes.clone_from(&routes);
         slot.server = Some(running);
 
         Ok(MockServerStateDto {
@@ -861,21 +928,21 @@ impl AppCoreState {
     pub fn preview_ai_scrub(
         &self,
         policy: WorkspaceAiPolicy,
-        endpoint: String,
+        endpoint: &str,
         model: String,
-        raw_prompt: String,
+        raw_prompt: &str,
     ) -> Result<ScrubPreviewDto, String> {
-        let parsed_url = Url::parse(&endpoint).map_err(|err| err.to_string())?;
+        let parsed_url = Url::parse(endpoint).map_err(|err| err.to_string())?;
         let known_secrets = self.known_secrets()?;
         let scrubber = SecretScrubber::new(known_secrets);
-        let scrubbed = scrubber
-            .scrub(policy, &parsed_url, model, &raw_prompt)
+        let sanitized = scrubber
+            .scrub(policy, &parsed_url, model, raw_prompt)
             .map_err(|err| err.to_string())?;
 
         Ok(ScrubPreviewDto {
-            model: scrubbed.model().to_owned(),
-            scrubbed_prompt: scrubbed.prompt().to_owned(),
-            redaction_count: scrubbed.redaction_count(),
+            model: sanitized.model().to_owned(),
+            scrubbed_prompt: sanitized.prompt().to_owned(),
+            redaction_count: sanitized.redaction_count(),
         })
     }
 
@@ -902,7 +969,7 @@ impl AppCoreState {
             build_workflow_prompt(args.workflow, &args.approved_scrubbed_prompt)
         };
 
-        let scrubbed = scrubber
+        let sanitized = scrubber
             .scrub(args.policy, &parsed_url, args.model.clone(), &prompt_body)
             .map_err(|err| err.to_string())?;
 
@@ -911,7 +978,7 @@ impl AppCoreState {
             HttpAiProviderConfig::new(args.provider, parsed_url, api_key, args.policy);
         let client = HttpAiProvider::new(provider_cfg).map_err(|err| err.to_string())?;
         let completion = client
-            .complete(&scrubbed)
+            .complete(&sanitized)
             .await
             .map_err(|err| err.to_string())?;
 
@@ -922,7 +989,7 @@ impl AppCoreState {
             output: completion.content,
             redaction_count: args
                 .redaction_count
-                .saturating_add(scrubbed.redaction_count()),
+                .saturating_add(sanitized.redaction_count()),
             schema_only: args.schema_only,
         })
     }
@@ -983,7 +1050,7 @@ pub async fn execute_grpc_request_standalone(
 }
 
 pub fn reflect_grpc_services_standalone(
-    endpoint: String,
+    endpoint: &str,
 ) -> Result<Vec<GrpcReflectedServiceDto>, String> {
     let trimmed = endpoint.trim();
     if trimmed.is_empty() {
@@ -1085,17 +1152,17 @@ pub async fn run_quickjs_script_standalone(
 
 pub fn import_collection_standalone(
     format: String,
-    raw_content: String,
+    raw_content: &str,
 ) -> Result<ImportCollectionResultDto, String> {
     let mut warnings = Vec::new();
     let specs = match format.as_str() {
-        "postman" => import_collection(ImportFormat::PostmanV21, &raw_content),
-        "insomnia" => import_collection(ImportFormat::InsomniaV5, &raw_content)
-            .or_else(|_| import_collection(ImportFormat::InsomniaV4, &raw_content)),
-        "bruno" => import_collection(ImportFormat::Bruno, &raw_content),
-        "openapi" => import_collection(ImportFormat::OpenApi3, &raw_content),
-        "har" => import_collection(ImportFormat::Har12, &raw_content),
-        "curl" => import_collection(ImportFormat::Curl, &raw_content),
+        "postman" => import_collection(ImportFormat::PostmanV21, raw_content),
+        "insomnia" => import_collection(ImportFormat::InsomniaV5, raw_content)
+            .or_else(|_| import_collection(ImportFormat::InsomniaV4, raw_content)),
+        "bruno" => import_collection(ImportFormat::Bruno, raw_content),
+        "openapi" => import_collection(ImportFormat::OpenApi3, raw_content),
+        "har" => import_collection(ImportFormat::Har12, raw_content),
+        "curl" => import_collection(ImportFormat::Curl, raw_content),
         other => {
             return Err(format!("unsupported import format `{other}`"));
         }
@@ -1118,8 +1185,8 @@ pub fn import_collection_standalone(
     })
 }
 
-pub fn lint_openapi_spec_standalone(spec_yaml: String) -> Result<Vec<OpenApiLintIssueDto>, String> {
-    let findings = lint_openapi(&spec_yaml).map_err(|err| err.to_string())?;
+pub fn lint_openapi_spec_standalone(spec_yaml: &str) -> Result<Vec<OpenApiLintIssueDto>, String> {
+    let findings = lint_openapi(spec_yaml).map_err(|err| err.to_string())?;
     Ok(findings
         .into_iter()
         .map(|f| OpenApiLintIssueDto {
@@ -1138,6 +1205,14 @@ pub fn lint_openapi_spec_standalone(spec_yaml: String) -> Result<Vec<OpenApiLint
 pub struct ExecutionStore {
     order: VecDeque<String>,
     entries: HashMap<String, HttpExecutionResult>,
+}
+
+impl std::fmt::Debug for ExecutionStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExecutionStore")
+            .field("retained_count", &self.entries.len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl Default for ExecutionStore {
@@ -1741,7 +1816,7 @@ pub fn parse_payload_uri(uri: &str) -> Result<PayloadRangeRequest, PayloadUriErr
 
 /// Returns a safe non-executable Content-Type for `?raw=1` responses.
 /// Active document types (`text/html`, `image/svg+xml`, `application/javascript`) are
-/// downgraded to `application/octet-stream` to prevent XSS inside the WebView.
+/// downgraded to `application/octet-stream` to prevent XSS inside the `WebView`.
 pub fn safe_raw_content_type(headers: &[(String, String)]) -> String {
     let raw_ct = headers
         .iter()
@@ -1791,7 +1866,11 @@ pub fn cleanup_stale_spill_files(spill_dir: &Path) {
         let Some(name) = file_name.to_str() else {
             continue;
         };
-        if name.starts_with("payload_") && name.ends_with(".bin") {
+        if name.starts_with("payload_")
+            && Path::new(name)
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("bin"))
+        {
             let _ = std::fs::remove_file(entry.path());
         }
     }
@@ -1873,7 +1952,6 @@ fn apply_auth_config(
     body_bytes: &[u8],
 ) -> Result<(), String> {
     match auth.auth_type.as_str() {
-        "" | "none" => Ok(()),
         "bearer" | "oauth2_pkce" => {
             if let Some(tok) = auth.token.as_deref().filter(|s| !s.is_empty()) {
                 let secret = Zeroizing::new(tok.to_owned());
@@ -1914,7 +1992,7 @@ fn apply_auth_config(
                     let parsed = Url::parse(url).map_err(|err| err.to_string())?;
                     let updated =
                         apply_api_key_to_url(&parsed, &cfg).map_err(|err| err.to_string())?;
-                    *url = updated.as_str().to_owned();
+                    updated.as_str().clone_into(url);
                 }
                 ApiKeyInjection::Cookie { cookie_pair } => {
                     set_or_replace_header(headers, "Cookie", cookie_pair.as_str());
@@ -1975,7 +2053,7 @@ fn set_or_replace_header(headers: &mut Vec<(String, String)>, name: &str, value:
         .iter_mut()
         .find(|(k, _)| k.eq_ignore_ascii_case(name))
     {
-        existing.1 = value.to_owned();
+        value.clone_into(&mut existing.1);
     } else {
         headers.push((name.to_owned(), value.to_owned()));
     }
@@ -2076,12 +2154,11 @@ fn resolve_ai_provider_api_key(
     provider: ProviderKind,
 ) -> Option<SecretString> {
     let candidates: &[&str] = match provider {
-        ProviderKind::OpenAi => &["OPENAI_API_KEY", "AI_API_KEY"],
         ProviderKind::OpenRouter => &["OPENROUTER_API_KEY", "AI_API_KEY"],
         ProviderKind::Anthropic => &["ANTHROPIC_API_KEY", "AI_API_KEY"],
         ProviderKind::Gemini => &["GEMINI_API_KEY", "GOOGLE_API_KEY", "AI_API_KEY"],
         ProviderKind::Ollama => &["OLLAMA_API_KEY"],
-        ProviderKind::OpenAiCompatible => &["OPENAI_API_KEY", "AI_API_KEY"],
+        ProviderKind::OpenAi | ProviderKind::OpenAiCompatible => &["OPENAI_API_KEY", "AI_API_KEY"],
     };
     for key in candidates {
         if let Some(secret) = state.lookup_secret_opt(key) {
@@ -2232,7 +2309,6 @@ fn grpc_status_name(code: i32) -> &'static str {
     match code {
         0 => "OK",
         1 => "CANCELLED",
-        2 => "UNKNOWN",
         3 => "INVALID_ARGUMENT",
         4 => "DEADLINE_EXCEEDED",
         5 => "NOT_FOUND",
@@ -2261,7 +2337,7 @@ pub fn parse_git_porcelain_v1(output: &str) -> GitWorkspaceStatusDto {
         if let Some(header) = line.strip_prefix("## ") {
             let main_part = header.split("...").next().unwrap_or(header).trim();
             if !main_part.is_empty() {
-                branch = main_part.to_owned();
+                main_part.clone_into(&mut branch);
             }
             if let Some(bracket_start) = header.find('[')
                 && let Some(bracket_end) = header[bracket_start..].find(']')
@@ -2471,15 +2547,15 @@ mod tests {
         let state = AppCoreState::new(engine);
 
         state.set_vault_secret(
-            "CUSTOM_INTERNAL_KEY".to_owned(),
+            "CUSTOM_INTERNAL_KEY",
             "my-ultra-secret-value-987654".to_owned(),
         )?;
 
         let preview = state.preview_ai_scrub(
             WorkspaceAiPolicy::LocalOnly,
-            "http://127.0.0.1:11434/api/chat".to_owned(),
+            "http://127.0.0.1:11434/api/chat",
             "llama3.2".to_owned(),
-            "Debug token: my-ultra-secret-value-987654".to_owned(),
+            "Debug token: my-ultra-secret-value-987654",
         )?;
 
         assert!(
@@ -2514,7 +2590,7 @@ mod tests {
             .command_sha256
             .ok_or_else(|| "expected command sha256".to_owned())?;
 
-        let approved = state.mcp_approve_command(hash.clone())?;
+        let approved = state.mcp_approve_command(&hash)?;
         assert!(approved.trusted);
         assert!(!approved.requires_approval);
 

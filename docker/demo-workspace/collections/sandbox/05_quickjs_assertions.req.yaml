@@ -1,0 +1,38 @@
+schema_version: 1
+id: req_01JDEMO0000000000000000005
+name: QuickJS Assertion Demo
+protocol: http
+sort_order: 5
+tags:
+  - sandbox
+  - quickjs
+  - assertions
+http:
+  method: POST
+  url: http://sandbox:4020/echo
+  headers:
+    - name: Content-Type
+      value: application/json
+      enabled: true
+  body: |
+    {
+      "service": "radome",
+      "check": "quickjs-sandbox",
+      "count": 7
+    }
+assertions:
+  - target: status_eq
+    expected: 200
+  - target: duration_lt_ms
+    max_ms: 5000
+  - target: json_path_eq
+    path: $.json.count
+    expected: 7
+post_script: |
+  const payload = radome.response.json();
+  radome.test("Echoed JSON matches expected payload", () => {
+    radome.expect(payload.ok).toBe(true);
+    radome.expect(payload.json.service).toBe("radome");
+    radome.expect(payload.json.count).toBe(7);
+  });
+  radome.env.set("LAST_DEMO_STATUS", String(radome.response.status));

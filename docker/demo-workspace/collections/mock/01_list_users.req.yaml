@@ -1,0 +1,20 @@
+schema_version: 1
+id: req_01JDEMO0000000000000000006
+name: Mock Users GET
+protocol: http
+sort_order: 1
+tags:
+  - mock
+  - openapi
+http:
+  method: GET
+  url: http://mock:4010/v1/users
+  headers:
+    - name: Accept
+      value: application/json
+      enabled: true
+assertions:
+  - target: status_eq
+    expected: 200
+  - target: body_contains
+    needle: Ada Lovelace

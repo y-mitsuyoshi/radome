@@ -1,0 +1,32 @@
+schema_version: 1
+id: req_01JDEMO0000000000000000001
+name: Echo POST (JSON)
+protocol: http
+sort_order: 1
+tags:
+  - sandbox
+  - echo
+http:
+  method: POST
+  url: http://sandbox:4020/echo?source=demo
+  headers:
+    - name: Content-Type
+      value: application/json
+      enabled: true
+    - name: Accept
+      value: application/json
+      enabled: true
+  body: |
+    {
+      "hello": "radome",
+      "mode": "docker-quickstart"
+    }
+assertions:
+  - target: status_eq
+    expected: 200
+  - target: json_path_eq
+    path: $.ok
+    expected: true
+  - target: json_path_eq
+    path: $.method
+    expected: POST

@@ -1658,6 +1658,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "radome-app-core"
+version = "0.1.0"
+dependencies = [
+ "radome-ai",
+ "radome-auth",
+ "radome-compat",
+ "radome-core",
+ "radome-crypto",
+ "radome-mock",
+ "radome-protocols",
+ "radome-script",
+ "serde",
+ "serde_json",
+ "time",
+ "tokio",
+ "ulid",
+ "url",
+ "zeroize",
+]
+
+[[package]]
 name = "radome-auth"
 version = "0.1.0"
 dependencies = [
@@ -1772,6 +1793,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "radome-sandbox"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "futures-util",
+ "prost",
+ "prost-reflect",
+ "radome-protocols",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "time",
+ "tokio",
+ "tokio-tungstenite",
+ "tonic",
+]
+
+[[package]]
 name = "radome-script"
 version = "0.1.0"
 dependencies = [
@@ -1780,6 +1820,23 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror",
+]
+
+[[package]]
+name = "radome-server"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "radome-app-core",
+ "radome-core",
+ "radome-protocols",
+ "rand 0.8.8",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "url",
 ]
 
 [[package]]

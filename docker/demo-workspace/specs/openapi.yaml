@@ -1,0 +1,63 @@
+openapi: "3.1.0"
+info:
+  title: Radome Demo Mock API
+  version: "1.0.0"
+  description: Local OpenAPI 3.1 specification served by `radome mock` in Docker Compose.
+paths:
+  /v1/health:
+    get:
+      operationId: getHealth
+      summary: Health check endpoint
+      responses:
+        "200":
+          description: Service is healthy
+          content:
+            application/json:
+              example:
+                status: ok
+                service: radome-mock
+  /v1/users:
+    get:
+      operationId: listUsers
+      summary: List sample users
+      responses:
+        "200":
+          description: Array of users
+          content:
+            application/json:
+              example:
+                users:
+                  - id: usr_01
+                    name: Ada Lovelace
+                    role: admin
+                  - id: usr_02
+                    name: Grace Hopper
+                    role: engineer
+  /v1/users/{id}:
+    get:
+      operationId: getUserById
+      summary: Fetch a user by identifier
+      responses:
+        "200":
+          description: User detail
+          content:
+            application/json:
+              example:
+                id: usr_01
+                name: Ada Lovelace
+                role: admin
+                active: true
+  /v1/orders:
+    post:
+      operationId: createOrder
+      summary: Create a mock order
+      responses:
+        "201":
+          description: Order created
+          content:
+            application/json:
+              example:
+                id: ord_01JRADOMEDEMO
+                status: created
+                currency: USD
+                total_cents: 4200

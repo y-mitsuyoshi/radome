@@ -3,7 +3,7 @@
 Fast, local-first, security-hardened cross-platform API client (Windows / macOS / Linux) built with **Rust + Tauri v2 + React + CodeMirror 6**, with privacy-preserving **BYOK AI** support.
 
 - **App Identifier**: `dev.radome.app` / **CLI**: `radome`
-- **Status**: Milestones 1–6 implemented across all 9 Rust workspace crates, the Tauri v2 desktop backend (28 IPC commands), the React/TypeScript/CodeMirror 6 desktop UI, and 3-OS CI + supply-chain checks.
+- **Status**: Milestones 1–6 implemented across all 12 Rust workspace crates (including shared `radome-app-core`, headless browser bridge `radome-server`, and multi-protocol `radome-sandbox`), the Tauri v2 desktop backend (28 IPC commands), the React/TypeScript/CodeMirror 6 desktop UI, Docker Compose hands-on stack, and 3-OS CI + supply-chain checks.
 
 ## Documentation
 
@@ -17,7 +17,7 @@ Fast, local-first, security-hardened cross-platform API client (Windows / macOS 
 
 ```text
 radome/
-├── crates/                     # Cargo workspace members (9 crates)
+├── crates/                     # Cargo workspace members (12 crates)
 │   ├── radome-core/            # .radome/ YAML (atomic LF/POSIX), 5-layer env stack, templates/DAG chaining, SQLite WAL+FTS5, RFC 6265 CookieJar, recursive collection loader
 │   ├── radome-crypto/          # OS keyring, mutex-hardened Argon2id + XChaCha20-Poly1305 vault, Zeroize types & HMAC/SHA-256 helpers
 │   ├── radome-protocols/       # Streaming HTTP/1.1+2 engine, cross-origin redirect header stripping (incl. 307/308 Content-Length), per-host TLS/mTLS & proxy/NO_PROXY, 256 KiB spill + O(1) seek, GraphQL, gRPC (protox + prost-reflect + tonic), WebSocket, SSE, trust-gated MCP (Streamable HTTP & stdio)
@@ -26,7 +26,13 @@ radome/
 │   ├── radome-mock/            # OpenAPI 3.0/3.1 linter, OpenAPI route generator, embedded axum mock server (path params, latency, bounded capture)
 │   ├── radome-compat/          # cURL, Insomnia v4/v5, Postman v2.1, Bruno (.bru), OpenAPI 3, HAR 1.2 importers & shell-safe secret-masked code snippets (cURL/Rust/Go/TS/Python)
 │   ├── radome-ai/              # Workspace AI policy (disabled/local_only/cloud_allowed), 4-stage SecretScrubber, compile-time ScrubbedPromptRequest, Schema-Only mode, redirect-blocking HttpAiProvider (OpenAI/OpenRouter/Anthropic/Gemini/Ollama/OpenAI-compatible)
+│   ├── radome-app-core/        # Shared Tauri-free IPC core (`AppCoreState`, all 28 command handlers, payload spill/URI helpers) used by both `radome-desktop` and `radome-server`
+│   ├── radome-server/          # Headless Axum web-bridge server serving unmodified `apps/desktop/dist` with runtime-only `window.__TAURI_INTERNALS__` shim & CSRF/token guards
+│   ├── radome-sandbox/         # Local multi-protocol sandbox target (HTTP/GraphQL/SSE/gRPC/WebSocket) for zero-dependency hands-on testing
 │   └── radome-cli/             # Headless `radome` CLI (`init`, `send`, `run` + JUnit/JSON + QuickJS/assertions, `import`, `snippet`, `lint`, `mock`)
+├── docker/demo-workspace/      # Pre-seeded Git-tracked demo workspace (collections, environments, OpenAPI 3.1 spec, echo.proto)
+├── Dockerfile                  # Multi-stage Node 22 + Rust + non-root Debian runtime image
+├── docker-compose.yml          # One-command stack: Radome UI (`1420`) + OpenAPI Mock (`4010`) + Multi-protocol Sandbox (`4020-4022`)
 ├── apps/desktop/               # Tauri v2 + Vite + React 19 + TypeScript + CodeMirror 6 + Tailwind v4
 │   ├── src/                    # Full M1–M6 IDE shell, pooled CM6, bounded-LRU virtualized viewer, multi-protocol consoles, Tools & BYOK AI scrubber preview drawers
 │   └── src-tauri/              # radome-desktop crate (28 IPC commands, radome-payload:// line-range & ?raw=1 protocol, vault-wired SecretScrubber)
@@ -76,6 +82,59 @@ cargo deny --color never --locked --manifest-path apps/desktop/src-tauri/Cargo.t
 
 # CLI smoke test
 ./target/release/radome --help
+```
+
+## Docker Quickstart & Hands-On Testing Guide
+
+Spin up the full Radome web UI backed by the **real Rust IPC core** (`radome-server` -> `radome-app-core`), an **OpenAPI 3.1 mock server** (`radome mock`), and a **local multi-protocol sandbox** (`radome-sandbox` for HTTP, GraphQL, SSE, gRPC, and WebSocket) with zero external internet dependencies:
+
+```bash
+docker compose up -d --build
+```
+
+> **Windows / WSL2 Note**: If Docker Desktop WSL integration is disabled in your distro, run `docker` and `docker compose` commands from **Windows PowerShell** inside the repository directory (for example `\\wsl.localhost\Ubuntu-24.04\home\<user>\projects\radome`), rather than inside `wsl`.
+
+### Exposed Services (Host Loopback Only)
+
+| Service | Host URL | Internal Docker URL | Purpose |
+| --- | --- | --- | --- |
+| `radome` | `http://127.0.0.1:1420` | `http://radome:1420` | Production React/CM6 UI + real Rust IPC bridge (`/__radome_ipc/*`, `/__radome_payload/*`, `/healthz`) |
+| `mock` | `http://127.0.0.1:4010` | `http://mock:4010` | `radome mock` serving `/workspace/specs/openapi.yaml` (`/v1/health`, `/v1/users`, `/v1/orders`) |
+| `sandbox` (HTTP/GQL/SSE) | `http://127.0.0.1:4020` | `http://sandbox:4020` | `/echo`, `/redirect-strip`, `/large` (>320 KiB spill), `/html`, `/status/{code}`, `/graphql`, `/sse`, `/healthz` |
+| `sandbox` (gRPC) | `http://127.0.0.1:4021` | `http://sandbox:4021` | Tonic gRPC `radome.sandbox.v1.EchoService/Echo` matching `/workspace/protos/echo.proto` |
+| `sandbox` (WebSocket) | `ws://127.0.0.1:4022` | `ws://sandbox:4022` | `tokio-tungstenite` text & binary echo server |
+
+### Hands-On Demo Walkthrough
+
+1. Open **http://127.0.0.1:1420** in your browser. The pre-seeded `/workspace` demo collections and a sample vault secret (`DEMO_API_KEY`) load automatically.
+2. **HTTP Echo & Assertions**: Click **Sandbox Live Targets -> Echo POST (JSON)** and press **Send** (`Ctrl/Cmd+Enter`). Inspect status, JSON body, headers, and timing waterfall.
+3. **256 KiB Spill & Virtualized Range IPC**: Click **Large 320 KiB Spill Test** (`GET http://sandbox:4020/large`) and send. Verify the badge shows `Spilled (Range IPC)` and scroll smoothly through 3,200 lines fetched on demand via binary `read_payload_lines`.
+4. **Sandboxed HTML Preview**: Click **HTML Sandbox Preview Test** (`GET http://sandbox:4020/html`), switch response view to **HTML**, and verify `<iframe sandbox="">` blocks the inline `<script>` (`Script status: BLOCKED (safe)`).
+5. **Cross-Origin Redirect Auth Stripping**: Click **Redirect Auth Strip Test (302)** (`GET http://sandbox:4020/redirect-strip`). `sandbox` redirects (`302`) to `http://sandbox-alt:4020/echo`; inspect the returned `headers` JSON to confirm `authorization` and `cookie` were stripped by `radome-protocols`.
+6. **Multi-Protocol Consoles**:
+   - **GraphQL**: Endpoint `http://sandbox:4020/graphql` -> click **Introspect**, then run `query { hello items { id name tag } }`.
+   - **gRPC**: Endpoint `http://sandbox:4021`, Proto path `/workspace/protos/echo.proto`, Service `radome.sandbox.v1.EchoService`, Method `Echo`, Payload `{"message":"hello","count":21,"tags":["docker"]}`.
+   - **WebSocket**: Connect to `ws://sandbox:4022/ws` and send text or binary frames.
+   - **SSE**: Connect to `http://sandbox:4020/sse` to stream 5 events and test the LLM delta chunk combiner.
+7. **Vault, SecretScrubber & Git Status**:
+   - Open **Vault & Env** to view/reveal/add secrets (`DEMO_API_KEY` is pre-seeded).
+   - Open **AI**, paste the revealed `DEMO_API_KEY` into the prompt, and run **Step 1: Dry-Run Scrub Preview** to verify `SecretScrubber` redacts it before any send. (Ollama on the host is reachable from the container via `host.docker.internal:11434`.)
+   - Open **Tools** to test OpenAPI linting, collection import, and live **Git Status** on `/workspace`.
+
+### Running the Headless `radome` CLI Inside Docker
+
+```bash
+# Run the full demo collection (including Rust assertions + QuickJS post-response scripts)
+docker compose exec radome radome run /workspace/collections --env docker
+
+# Send a single templated request using environments/docker.yaml
+docker compose exec radome radome send "{{ env.BASE_URL }}/echo" --env docker --workspace /workspace
+
+# Lint the demo OpenAPI 3.1 specification
+docker compose exec radome radome lint /workspace/specs/openapi.yaml
+
+# Stop and remove containers
+docker compose down
 ```
 
 ## Browser UI Verification (Dev-Only Mock IPC)
