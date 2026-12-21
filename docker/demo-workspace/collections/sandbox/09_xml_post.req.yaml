@@ -1,0 +1,33 @@
+schema_version: 1
+id: req_01JDEMO0000000000000000011
+name: XML POST
+protocol: http
+sort_order: 9
+tags:
+  - sandbox
+  - body
+  - xml
+http:
+  method: POST
+  url: "{{ env.BASE_URL }}/echo"
+  headers:
+    - name: Content-Type
+      value: application/xml; charset=utf-8
+      enabled: true
+    - name: Accept
+      value: application/json
+      enabled: true
+  body: |
+    <?xml version="1.0" encoding="UTF-8"?>
+    <request>
+      <service>radome</service>
+      <mode>xml-demo</mode>
+    </request>
+assertions:
+  - target: status_eq
+    expected: 200
+  - target: json_path_eq
+    path: $.ok
+    expected: true
+  - target: body_contains
+    needle: "<mode>xml-demo</mode>"

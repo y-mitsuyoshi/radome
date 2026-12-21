@@ -5,17 +5,20 @@
 //! immediately and line ranges or raw media payloads are streamed on demand via
 //! `tauri::ipc::Response` or the custom `radome-payload://` URI protocol.
 
+use std::collections::BTreeMap;
 use std::io::Write as _;
 use std::path::PathBuf;
 
 use radome_app_core::{
-    AiSendArgsDto, AiSendResultDto, AppCoreState, CollectionNodeDto, ExecuteHttpArgs,
-    ExecutionSummaryDto, GitWorkspaceStatusDto, GraphQlRequestArgsDto, GraphQlSchemaSummaryDto,
-    GrpcExecutionResultDto, GrpcReflectedServiceDto, GrpcRequestArgsDto, ImportCollectionResultDto,
+    AiSendArgsDto, AiSendResultDto, AppCoreState, CollectionNodeDto, EnvironmentDto,
+    ExecuteHttpArgs, ExecutionSummaryDto, ExportTeamBundleArgs, GitWorkspaceStatusDto,
+    GraphQlRequestArgsDto, GraphQlSchemaSummaryDto, GrpcExecutionResultDto,
+    GrpcReflectedServiceDto, GrpcRequestArgsDto, ImportCollectionResultDto, ImportTeamBundleArgs,
     McpServerConfigDto, McpToolCallResultDto, McpToolInfoDto, McpTrustStatusDto,
     MockRouteConfigDto, MockServerStateDto, OpenApiLintIssueDto, PAYLOAD_SECURITY_HEADERS,
     PayloadUriError, ScriptExecutionReportDto, ScriptRunArgsDto, ScrubPreviewDto, SseEventItemDto,
-    VaultSecretEntryDto, WorkspaceConfigDto, WsMessageItemDto, cleanup_stale_spill_files,
+    TeamBundleSummaryDto, TeamVaultStatusDto, VaultSecretEntryDto, WorkspaceConfigDto,
+    WorkspaceEnvironmentsDto, WsMessageItemDto, cleanup_stale_spill_files,
     execute_grpc_request_standalone, import_collection_standalone, lint_openapi_spec_standalone,
     parse_payload_uri, reflect_grpc_services_standalone, run_quickjs_script_standalone,
     sse_connect_standalone,
@@ -231,6 +234,91 @@ async fn send_scrubbed_ai_prompt(
     state.0.send_scrubbed_ai_prompt(args).await
 }
 
+#[tauri::command]
+fn load_workspace_environments(
+    state: State<'_, AppState>,
+) -> Result<WorkspaceEnvironmentsDto, String> {
+    state.0.load_workspace_environments()
+}
+
+#[tauri::command]
+fn save_workspace_environment(
+    state: State<'_, AppState>,
+    name: String,
+    variables: BTreeMap<String, String>,
+) -> Result<EnvironmentDto, String> {
+    state.0.save_workspace_environment(&name, variables)
+}
+
+#[tauri::command]
+fn set_active_environment(
+    state: State<'_, AppState>,
+    name: String,
+) -> Result<WorkspaceEnvironmentsDto, String> {
+    state.0.set_active_environment(&name)
+}
+
+#[tauri::command]
+fn team_vault_status(state: State<'_, AppState>) -> Result<TeamVaultStatusDto, String> {
+    state.0.team_vault_status()
+}
+
+#[tauri::command]
+fn team_vault_create(
+    state: State<'_, AppState>,
+    passphrase: String,
+) -> Result<TeamVaultStatusDto, String> {
+    state.0.team_vault_create(passphrase)
+}
+
+#[tauri::command]
+fn team_vault_unlock(
+    state: State<'_, AppState>,
+    passphrase: String,
+) -> Result<TeamVaultStatusDto, String> {
+    state.0.team_vault_unlock(passphrase)
+}
+
+#[tauri::command]
+fn team_vault_lock(state: State<'_, AppState>) -> Result<TeamVaultStatusDto, String> {
+    state.0.team_vault_lock()
+}
+
+#[tauri::command]
+fn team_vault_list(state: State<'_, AppState>) -> Result<Vec<VaultSecretEntryDto>, String> {
+    state.0.team_vault_list()
+}
+
+#[tauri::command]
+fn team_vault_set_secret(
+    state: State<'_, AppState>,
+    name: String,
+    value: String,
+) -> Result<VaultSecretEntryDto, String> {
+    state.0.team_vault_set_secret(&name, value)
+}
+
+#[tauri::command]
+fn team_vault_delete_secret(state: State<'_, AppState>, name: String) -> Result<(), String> {
+    state.0.team_vault_delete_secret(&name)
+}
+
+#[tauri::command]
+fn export_team_bundle(
+    state: State<'_, AppState>,
+    args: ExportTeamBundleArgs,
+) -> Result<TeamBundleSummaryDto, String> {
+    state.0.export_team_bundle(args)
+}
+
+#[tauri::command]
+fn import_team_bundle(
+    state: State<'_, AppState>,
+    args: ImportTeamBundleArgs,
+) -> Result<TeamBundleSummaryDto, String> {
+    state.0.import_team_bundle(args)
+}
+
 fn handle_payload_protocol(
     app: &tauri::AppHandle,
     request: tauri::http::Request<Vec<u8>>,
@@ -337,6 +425,18 @@ pub fn run() {
             git_workspace_status,
             preview_ai_scrub,
             send_scrubbed_ai_prompt,
+            load_workspace_environments,
+            save_workspace_environment,
+            set_active_environment,
+            team_vault_status,
+            team_vault_create,
+            team_vault_unlock,
+            team_vault_lock,
+            team_vault_list,
+            team_vault_set_secret,
+            team_vault_delete_secret,
+            export_team_bundle,
+            import_team_bundle,
         ]);
 
     if let Err(err) = builder.run(tauri::generate_context!()) {

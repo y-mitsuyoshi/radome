@@ -13,9 +13,16 @@ use ulid::Ulid;
 
 pub mod chain;
 pub mod cookies;
+pub mod team_bundle;
 pub mod template;
 pub mod workspace;
 
+pub use team_bundle::{
+    MAX_BUNDLE_BYTES, MAX_BUNDLE_FILE_BYTES, MAX_BUNDLE_FILES, TEAM_BUNDLE_FORMAT,
+    TEAM_BUNDLE_VERSION, TEAM_VAULT_REL_PATH, TeamBundle, TeamBundleFile, TeamBundleImportReport,
+    TeamBundleVault, build_team_bundle, import_team_bundle, read_team_bundle_file,
+    validate_team_bundle, write_team_bundle_file,
+};
 pub use template::{
     TemplateContext, extract_chain_dependencies, extract_request_chain_dependencies,
 };

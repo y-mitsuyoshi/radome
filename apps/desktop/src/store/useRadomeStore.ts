@@ -1,7 +1,14 @@
 import { create } from "zustand";
+import {
+  estimateBase64Bytes,
+  formatByteSize,
+  MAX_UPLOAD_BYTES,
+  mimeForFileName,
+} from "../lib/mediaTypes";
 import { executeHttpRequest } from "../lib/tauri";
 import {
   applyQueryParamsToUrl,
+  createQueryParamId,
   evaluateAssertions,
   syncQueryParamsFromUrl,
 } from "../lib/responseUtils";
@@ -16,17 +23,54 @@ import type {
   ExecutionHistoryEntry,
   ExecutionSummary,
   KeyValueRow,
+  MultipartPartInput,
   ProtocolKind,
   ProxyConfig,
   ScriptExecutionReport,
   TlsConfig,
 } from "../lib/types";
+import { useWorkspaceStore } from "./useWorkspaceStore";
 
 export interface HeaderRow {
   id: string;
   name: string;
   value: string;
   enabled: boolean;
+}
+
+/** Selected file payload for multipart file rows and binary body mode. */
+export interface PickedFilePayload {
+  fileName: string;
+  contentType: string;
+  dataBase64: string;
+  /** Preferred size field (decoded bytes). `size` is accepted as an alias. */
+  sizeBytes?: number;
+  size?: number;
+}
+
+/**
+ * `formRows` is the canonical editable row table shared by the form and
+ * multipart body modes. Multipart-capable rows may carry file metadata.
+ */
+export interface FormRow extends KeyValueRow {
+  kind?: "text" | "file";
+  fileName?: string;
+  contentType?: string;
+  dataBase64?: string;
+  fileSize?: number;
+}
+
+/** Synchronized view of `formRows` for the multipart editor (architect §3.7). */
+export interface MultipartRow {
+  id: string;
+  kind: "text" | "file";
+  name: string;
+  value: string;
+  enabled: boolean;
+  fileName?: string;
+  contentType?: string;
+  dataBase64?: string;
+  sizeBytes?: number;
 }
 
 const DEFAULT_AUTH: AuthConfig = { type: "none" };
@@ -42,7 +86,7 @@ const DEFAULT_PROXY: ProxyConfig = {
   noProxy: "localhost,127.0.0.1",
 };
 
-interface RadomeState {
+export interface RadomeState {
   protocol: ProtocolKind;
   method: string;
   url: string;
@@ -50,8 +94,11 @@ interface RadomeState {
   headers: HeaderRow[];
   body: string;
   bodyMode: BodyMode;
-  formRows: KeyValueRow[];
+  formRows: FormRow[];
+  /** Synchronized view of `formRows` (same ids); mutate via the row actions. */
+  multipartRows: MultipartRow[];
   binaryFileName: string;
+  binaryFile: PickedFilePayload | null;
   auth: AuthConfig;
   tls: TlsConfig;
   proxy: ProxyConfig;
@@ -74,6 +121,7 @@ interface RadomeState {
   setBody: (body: string) => void;
   setBodyMode: (mode: BodyMode) => void;
   setBinaryFileName: (name: string) => void;
+  setBinaryFile: (file: PickedFilePayload | null) => void;
   setAuth: (patch: Partial<AuthConfig>) => void;
   setTls: (patch: Partial<TlsConfig>) => void;
   setProxy: (patch: Partial<ProxyConfig>) => void;
@@ -84,8 +132,13 @@ interface RadomeState {
   updateHeader: (id: string, patch: Partial<Omit<HeaderRow, "id">>) => void;
   removeHeader: (id: string) => void;
   addFormRow: () => void;
-  updateFormRow: (id: string, patch: Partial<Omit<KeyValueRow, "id">>) => void;
+  updateFormRow: (id: string, patch: Partial<Omit<FormRow, "id">>) => void;
   removeFormRow: (id: string) => void;
+  setFormRowFile: (id: string, file: PickedFilePayload) => void;
+  addMultipartRow: (kind: "text" | "file") => void;
+  updateMultipartRow: (id: string, patch: Partial<Omit<MultipartRow, "id">>) => void;
+  removeMultipartRow: (id: string) => void;
+  setMultipartRowFile: (id: string, file: PickedFilePayload) => void;
   addCookie: () => void;
   updateCookie: (id: string, patch: Partial<Omit<CookieEntry, "id">>) => void;
   removeCookie: (id: string) => void;
@@ -128,16 +181,96 @@ function nextRowId(prefix: string): string {
   return `${prefix}-${rowIdCounter}`;
 }
 
+function defaultHeaders(): HeaderRow[] {
+  return [{ id: "hdr-1", name: "Accept", value: "application/json", enabled: true }];
+}
+
+function defaultFormRows(): FormRow[] {
+  return [{ id: "frm-1", name: "grant_type", value: "client_credentials", enabled: true }];
+}
+
+function toMultipartRows(rows: readonly FormRow[]): MultipartRow[] {
+  return rows.map((row) => {
+    const view: MultipartRow = {
+      id: row.id,
+      kind: row.kind === "file" ? "file" : "text",
+      name: row.name,
+      value: row.value,
+      enabled: row.enabled,
+    };
+    if (row.fileName !== undefined) {
+      view.fileName = row.fileName;
+    }
+    if (row.contentType !== undefined) {
+      view.contentType = row.contentType;
+    }
+    if (row.dataBase64 !== undefined) {
+      view.dataBase64 = row.dataBase64;
+    }
+    if (row.fileSize !== undefined) {
+      view.sizeBytes = row.fileSize;
+    }
+    return view;
+  });
+}
+
+function withSyncedRows(formRows: FormRow[]): {
+  formRows: FormRow[];
+  multipartRows: MultipartRow[];
+} {
+  return { formRows, multipartRows: toMultipartRows(formRows) };
+}
+
+function utf8ByteLength(text: string): number {
+  let bytes = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
+    if (code < 0x80) {
+      bytes += 1;
+    } else if (code < 0x800) {
+      bytes += 2;
+    } else if (
+      code >= 0xd800 &&
+      code <= 0xdbff &&
+      i + 1 < text.length &&
+      text.charCodeAt(i + 1) >= 0xdc00 &&
+      text.charCodeAt(i + 1) <= 0xdfff
+    ) {
+      bytes += 4;
+      i += 1;
+    } else {
+      bytes += 3;
+    }
+  }
+  return bytes;
+}
+
+function pickedFileSize(file: PickedFilePayload): number {
+  return file.sizeBytes ?? file.size ?? estimateBase64Bytes(file.dataBase64);
+}
+
+function pickedFileRowPatch(file: PickedFilePayload): Partial<FormRow> {
+  return {
+    kind: "file",
+    fileName: file.fileName,
+    contentType: file.contentType,
+    dataBase64: file.dataBase64,
+    fileSize: pickedFileSize(file),
+  };
+}
+
 export const useRadomeStore = create<RadomeState>((set, get) => ({
   protocol: "http",
   method: "GET",
   url: "",
   queryParams: [],
-  headers: [{ id: "hdr-1", name: "Accept", value: "application/json", enabled: true }],
+  headers: defaultHeaders(),
   body: '{\n  "hello": "radome"\n}',
   bodyMode: "json",
-  formRows: [{ id: "frm-1", name: "grant_type", value: "client_credentials", enabled: true }],
+  formRows: defaultFormRows(),
+  multipartRows: toMultipartRows(defaultFormRows()),
   binaryFileName: "",
+  binaryFile: null,
   auth: { ...DEFAULT_AUTH },
   tls: { ...DEFAULT_TLS },
   proxy: { ...DEFAULT_PROXY },
@@ -200,6 +333,7 @@ export const useRadomeStore = create<RadomeState>((set, get) => ({
   setBody: (body) => set({ body }),
   setBodyMode: (bodyMode) => set({ bodyMode }),
   setBinaryFileName: (binaryFileName) => set({ binaryFileName }),
+  setBinaryFile: (binaryFile) => set({ binaryFile }),
   setAuth: (patch) => set((state) => ({ auth: { ...state.auth, ...patch } })),
   setTls: (patch) => set((state) => ({ tls: { ...state.tls, ...patch } })),
   setProxy: (patch) => set((state) => ({ proxy: { ...state.proxy, ...patch } })),
@@ -208,7 +342,7 @@ export const useRadomeStore = create<RadomeState>((set, get) => ({
     set((state) => {
       const nextParams: KeyValueRow[] = [
         ...state.queryParams,
-        { id: nextRowId("qp"), name: "param", value: "", enabled: true },
+        { id: createQueryParamId(), name: "param", value: "", enabled: true },
       ];
       return {
         queryParams: nextParams,
@@ -258,22 +392,71 @@ export const useRadomeStore = create<RadomeState>((set, get) => ({
     })),
 
   addFormRow: () =>
-    set((state) => ({
-      formRows: [
+    set((state) =>
+      withSyncedRows([
         ...state.formRows,
-        { id: nextRowId("frm"), name: "", value: "", enabled: true },
-      ],
-    })),
+        { id: nextRowId("frm"), kind: "text", name: "", value: "", enabled: true },
+      ]),
+    ),
 
   updateFormRow: (id, patch) =>
-    set((state) => ({
-      formRows: state.formRows.map((r) => (r.id === id ? { ...r, ...patch } : r)),
-    })),
+    set((state) =>
+      withSyncedRows(
+        state.formRows.map((r) => (r.id === id ? { ...r, ...patch } : r)),
+      ),
+    ),
 
   removeFormRow: (id) =>
-    set((state) => ({
-      formRows: state.formRows.filter((r) => r.id !== id),
-    })),
+    set((state) => withSyncedRows(state.formRows.filter((r) => r.id !== id))),
+
+  setFormRowFile: (id, file) =>
+    set((state) => {
+      const patch = pickedFileRowPatch(file);
+      return withSyncedRows(
+        state.formRows.map((r) => (r.id === id ? { ...r, ...patch } : r)),
+      );
+    }),
+
+  addMultipartRow: (kind) =>
+    set((state) =>
+      withSyncedRows([
+        ...state.formRows,
+        {
+          id: nextRowId(kind === "file" ? "mpf" : "mp"),
+          kind,
+          name: "",
+          value: "",
+          enabled: true,
+        },
+      ]),
+    ),
+
+  updateMultipartRow: (id, patch) =>
+    set((state) => {
+      const { sizeBytes, ...rest } = patch;
+      const formRows = state.formRows.map((r) => {
+        if (r.id !== id) {
+          return r;
+        }
+        const next: FormRow = { ...r, ...rest };
+        if (sizeBytes !== undefined) {
+          next.fileSize = sizeBytes;
+        }
+        return next;
+      });
+      return withSyncedRows(formRows);
+    }),
+
+  removeMultipartRow: (id) =>
+    set((state) => withSyncedRows(state.formRows.filter((r) => r.id !== id))),
+
+  setMultipartRowFile: (id, file) =>
+    set((state) => {
+      const patch = pickedFileRowPatch(file);
+      return withSyncedRows(
+        state.formRows.map((r) => (r.id === id ? { ...r, ...patch } : r)),
+      );
+    }),
 
   addCookie: () =>
     set((state) => ({
@@ -409,7 +592,7 @@ export const useRadomeStore = create<RadomeState>((set, get) => ({
               value,
               enabled: true,
             }))
-          : state.headers,
+          : [{ id: nextHeaderId([]), name: "Accept", value: "application/json", enabled: true }],
       body: req.body !== undefined ? req.body : state.body,
       error: null,
     })),
@@ -426,6 +609,7 @@ export const useRadomeStore = create<RadomeState>((set, get) => ({
       bodyMode,
       formRows,
       binaryFileName,
+      binaryFile,
       auth,
       tls,
       proxy,
@@ -436,9 +620,116 @@ export const useRadomeStore = create<RadomeState>((set, get) => ({
       return;
     }
 
-    const sendsBody = method !== "GET" && method !== "HEAD";
-    if (sendsBody && bodyMode === "binary" && !binaryFileName.trim()) {
-      set({ error: "Binary file path is required for binary body mode." });
+    const normalizedMethod = method.trim().toUpperCase();
+    const sendsBody = normalizedMethod !== "GET" && normalizedMethod !== "HEAD";
+
+    let sendBody: string | null = null;
+    let formFields: Array<[string, string]> | undefined;
+    let multipartParts: MultipartPartInput[] | undefined;
+    let binaryFilePath: string | undefined;
+    let binaryDataBase64: string | undefined;
+    let binaryName: string | undefined;
+    let binaryContentType: string | undefined;
+    let totalBytes = 0;
+
+    if (sendsBody) {
+      if (bodyMode === "form") {
+        sendBody = null;
+        formFields = formRows
+          .filter((r) => r.enabled && r.name.trim().length > 0)
+          .map((r) => [r.name.trim(), r.value]);
+        for (const [name, value] of formFields) {
+          totalBytes += utf8ByteLength(name) + utf8ByteLength(value);
+        }
+      } else if (bodyMode === "multipart") {
+        sendBody = null;
+        const parts: MultipartPartInput[] = [];
+        for (const row of formRows) {
+          if (!row.enabled) {
+            continue;
+          }
+          const name = row.name.trim();
+          if (!name) {
+            continue;
+          }
+          if (row.kind === "file") {
+            const dataBase64 = (row.dataBase64 ?? "").trim();
+            const fileName = (row.fileName ?? "").trim();
+            const contentType =
+              (row.contentType ?? "").trim() || (fileName ? mimeForFileName(fileName) : "");
+            if (dataBase64.length > 0) {
+              const part: MultipartPartInput = { name, kind: "file", dataBase64 };
+              if (fileName) {
+                part.fileName = fileName;
+              }
+              if (contentType) {
+                part.contentType = contentType;
+              }
+              parts.push(part);
+              totalBytes +=
+                64 +
+                utf8ByteLength(name) +
+                utf8ByteLength(fileName) +
+                estimateBase64Bytes(dataBase64);
+              continue;
+            }
+            const filePath = row.value.trim();
+            if (!filePath) {
+              set({
+                error: `Multipart file field '${name}' needs a selected file or path.`,
+              });
+              return;
+            }
+            const part: MultipartPartInput = { name, kind: "file", filePath };
+            if (fileName) {
+              part.fileName = fileName;
+            }
+            if (contentType) {
+              part.contentType = contentType;
+            }
+            parts.push(part);
+            totalBytes +=
+              64 + utf8ByteLength(name) + utf8ByteLength(fileName) + utf8ByteLength(filePath);
+          } else {
+            const value = row.value;
+            parts.push({ name, kind: "text", value });
+            totalBytes += 64 + utf8ByteLength(name) + utf8ByteLength(value);
+          }
+        }
+        multipartParts = parts;
+      } else if (bodyMode === "binary") {
+        sendBody = null;
+        const hasPickedFile =
+          binaryFile !== null &&
+          typeof binaryFile.dataBase64 === "string" &&
+          binaryFile.dataBase64.trim().length > 0;
+        if (hasPickedFile && binaryFile !== null) {
+          const fallbackName = binaryFileName.trim() || "file";
+          const fileName = (binaryFile.fileName ?? "").trim() || fallbackName;
+          const contentType =
+            (binaryFile.contentType ?? "").trim() || mimeForFileName(fileName);
+          binaryDataBase64 = binaryFile.dataBase64;
+          binaryName = fileName;
+          binaryContentType = contentType;
+          totalBytes += estimateBase64Bytes(binaryDataBase64);
+        } else {
+          const path = binaryFileName.trim();
+          if (!path) {
+            set({ error: "Binary file path is required for binary body mode." });
+            return;
+          }
+          binaryFilePath = path;
+        }
+      } else {
+        sendBody = body;
+        totalBytes += utf8ByteLength(body);
+      }
+    }
+
+    if (sendsBody && totalBytes > MAX_UPLOAD_BYTES) {
+      set({
+        error: `Request body exceeds the 16 MiB limit (${formatByteSize(totalBytes)}; maximum ${formatByteSize(MAX_UPLOAD_BYTES)}).`,
+      });
       return;
     }
 
@@ -448,40 +739,31 @@ export const useRadomeStore = create<RadomeState>((set, get) => ({
         .filter((h) => h.enabled && h.name.trim().length > 0)
         .map((h) => [h.name.trim(), h.value]);
 
-      let sendBody: string | null = null;
-      let multipartFields: Array<[string, string]> | undefined;
-      let binaryFilePath: string | undefined;
-
-      if (sendsBody) {
-        if (bodyMode === "form") {
-          sendBody = formRows
-            .filter((r) => r.enabled && r.name.trim().length > 0)
-            .map((r) => `${encodeURIComponent(r.name.trim())}=${encodeURIComponent(r.value)}`)
-            .join("&");
-        } else if (bodyMode === "multipart") {
-          sendBody = null;
-          multipartFields = formRows
-            .filter((r) => r.enabled && r.name.trim().length > 0)
-            .map((r) => [r.name.trim(), r.value]);
-        } else if (bodyMode === "binary") {
-          sendBody = null;
-          binaryFilePath = binaryFileName.trim();
-        } else {
-          sendBody = body;
-        }
-      }
-
       const args: ExecuteHttpArgs = {
         method,
         url: url.trim(),
         headers: activeHeaders,
         body: sendBody,
+        bodyMode,
+        environment: useWorkspaceStore.getState().activeEnv.trim() || "dev",
       };
-      if (multipartFields !== undefined) {
-        args.multipartFields = multipartFields;
+      if (formFields !== undefined) {
+        args.formFields = formFields;
+      }
+      if (multipartParts !== undefined) {
+        args.multipartParts = multipartParts;
       }
       if (binaryFilePath !== undefined) {
         args.binaryFilePath = binaryFilePath;
+      }
+      if (binaryDataBase64 !== undefined) {
+        args.binaryDataBase64 = binaryDataBase64;
+      }
+      if (binaryName !== undefined) {
+        args.binaryFileName = binaryName;
+      }
+      if (binaryContentType !== undefined) {
+        args.binaryContentType = binaryContentType;
       }
       if (auth.type !== "none") {
         args.auth = auth;
@@ -496,9 +778,6 @@ export const useRadomeStore = create<RadomeState>((set, get) => ({
       }
       if (proxy.enabled) {
         args.proxy = proxy;
-      }
-      if (bodyMode !== "json") {
-        args.bodyMode = bodyMode;
       }
 
       const summary = await executeHttpRequest(args);

@@ -3,11 +3,13 @@
 | 項目 | 内容 |
 | --- | --- |
 | ドキュメント名 | Radome Technical Architecture & Design |
-| バージョン | 1.0（Milestone 1 完了ターゲット時点） |
-| 最終更新 | 2026-12-20 |
-| 関連ドキュメント | `docs/PRD.md`（製品要件）、`docs/REQUIREMENTS.md`（要件 ID・AC・M1 トレーサビリティ）、`.agent/rules/guardrails.md`（不変条件）、`docs/ANTIGRAVITY_PROMPT.md`（実装エージェント向け初期プロンプト）、`README.md` |
+| バージョン | 1.1（Milestone 1 時点の記述 + 2026-12-21 feature expansion 追補 §14） |
+| 最終更新 | 2026-12-21 |
+| 関連ドキュメント | `docs/PRD.md`（製品要件）、`docs/REQUIREMENTS.md`（要件 ID・AC・M1 トレーサビリティ）、`docs/TEAM_SHARING.md`（チーム共有・Vault・バンドル）、`docs/PARITY_AUDIT.md`（機能監査）、`docs/LEGAL_COMPLIANCE.md`・`docs/COMMERCIAL_READINESS.md`・`docs/DEPENDENCY_POLICY.md`（法務・商用・依存）、`SECURITY.md`・`PRIVACY.md`、`.agent/rules/guardrails.md`（不変条件）、`docs/ANTIGRAVITY_PROMPT.md`（実装エージェント向け初期プロンプト）、`README.md` |
 
-> **実装状況の扱い**: 本書は M1 時点のリポジトリの実装と、M2 以降の計画を明確に区別して記述する。「現行」はリポジトリに存在するコード、「計画（M2+）」は未実装の設計である。テストの合否は記載しない（検証担当の記録を正とする）。
+> **実装状況の扱い**: 本書は M1 時点のリポジトリの実装と、M2 以降の計画を明確に区別して記述する。「現行」はリポジトリに存在するコード、「計画（M2+）」は未実装の設計である。テストの合否は記載しない（検証担当の記録を正とする）。**M1 以降の実装（Milestone 2〜6 および 2026-12-21 の feature expansion）は §14 に追補としてまとめる**。M1 時点の記述で現在と異なる箇所（クレート数 9 → 12、IPC コマンド 28 → 40、`.radome/settings.yaml` 追加、フロントエンドテスト件数等）は §14 の記載を優先する。
+>
+> **第三者商標・非提携の免責**: Radome は独立したプロジェクトであり、Kong Inc.（Insomnia）、Postman, Inc.、Bruno、OpenAI、Anthropic、Google、Ollama その他いかなる第三者の関係会社・提携先・後援者でもない。第三者の名称・商標・ロゴは各権利者に帰属し、本書での名指しは事実的な識別および互換性・相互運用性の説明のみを目的とする（`docs/LEGAL_COMPLIANCE.md` 参照）。
 
 ---
 
@@ -19,10 +21,10 @@
 | アプリ表示名 | `Radome` | ウィンドウタイトル・インストーラ表示名 |
 | App Identifier | `dev.radome.app` | macOS Bundle ID / Windows MSIX / Linux AppID |
 | デスクトップパッケージ名 | `radome-desktop` | `apps/desktop/package.json`（`private: true`）・`src-tauri/Cargo.toml` のパッケージ名（lib 名 `radome_desktop_lib`） |
-| CLI バイナリ名 | `radome` | `radome init`, `radome send`, `radome run`, `radome import`, `radome snippet`, `radome lint` |
-| クレート命名 | `radome-core`, `radome-crypto`, `radome-protocols`, `radome-auth`, `radome-script`, `radome-mock`, `radome-compat`, `radome-ai`, `radome-cli` | 役割ごとに責務・依存境界を分離（workspace メンバーは 9 クレート） |
-| Tauri クレート | `apps/desktop/src-tauri`（`radome-desktop`） | workspace から `exclude`（理由は §3.1）。独自の lints と CI ジョブ `tauri-check` を持つ |
-| ワークスペース設定 DIR | `.radome/` | Git 管理下の `workspace.yaml` および `secrets.vault.enc` を格納 |
+| CLI バイナリ名 | `radome` | `radome init`, `radome send`, `radome run`, `radome import`, `radome snippet`, `radome lint`, `radome mock`, `radome export-bundle`, `radome import-bundle` |
+| クレート命名 | `radome-core`, `radome-crypto`, `radome-protocols`, `radome-auth`, `radome-script`, `radome-mock`, `radome-compat`, `radome-ai`, `radome-app-core`, `radome-server`, `radome-sandbox`, `radome-cli` | 役割ごとに責務・依存境界を分離（workspace メンバーは **12 クレート**。M1 時点は 9、M2〜M6 で `radome-app-core` / `radome-server` / `radome-sandbox` を追加） |
+| Tauri クレート | `apps/desktop/src-tauri`（`radome-desktop`） | workspace から `exclude`（理由は §3.1）。独自の lints と CI ジョブ `tauri-check` を持つ。IPC コマンドは 40（§14） |
+| ワークスペース設定 DIR | `.radome/` | Git 管理下の `workspace.yaml`、`settings.yaml`（`active_env`）、任意で `secrets.vault.enc` を格納 |
 | ローカルデータ DIR | OS 標準パス配下の `radome` | Windows: `%LOCALAPPDATA%\radome` / macOS: `~/Library/Application Support/dev.radome.app` / Linux: `~/.local/share/radome` |
 | OS キーチェーンサービス名 | `dev.radome.app` | Credential Manager / Keychain / Secret Service の名前空間。アカウント名は `<scope>:<key>` |
 | 一時スピル DIR | Tauri: アプリキャッシュ DIR / CLI: OS 一時 DIR | Tauri は `app_cache_dir()` 配下の専用ディレクトリ（OS 標準のキャッシュ領域。正確なパスは Tauri に従う）、CLI は `<temp>/radome-cli-spill` |
@@ -50,7 +52,7 @@
 | モック・CLI | `axum` 0.8、`clap` 4（derive）、`tempfile` 3（dev-dependency、テスト用一時ディレクトリ） | — | 内蔵モックサーバー、単一バイナリ CLI |
 | スクリプト | —（`radome-script` は現行の定数・アサーション・Diff のみ） | `rquickjs`（QuickJS-NG） | メモリ上限・CPU タイムアウト付きサンドボックス |
 
-> 補足: `Cargo.toml` の `[workspace.dependencies]` には M1 で未使用の依存（例: `hkdf`、`rustls` 直接参照）も含まれる。M2+ で利用予定であり、削除・置換は行わない。`deny.toml` は `advisories.ignore = []` のまま（`bans.wildcards` は `"warn"` に変更）で、依存更新（`rusqlite 0.41.1` / `libsqlite3-sys 0.39.1`、`chrono` → `time 0.3.55`）により RUSTSEC-2026-0459 / RUSTSEC-2026-0543 を解消した。
+> 補足: 上記は M1 時点の構成記録である。M2〜M6 で gRPC（`tonic` / `prost` / `prost-reflect` / `protox`）、WebSocket（`tokio-tungstenite`）、SSE（`eventsource-stream`）、スクリプト（`rquickjs`）等が追加され、現行の `[workspace.dependencies]` は §14.1 を参照。`Cargo.toml` に `hkdf` は存在しない。`deny.toml` は `advisories.ignore = []` のまま（`bans.wildcards` は `"warn"`）で、依存更新（`rusqlite 0.41.1` / `libsqlite3-sys 0.39.1`、`chrono` → `time 0.3.55`）により RUSTSEC-2026-0459 / RUSTSEC-2026-0543 を解消した。依存の最終状態・ライセンス監査・削除/保持の判断は `docs/DEPENDENCY_POLICY.md` と `THIRD_PARTY_LICENSES.md` を正とする。
 
 ### 2.2 フロントエンド（`apps/desktop`）
 
@@ -59,7 +61,7 @@
 | フレームワーク | TypeScript 5.7 + React 19 + Vite 6 + Tailwind CSS v4（`@tailwindcss/vite`） |
 | 状態管理・仮想化・エディタ | Zustand 5、`@tanstack/react-virtual` 3.11、CodeMirror 6（`@codemirror/{state,view,commands,language,lang-json}`） |
 | Tauri 連携 | `@tauri-apps/api` 2.2（`invoke`）、`@tauri-apps/cli` 2.2 |
-| テスト | Vitest 3 + jsdom 25（DOM コンポーネントテスト用 devDependency。`pnpm test` = `vitest run`）。テストは 5 ファイル 49 件（`payloadRange.test.ts` 12, `tauri.test.ts` 15, `mockIpc.test.ts` 8, `useRadomeStore.test.ts` 8, `VirtualizedResponseViewer.test.tsx` 6） |
+| テスト | Vitest 3 + jsdom 25（DOM コンポーネントテスト用 devDependency。`pnpm test` = `vitest run`）。M1 時点は 5 ファイル 49 件（`payloadRange.test.ts` 12, `tauri.test.ts` 15, `mockIpc.test.ts` 8, `useRadomeStore.test.ts` 8, `VirtualizedResponseViewer.test.tsx` 6）。M2〜M6・feature expansion で `responseUtils` / `prodBundle` / `RadomeDesktop` / `mediaTypes` / `environmentUtils` / `useWorkspaceStore` / `RequestPane` / `ResponsePane` / `EnvironmentVaultDrawer` 等のテストが追加。M5 再検証スナップショット（2026-12-21、検証ログ参照）: 15 ファイル / 184 件（`theme.test.ts` 7 件を含む） |
 | スクリプト | `dev`（vite, port 1420 / strictPort）、`build`（vite build）、`typecheck`（`tsc --noEmit`）、`test`（vitest run）、`check`（`typecheck && test && build`）、`tauri` |
 | 環境変数型 | `src/vite-env.d.ts` に `ImportMetaEnv.VITE_RADOME_MOCK?: string` を定義 |
 | Lint | 専用 ESLint スクリプトは未設定（`check` は typecheck + test + build。ドキュメント・guardrails もこの実態に合わせる） |
@@ -69,8 +71,8 @@
 
 | 項目 | 現行 |
 | --- | --- |
-| クレート | `radome-desktop`（edition 2024 / rust-version 1.89 / license `Apache-2.0 OR MIT`）。`[lib] name = "radome_desktop_lib"`, `crate-type = ["staticlib", "cdylib", "rlib"]`。独自の `apps/desktop/src-tauri/Cargo.lock`（575 packages）を保持 |
-| 依存 | `tauri` 2、`tauri-plugin-dialog` 2、`tauri-plugin-clipboard-manager` 2、`tauri-build` 2（build）、`radome-ai` / `radome-core` / `radome-crypto` / `radome-protocols`（path 依存）、`serde`、`serde_json`、`thiserror` 2、`tokio`（full）、`ulid` 1、`url` 2 |
+| クレート | `radome-desktop`（edition 2024 / rust-version 1.89 / license `Apache-2.0 OR MIT`。authors/description/repository/homepage 等のメタデータは C1 が整備し、最終状態は `apps/desktop/src-tauri/Cargo.toml` と `docs/COMMERCIAL_READINESS.md` を参照）。`[lib] name = "radome_desktop_lib"`, `crate-type = ["staticlib", "cdylib", "rlib"]`。独自の `apps/desktop/src-tauri/Cargo.lock` を保持 |
+| 依存 | `tauri` 2、`tauri-plugin-dialog` 2、`tauri-plugin-clipboard-manager` 2、`tauri-build` 2（build）、`radome-app-core` / `radome-ai` / `radome-core` / `radome-crypto` / `radome-protocols`（path 依存）等。未使用依存の整理結果は `docs/DEPENDENCY_POLICY.md` を参照（M1 時点は `serde`、`serde_json`、`thiserror` 2、`tokio`（full）、`ulid` 1、`url` 2 を含んでいた） |
 | Lints | workspace を継承せず独自設定: `[lints.rust] unsafe_code = "deny"`、`[lints.clippy] all = "warn"`、`unwrap_used` / `expect_used` / `panic` / `todo` / `unimplemented` / `dbg_macro` / `print_stdout` / `print_stderr` = `"deny"` |
 | プラグイン | dialog（open/save）、clipboard-manager（read/write text）のみ。shell プラグイン・fs プラグインは不使用 |
 
@@ -80,7 +82,7 @@
 
 ### 3.1 ワークスペース方針
 
-- ルート `Cargo.toml` の workspace メンバーは `crates/*` の **9 クレート**。
+- ルート `Cargo.toml` の workspace メンバーは `crates/*` の **12 クレート**（M1 時点は 9。`radome-app-core`、`radome-server`、`radome-sandbox` を追加）。
 - `apps/desktop/src-tauri` は `exclude = ["apps/desktop/src-tauri"]` で **workspace から除外**する。理由: ヘッドレス環境（WSL / CI の Ubuntu ランナー等）で GTK / WebKitGTK のシステムライブラリなしにコアクレートの `fmt` / `clippy` / `test` を実行できるようにするため。Tauri クレートは独自の `[lints]` と `Cargo.lock` を持ち、CI の `tauri-check` ジョブ（3-OS、Linux は apt で開発依存を導入）で `cargo fmt --manifest-path ... -- --check`、`cargo check --locked --manifest-path apps/desktop/src-tauri/Cargo.toml`、Linux のみ `cargo test --locked --manifest-path apps/desktop/src-tauri/Cargo.toml --lib` を実行して検証する。
 - `Cargo.lock`（ルート）、`apps/desktop/pnpm-lock.yaml`、`apps/desktop/src-tauri/Cargo.lock` はリポジトリに保持する（`.gitignore` で無視しない）。
 - ルート直下の未参照 `src/`（`src/main.rs`）は本マイルストーンで削除済み。
@@ -105,18 +107,28 @@ radome/
 │   ├── PRD.md                     # プロダクト要件定義書
 │   ├── REQUIREMENTS.md            # 要件 ID・AC-1..12・M1 トレーサビリティ
 │   ├── ARCHITECTURE.md            # 本設計書
+│   ├── TEAM_SHARING.md            # チーム共有・暗号化 Vault・バンドル手順
+│   ├── PARITY_AUDIT.md            # 機能監査（Implemented/Partial/Planned/Report-only）
+│   ├── LEGAL_COMPLIANCE.md        # 商標・著作権・非提携・外部法務ステップ
+│   ├── COMMERCIAL_READINESS.md    # 商用配布チェックリスト
+│   ├── DEPENDENCY_POLICY.md       # 依存選定・供給網方針
 │   └── ANTIGRAVITY_PROMPT.md      # 実装エージェント向け初期プロンプト
 ├── README.md
+├── LICENSE-MIT / LICENSE-APACHE / NOTICE / THIRD_PARTY_LICENSES.md / SECURITY.md / PRIVACY.md
+├── scripts/commercial_audit.py    # license / metadata / 法務整合監査（--generate / --check）
 ├── crates/
-│   ├── radome-core/               # ワークスペースモデル、LF YAML、環境変数、SQLite(WAL/FTS5)、CookieJar、DAG チェーン
+│   ├── radome-core/               # ワークスペースモデル、LF YAML、環境変数、SQLite(WAL/FTS5)、CookieJar、DAG チェーン、team_bundle（M2+ 追加）
 │   ├── radome-crypto/             # OS Keyring、Linux フォールバック金庫、XChaCha20-Poly1305 Vault、Zeroize 型
-│   ├── radome-protocols/          # HTTP ストリーミングエンジン、リダイレクト保護、256KiB スピル、multi 補助（SSE/GraphQL/gRPC パス/MCP 信頼）
-│   ├── radome-auth/               # Bearer/Basic、PKCE S256、OAuth2 認可 URL、AWS SigV4、HostTlsConfig モデル
-│   ├── radome-script/             # 宣言的アサーション、JSON 構造 Diff、QuickJS 制限定数（rquickjs は M4）
-│   ├── radome-mock/               # OpenAPI 基本リンター、axum ローカルモックサーバー
-│   ├── radome-compat/             # cURL/Insomnia v4/Postman v2.1/OpenAPI 3 インポータ、コードスニペット（マスク付き）
-│   ├── radome-ai/                 # WorkspaceAiPolicy 強制、SecretScrubber、ScrubbedPromptRequest、Schema-Only、ワークフロープロンプト
-│   └── radome-cli/                # ヘッドレス CLI バイナリ `radome`（init/send/run/import/snippet/lint）
+│   ├── radome-protocols/          # HTTP ストリーミングエンジン、リダイレクト保護、256KiB スピル、multi（GraphQL/SSE/gRPC/WS/MCP）
+│   ├── radome-auth/               # Bearer/Basic、PKCE S256、OAuth2 認可 URL、AWS SigV4、HostTlsConfig モデル（M2+ で拡張）
+│   ├── radome-script/             # 宣言的アサーション、JSON 構造 Diff、QuickJS サンドボックス（rquickjs。M4 追加）
+│   ├── radome-mock/               # OpenAPI リンター、axum ローカルモックサーバー
+│   ├── radome-compat/             # cURL/Insomnia/Postman v2.1/Bruno/HAR/OpenAPI 3 インポータ、コードスニペット（マスク付き）
+│   ├── radome-ai/                 # WorkspaceAiPolicy 強制、SecretScrubber、ScrubbedPromptRequest、Schema-Only、ワークフロープロンプト、プロバイダ送信（M6）
+│   ├── radome-app-core/           # 共有 Tauri 非依存 IPC コア（40 コマンド、env/テンプレート、body 構築、チーム Vault、bundle、MIME 表）
+│   ├── radome-server/             # ヘッドレス Axum Web ブリッジ（32 MiB IPC 上限、__TAURI_INTERNALS__ シム）
+│   ├── radome-sandbox/            # ローカル多プロトコルサンドボックス（/image・/image.svg フィクスチャ含む）
+│   └── radome-cli/                # ヘッドレス CLI バイナリ `radome`（init/send/run/import/snippet/lint/mock/export-bundle/import-bundle）
 └── apps/
     └── desktop/                   # Tauri v2 + Vite + React + TypeScript + CodeMirror 6 + Tailwind v4
         ├── package.json
@@ -163,7 +175,7 @@ radome/
 | `radome-mock` | `lint_openapi`（基本ルール）、`spawn_mock_server`（axum、静的ルート・`MockRoute.headers` 適用・遅延・キャプチャ） | Schema/Examples 由来の動的応答、強制エラー UI、OpenAPI エディタ連携 |
 | `radome-compat` | `import_curl`（値付きフラグ消費）、`import_insomnia_v4`、`import_postman_v21`、`import_openapi3`、`generate_snippet`（curl/rust/go/ts/python、機密ヘッダマスク、cURL `'` エスケープ） | Insomnia v5、Bruno、HAR、Swagger 2.0、Ruby/HTTPie、OpenAPI 同期 |
 | `radome-cli` | `init` / `send` / `run`（`*.req.yaml`、JUnit XML）/ `import` / `snippet` / `lint`、per-PID スピル + 終了時クリーンアップ、`tests/cli_smoke.rs` | 並列実行、CSV/JSON データ駆動、JSON/HTML レポート、アサーション統合 |
-| `radome-desktop` | Tauri コマンド 4 種、`radome-payload://`（`parse_payload_uri`・no-store/nosniff）、`AppState`（`HttpEngine` + `ExecutionStore` FIFO 16 + スピル削除/起動時 stale cleanup）、引数上限 16 MiB/256 headers、プラグイン 2 種 | ワークスペース/履歴/認証/モック/AI コマンド、アップデータ、3-OS バンドル |
+| `radome-desktop` | M1 時点: Tauri コマンド 4 種、`radome-payload://`（`parse_payload_uri`・no-store/nosniff）、`AppState`（`HttpEngine` + `ExecutionStore` FIFO 16 + スピル削除/起動時 stale cleanup）、引数上限 16 MiB/256 headers、プラグイン 2 種。**現行は 40 コマンド**（§14.2） | ワークスペース/履歴/認証/モック/AI コマンド（実装済み）、アップデータ、3-OS バンドル |
 
 > 注: `radome-script` / `radome-mock` / `radome-compat` は M1 でも上記の補助 API と単体テストを持つが、本マイルストーンの確認済みスコープでは本格拡張を行わない。
 
@@ -179,6 +191,7 @@ radome/
 my-api-workspace/
 ├── .radome/
 │   ├── workspace.yaml           # schema_version, id, name, ai_policy (disabled | local_only | cloud_allowed)
+│   ├── settings.yaml            # [feature expansion] schema_version, active_env（既定 dev）
 │   └── secrets.vault.enc        # [任意] チーム共有用の暗号化シークレット Vault (XChaCha20-Poly1305)
 ├── environments/
 │   ├── base.yaml
@@ -243,7 +256,7 @@ variables:
 ```
 
 - `variables` は `BTreeMap<String, String>`（キー順が決定的）。
-- **シークレット参照規約**: Git 管理ファイルへ平文シークレットを書かず、環境ファイルでは `$secret:<key>`、リクエスト／テンプレートでは `{{ secret.<NAME> }}` を参照する。実値は OS キーチェーン、Linux フォールバック金庫、または `.radome/secrets.vault.enc` に保持する。M1 で解決できるテンプレートは `{{ env.KEY }}` のみで、非 `env.` 式はそのまま保持される（`secret` / `chain` の本解決は M2）。
+- **シークレット参照規約**: Git 管理ファイルへ平文シークレットを書かず、環境ファイルでは `$secret:<key>`、リクエスト／テンプレートでは `{{ secret.<NAME> }}` を参照する。実値は OS キーチェーン、Linux フォールバック金庫、または `.radome/secrets.vault.enc` に保持する。M1 で解決できるテンプレートは `{{ env.KEY }}` のみだったが、feature expansion でデスクトップ送信の `{{ env.* }}` / `{{ secret.* }}` single-pass 解決と `.radome/settings.yaml` の `active_env` 管理を追加した（§14.3、詳細は `docs/TEAM_SHARING.md`）。
 - **変数優先順位**（`EnvironmentStack::resolve_all`、後勝ち）: Global < Workspace Base < Sub-Environment < Folder Override < Runtime Ephemeral。
 
 #### チーム共有 Vault ファイル形式（`.radome/secrets.vault.enc`）
@@ -403,6 +416,7 @@ UI スレッドを 16ms フレーム予算内に保つため、レスポンス�
 - DEK はパスフレーズ由来の Argon2id KEK でラップ（AAD = `radome:vault:v1:dek`、nonce 24 バイト）。
 - ファイル形式は `version: 1` の JSON（§4.1）。バージョン不一致は `InvalidFormat`。`BTreeMap` によりエントリ順は決定的、`to_json` は pretty JSON + 末尾 LF。`save` は親ディレクトリ作成後、Unix で `0600` を設定する。
 - 復号失敗・改ざん・誤パスフレーズは `CryptoError::Decryption` / `InvalidFormat` として返し、panic しない。
+- **アプリ配線（feature expansion）**: `radome-app-core` の `AppCoreState` が `team_vault: RwLock<Option<EncryptedVault>>` を持ち、`<workspace>/.radome/secrets.vault.enc` をデスクトップの 7 コマンド（status/create/unlock/lock/list/set_secret/delete_secret）および Team Vault UI から操作する。パスフレーズは `Zeroizing<String>` で扱い、ログ・エラー・`Debug` に含めない。送信時の `secret` lookup はローカル Vault → アンロック済みチーム Vault → OS キーチェーンの順。CLI はパスフレーズ操作を行わない（§14.5）。
 - **M1 ハードニング（実装済み）**:
   - `EncryptedVault::save` は同一ディレクトリの一時ファイル（`.<name>.tmp-<suffix>`、Unix `0600`）へ書き出してから rename で置換する原子的保存とし、失敗時は一時ファイルを削除、Unix では `0600` を維持する（テスト `vault_file_is_lf_private_and_atomic`）。
   - `KdfParams` を以下の範囲で検証し（`validate_kdf_params`）、範囲外は `InvalidFormat` で拒否する。`EncryptedVault::create` と `from_json` の双方で検証する（テスト `vault_rejects_out_of_range_kdf_params`）: `memory_kib` = 8〜262,144（256 MiB）、`iterations` = 1〜16、`parallelism` = 1〜8。`KdfParams::PRODUCTION` は 64 MiB / 3 / 4 のまま。
@@ -449,7 +463,7 @@ UI スレッドを 16ms フレーム予算内に保つため、レスポンス�
 
 ### 6.9 Tauri IPC 入力境界と エラー処理
 
-- `execute_http_request` / `read_payload_lines` / `init_radome_workspace` / `preview_ai_scrub` は `Result<T, String>` を返し、ユーザー入力による panic を行わない（Tauri クレートは `unwrap_used`/`expect_used`/`panic`/`todo`/`unimplemented`/`dbg_macro`/`print_stdout`/`print_stderr` を deny）。
+- Tauri コマンド（M1 時点の `execute_http_request` / `read_payload_lines` / `init_radome_workspace` / `preview_ai_scrub` に加え、現行は全 40 コマンド。§14.2）は `Result<T, String>` を返し、ユーザー入力による panic を行わない（Tauri クレートは `unwrap_used`/`expect_used`/`panic`/`todo`/`unimplemented`/`dbg_macro`/`print_stdout`/`print_stderr` を deny）。`radome-server` の IPC ボディ上限は **32 MiB**（`MAX_IPC_BODY_BYTES = 32 * 1024 * 1024`。16 MiB の base64 ファイルボディ + JSON オーバーヘッドに対応）。
 - `execute_http_request` は `headers.len() <= 256` と `body.len() <= 16 MiB` を検証し、超過を文字列エラーで拒否する（`validate_execute_args`）。スピル先は `.setup()` で `app_cache_dir()/payload-spill` を初期化し、初期化失敗はセットアップエラーとして伝播する（`app_cache_dir()` 取得失敗時のみ temp 配下 `radome-desktop-<pid>` へフォールバック）。起動時に `cleanup_stale_spill_files` で前回残存の `payload_*.bin` を削除する。
 - `radome-payload://` ハンドラは純粋関数 `parse_payload_uri` で検証し、不正 URI に 400、不明な `execution_id` 等に 404、内部エラーに 500 を返す。数値パース失敗は 400（既定値フォールバックはしない）。`count` は共有定数 `radome_protocols::MAX_LINES_PER_READ = 2000` に制限する。全応答（エラー含む）に `Cache-Control: no-store` と `X-Content-Type-Options: nosniff` を付与する。
 - `read_payload_lines` は `count` を共有 `MAX_LINES_PER_READ = 2000` にクランプし、`read_line_range` が `start_line` と返却バイト数（`MAX_RANGE_BYTES = 4 MiB`）を安全にクランプする。
@@ -597,7 +611,7 @@ pnpm -C apps/desktop dev
   - URL に `mock-error` を含む / `mock://error` で始まる: ネットワーク失敗を模擬する reject。
   - `sha256Hex` は 64 桁 16 進の決定的 mock ダイジェスト（実 SHA-256 ではない）。リクエストヘッダ値は応答へエコーしない。
 - `fetchPayloadLines(executionId, startLine, count)` は mock 側の行データから該当範囲を返し、`count` は 2000 にクランプ、`start` は負値を 0 にクランプ、未知 ID は reject する。
-- **実装状況（2026-12-20〜21 スナップショット）**: 実装済み。フロントエンドテスト 5 ファイル 49 件（`payloadRange.test.ts` 12, `tauri.test.ts` 15, `mockIpc.test.ts` 8, `useRadomeStore.test.ts` 8, `VirtualizedResponseViewer.test.tsx` 6）が pass、本番 bundle はクリーン（`radome-mock-fixture` 不在・`execute_http_request` あり）、実ブラウザ UI レビュー（Playwright / msedge）で mock 経路を検証済み（`UI_REVIEW.md`、AC-10 PASS）。最終回帰・独立監査は未実施。
+- **実装状況（2026-12-20〜21 の M1 時点スナップショット）**: 当時 5 ファイル 49 件のフロントエンドテストが pass、本番 bundle はクリーン（`radome-mock-fixture` 不在・`execute_http_request` あり）、実ブラウザ UI レビューで mock 経路を検証済み。M2〜M6・feature expansion で mock IPC にも環境・チーム Vault・バンドル等のコマンドが追加され、本番 bundle の禁止語スキャン（`prodBundle.test.ts`）で mock 混入を防ぐ。最新のテスト件数・検証結果は検証担当のログを参照。
 
 ---
 
@@ -624,11 +638,125 @@ pnpm -C apps/desktop dev
 
 ## 13. 段階的実装マイルストーン
 
-| マイルストーン | 内容 | 状態（M1 作成時点） |
+| マイルストーン | 内容 | 状態（M1 作成時点の記述。現行は §14 参照） |
 | --- | --- | --- |
 | **Milestone 1** | 基盤・暗号金庫・ストリーミング HTTP コア（MVP 骨格 + 100MB レスポンス耐性検証）。Cargo workspace、Tauri セキュア設定 + React/TS/Tailwind/CodeMirror pool、`radome-crypto`（OS keyring + Linux フォールバック + XChaCha20-Poly1305 Vault + Zeroize + tests）、`radome-core`（YAML LF/POSIX、多層環境、SQLite WAL+FTS5 履歴）、`radome-protocols`（HTTP/1.1-2 ストリーミング、クロスオリジンリダイレクトヘッダ除去、タイムライン計測、256 KiB スピル + raw IPC、`radome-payload://` + 仮想スクロールビューアを 100 MB ダミー JSON で検証）、`pnpm check`、全 fmt/clippy/test、詳細ドキュメント群、CI 拡張（cargo-deny + Tauri 3-OS check）、dev mock IPC、Tauri アイコン | 実装およびローカル検証スナップショット完了（2026-12-20〜21、点時刻記録）。最終回帰・敵対的レビュー再確認・独立 Victory/Success 監査は後続フェーズ |
-| **Milestone 2** | OAuth2（PKCE/loopback/refresh）、AWS SigV4/GCP JWT のエンジン統合、mTLS・カスタム CA、テンプレートタグ + DAG チェーン解決 + 循環検出、Cookie Jar 統合、プロキシ、詳細ウォーターフォール、ビューア拡張、インポータ（Insomnia/Postman/Bruno/OpenAPI/HAR/Swagger/cURL）拡充 + コードスニペット（シークレットマスク） | 計画 |
-| **Milestone 3** | GraphQL（Introspection/オートコンプリート/サブスクリプション）、gRPC（protox + Reflection + 全 4 モード）、WebSocket/Socket.io、SSE ライブ、SOAP/WSDL、MCP クライアント（Streamable HTTP/SSE/stdio + 承認） | 計画 |
-| **Milestone 4** | rquickjs サンドボックス + `radome.*`/`insomnia.*`/`pm.*` シム、宣言的アサーション統合 + Diff ビューア、Collection Runner（並列・CSV/JSON データ駆動・JUnit/JSON/HTML）+ `radome` CLI 拡張 | 計画 |
-| **Milestone 5** | OpenAPI 3.0/3.1 エディタ・高度 Lint・プレビュー・コレクション同期、axum モックサーバー高度化（動的応答・強制エラー・インスペクタ）、アプリ内 Git UI | 計画 |
-| **Milestone 6** | BYOK AI プロバイダ実装 + SecretScrubber 完全パイプライン + Schema-Only 既定化 + Dry-Run プレビュー UI + 5 ワークフロー、3-OS パッケージング・署名・公証・アップデータ | 計画 |
+| **Milestone 2** | OAuth2（PKCE/loopback/refresh）、AWS SigV4/GCP JWT のエンジン統合、mTLS・カスタム CA、テンプレートタグ + DAG チェーン解決 + 循環検出、Cookie Jar 統合、プロキシ、詳細ウォーターフォール、ビューア拡張、インポータ（Insomnia/Postman/Bruno/OpenAPI/HAR/Swagger/cURL）拡充 + コードスニペット（シークレットマスク） | 一部実装（§14・`docs/PARITY_AUDIT.md`。OAuth2 ブラウザフロー・CookieJar 送信配線等は report-only） |
+| **Milestone 3** | GraphQL（Introspection/オートコンプリート/サブスクリプション）、gRPC（protox + Reflection + 全 4 モード）、WebSocket/Socket.io、SSE ライブ、SOAP/WSDL、MCP クライアント（Streamable HTTP/SSE/stdio + 承認） | 実装済み（Socket.io 固有・SOAP/WSDL は Planned。§14） |
+| **Milestone 4** | rquickjs サンドボックス + `radome.*`/`insomnia.*`/`pm.*` シム、宣言的アサーション統合 + Diff ビューア、Collection Runner（並列・CSV/JSON データ駆動・JUnit/JSON/HTML）+ `radome` CLI 拡張 | 一部実装（QuickJS・アサーション・Diff・CLI 順次 runner は実装。並列/データ駆動/HTML・UI runner は Planned） |
+| **Milestone 5** | OpenAPI 3.0/3.1 エディタ・高度 Lint・プレビュー・コレクション同期、axum モックサーバー高度化（動的応答・強制エラー・インスペクタ）、アプリ内 Git UI | 一部実装（Lint・インポート・モック・Git Status は実装。高度エディタ・動的応答は Planned） |
+| **Milestone 6** | BYOK AI プロバイダ実装 + SecretScrubber 完全パイプライン + Schema-Only 既定化 + Dry-Run プレビュー UI + 5 ワークフロー、3-OS パッケージング・署名・公証・アップデータ | 一部実装（AI プロバイダ送信・Scrubber・Dry-Run・5 ワークフローは実装。署名・公証・アップデータは外部ステップ） |
+| **Feature expansion（2026-12-21）** | 型付き form/multipart（ファイル・画像）/binary/XML・JSON CT、デスクトップ env/template 解決、暗号化チーム Vault、チームバンドル、画像プレビュー安全化、UI/UX 改善、商用／法務／依存整備 | 実装スナップショット（§14・`docs/PARITY_AUDIT.md`。検証結果は検証担当のログを正とする） |
+
+---
+
+## 14. Feature expansion（2026-12-21）の追補
+
+M1 時点の記述（§1〜§13）を補完する、Milestone 2〜6 および 2026-12-21 feature expansion の実装詳細をまとめる。ステータスの正は `docs/PARITY_AUDIT.md`、チーム共有手順は `docs/TEAM_SHARING.md`、商用・法務は `docs/COMMERCIAL_READINESS.md`・`docs/LEGAL_COMPLIANCE.md` を参照。**テスト・ビルドの合否はここでは主張しない（検証担当のログを正とする）。** F2/F3 の UI 配線、`radome-sandbox` の `/image`・`/image.svg` フィクスチャ、C1 の `THIRD_PARTY_LICENSES.md`・`scripts/commercial_audit.py` の存在は最終コードで確認済み。**M5 再検証スナップショット（2026-12-21、検証 run の報告値）**: Rust `cargo test --locked --workspace` 259 passed / 0 failed / 1 ignored、フロントエンド `pnpm check` 15 テストファイル / 184 テスト、UI レビュー 21/21 steps・36 スクリーンショット（dark + light）・console error/warning 0、`commercial_audit.py --check` 117 passed / 0 failed / 0 advisory、静的チェック 60 passes、100 MiB stress PASS、`cargo build --locked --release --workspace` exit 0（約 35 秒、`radome` 7.4 MiB）。最終的な合否は検証担当のログを正とする。
+
+### 14.1 ワークスペースと依存の現状
+
+- Cargo workspace は **12 クレート**（§1・§3.1 の 9 クレートから `radome-app-core`、`radome-server`、`radome-sandbox` を追加）。workspace 外の Tauri クレート `radome-desktop` は独自 lockfile・lints を持つ。
+- 現行 `[workspace.dependencies]` には HTTP/TLS（`reqwest`, `rustls`）、gRPC（`tonic`, `prost`, `prost-reflect`, `protox`）、WebSocket（`tokio-tungstenite`）、SSE（`eventsource-stream`）、スクリプト（`rquickjs`）、暗号（`zeroize`, `chacha20poly1305`, `argon2`, `hmac`, `sha2`, `rand`, `keyring`, `aho-corasick`）、DB/CLI/モック（`rusqlite`, `axum`, `clap`, `tempfile`）等が含まれる。`hkdf` は M1 時点の記述から削除済み。
+- 依存の選定基準・ライセンス方針（permissive のみ + MPL-2.0 未改変例外、GPL/AGPL/SSPL 等の明示拒否）・未使用依存の整理結果・`cargo deny` 結果の記録は `docs/DEPENDENCY_POLICY.md` と `THIRD_PARTY_LICENSES.md` を正とする。
+
+### 14.2 IPC コマンド（40 コマンド）
+
+Tauri の `generate_handler![]` および `radome-server` の `ipc_handler` は既存 28 コマンドに以下の 12 コマンドを追加した **40 コマンド** を登録する。
+
+| 追加コマンド | 引数（JS invoke → Rust） | 戻り値 | 概要 |
+| --- | --- | --- | --- |
+| `load_workspace_environments` | なし | `WorkspaceEnvironmentsDto` | 環境一覧と `activeEnv` を読込 |
+| `save_workspace_environment` | `{ name, variables }` | `EnvironmentDto` | `environments/<name>.yaml` を保存 |
+| `set_active_environment` | `{ name }` | `WorkspaceEnvironmentsDto` | `.radome/settings.yaml` の `active_env` を保存 |
+| `team_vault_status` | なし | `TeamVaultStatusDto` | `{ exists, unlocked, path, secretNames }` |
+| `team_vault_create` | `{ passphrase }` | `TeamVaultStatusDto` | 新規 Vault 作成（既存があればエラー） |
+| `team_vault_unlock` | `{ passphrase }` | `TeamVaultStatusDto` | 復号・アンロック |
+| `team_vault_lock` | なし | `TeamVaultStatusDto` | ロック |
+| `team_vault_list` | なし | `VaultSecretEntryDto[]` | マスク済み一覧 |
+| `team_vault_set_secret` | `{ name, value }` | `VaultSecretEntryDto` | 保存＋ファイル書込 |
+| `team_vault_delete_secret` | `{ name }` | `void` | 削除＋ファイル書込 |
+| `export_team_bundle` | `{ args: { outputPath, includeVault } }` | `TeamBundleSummaryDto` | バンドル書き出し |
+| `import_team_bundle` | `{ args: { inputPath, includeVault, overwriteVault } }` | `TeamBundleSummaryDto` | バンドル取込（overlay） |
+
+- `radome-server` の `MAX_IPC_BODY_BYTES` は **32 MiB**（16 MiB の base64 ファイルボディ + JSON オーバーヘッドに対応）。ブリッジは `window.__RADOME_SERVER_BRIDGE__ = true` を設定し、フロントエンドが `radome-payload://` の代わりに `/__radome_payload/<id>?raw=1` を生成できるようにする。
+- フロントエンドの IPC ラッパー（`apps/desktop/src/lib/tauri.ts`）、型（`types.ts`）、dev 専用 mock IPC（`mockIpc.ts`）にも同じ 12 コマンドが追加され、本番 bundle への mock 混入は `prodBundle.test.ts` で防止される。
+- **`radome-server` のバインドと Host/Origin 制約（M5 ハードニング）**: 既定バインドは **`127.0.0.1:1420`**（`RADOME_BIND` で上書き可能）。Docker Compose はコンテナ内で `RADOME_BIND=0.0.0.0:1420` を設定し、ホストには `127.0.0.1:1420:1420` のみを公開する。全ルート（静的/SPA フォールバック含む）に loopback `Host` allowlist（`localhost`, `127.0.0.1`, `[::1]`）を強制するミドルウェアを適用し、DNS リバインディングと非 loopback アクセスを遮断する。IPC はさらに per-boot ブリッジトークン（定数時間比較）、`Sec-Fetch-Site: same-origin`（存在時）、`Origin` ホストが存在時は `Host` と一致すること、allowlist 済み `Host` を要求する。server テストは 8 件、sandbox テストは 2 件（検証ログ参照）。
+
+### 14.3 送信パイプライン: 環境解決と body 構築
+
+**実行順（`AppCoreState::execute_http_request`）**:
+1. 引数検証: ヘッダ ≤ `MAX_REQUEST_HEADERS`（256）、`body` ≤ 16 MiB、`form_fields` 合計 ≤ 16 MiB、`multipart_parts` 件数 ≤ 128・base64 長上限、`binary_data_base64` 長上限。
+2. 環境 stack 読込: `workspace_base` ← `environments/base.yaml`（存在時）、`sub_environment` ← `environments/<env>.yaml`（存在時）。`env = args.environment || settings.active_env || "dev"`。desktop では選択 env ファイルが無くても base のみで続行。`folder_override` / `runtime_ephemeral` / `global` は CLI 互換のため空。
+3. テンプレート解決（single-pass）: URL、各ヘッダ name/value、認証の全文字列フィールド、ボディテキスト、`form_fields` の name/value、`multipart_parts` の text name/value。secret lookup はローカル Vault → アンロック済みチーム Vault → OS キーチェーン。未解決 env/secret は明示エラーで送信中断（秘密値はエラーに含めない）。
+4. body 構築（`build_request_body`）:
+   - `form`: `form_fields` を `url::form_urlencoded::Serializer` でエンコードし `HttpBody::Text { content_type: Some("application/x-www-form-urlencoded") }`。旧クライアント互換（`form_fields` なし・`body` あり）は body をそのまま同 CT で送る。
+   - `multipart`: `multipart_parts` 優先（旧 `multipart_fields` は text-only 互換）。file パートは `data_base64`（任意の `data:...;base64,` prefix・空白除去）優先→`file_path`。ファイル名はパス separator を `/` に正規化して basename 化・制御文字除去・空なら `file`・255 byte 超切詰め。パート名は空/CR/LF/NUL 拒否（≤256）。`content_type` は指定の `type/subtype` 形式検証、無ければ拡張子推定、無ければ `application/octet-stream`。
+   - `binary`: `binary_data_base64`（+ `file_name`/`content_type`）優先、無ければ `binary_file_path`（regular file・16 MiB 上限維持）。拡張子から MIME 推定し `HttpBody::Binary { content_type: Some(mime) }`。
+   - `json` / `xml`: `body` が `Some` のときのみ `HttpBody::Text` に `application/json` / `application/xml; charset=utf-8` を付与。`raw`/未指定は CT 自動付与なし。
+   - 合計サイズ（name + filename + text bytes + 実データ bytes + 64×parts）≤ 16 MiB を最終検証。
+5. 認証適用（`apply_auth_config`）: 解決済み値を使用。`api_key_in` は `header` / `query` / `cookie` を正しくマップ。`digest` / `gcp_jwt` は明示エラー、`oauth2_pkce` は `token` が無ければ明示エラー（silent no-op 廃止）。AWS SigV4 + multipart は明示エラー `"AWS SigV4 signing is not supported with multipart/form-data bodies"` で拒否する（通常の text/form/binary は署名可）。
+6. 送信後: `final_url` に含まれる既知 secret 値（長さ ≥4）を `{{ secret.NAME }}` に置換して保存・返却。
+
+**Content-Type / Content-Length の重複防止**:
+- リクエストヘッダに `Content-Type` が無い場合のみ既定 CT を追加（ユーザー指定優先）。multipart は hop header から CT/CL を除去し reqwest が boundary 付き CT と正しい CL を設定。
+- `prepare_hop_headers` は body が `Some` のとき常に `Content-Length` を除去して reqwest に再計算させる（Raw の CT は保持）。
+
+**MIME 表（Rust/TS 共通・12 拡張子）**:
+`png→image/png`, `jpg`/`jpeg→image/jpeg`, `gif→image/gif`, `webp→image/webp`, `svg→image/svg+xml`, `bmp→image/bmp`, `ico→image/x-icon`, `avif→image/avif`, `tiff`/`tif→image/tiff`, `apng→image/apng`（大文字小文字無視・先頭 `.` 許容）。文書系: `json→application/json`, `xml→application/xml`, `txt→text/plain`, `csv→text/csv`, `pdf→application/pdf`, `zip→application/zip`, `yaml`/`yml→application/yaml`。未知は `application/octet-stream`。Rust 公開関数: `image_mime_for_extension`, `mime_type_for_file_name`, `detect_upload_mime`。
+
+### 14.4 環境管理契約
+
+- **保存形式**: `environments/<name>.yaml` は既存 `EnvironmentFile`（`schema_version`, `name`, `variables`）を LF 原子的書込。環境名は `^[A-Za-z0-9_-]{1,32}$` のみ許可（`..`・separator・空を拒否）。読込は `environments/` 直下の `*.yaml` / `*.yml` のみ、symlink 無視、1 MiB 上限、stem=name。
+- **アクティブ環境**: `.radome/settings.yaml` に `schema_version` と `active_env`（既定 `dev`）を保存。読込時に不正/欠損なら `dev`。
+- **DTO**: `EnvironmentDto { name, fileName, variables }`、`WorkspaceEnvironmentsDto { activeEnv, environments }`。検証: 変数キーは trim 後非空・≤128・CR/LF/NUL 禁止、変数 ≤512 件、合計 ≤256 KiB、値は空可。
+- **未オープン時**: `load_workspace_environments` は `{ activeEnv: "dev", environments: [] }` を返し、`save_workspace_environment` / `set_active_environment` は `"no workspace is open"` エラー。
+- フロントエンドの `EnvironmentVaultDrawer` はバックエンド同期・保存・アクティブ切替・Team Vault・Team Share を提供し、`App.tsx` の環境セレクタはロード済み環境を表示する。
+
+### 14.5 チーム Vault とチームバンドル
+
+- **Vault 保存先**: `<workspace>/.radome/secrets.vault.enc`。`EncryptedVault::create(&SecretString, KdfParams::PRODUCTION)` / `open` / `save` を使用（§6.3 の暗号方式）。パスフレーズは `Zeroizing<String>`、ロック中/未アンロックの list/set/delete は `"team vault is locked"`、誤パスフレーズは `"invalid passphrase or corrupted vault"`。M5 ハードニング: Vault 操作では `.radome` の symlink / 非ディレクトリを拒否、Vault ファイルは 4 MiB 上限、unlock は KDF パラメータが `KdfParams::PRODUCTION`（64 MiB / 3 / 4）以下であることを検証し超過時は明示エラー、set/delete はクローンした Vault を保存してからコミット（保存失敗時にメモリ状態を変更しない）。
+- **共有実装（`radome-core::team_bundle`）**: `TEAM_BUNDLE_FORMAT = "radome-team-bundle"`、`TEAM_BUNDLE_VERSION = 1`、`TEAM_VAULT_REL_PATH = ".radome/secrets.vault.enc"`、`MAX_BUNDLE_BYTES = 16 MiB`、`MAX_BUNDLE_FILE_BYTES = 4 MiB`、`MAX_BUNDLE_FILES = 2048`。
+  - 型: `TeamBundle { format, version, exported_at, files: Vec<TeamBundleFile>, vault: TeamBundleVault }`、`TeamBundleImportReport { files_written, vault_imported, vault_skipped_existing, paths }`。
+  - 関数: `build_team_bundle(root, include_vault)`、`validate_team_bundle`、`write_team_bundle_file`、`read_team_bundle_file`、`import_team_bundle(root, bundle, include_vault, overwrite_vault)`。
+  - 許可パス: `.radome/workspace.yaml` と `.radome/settings.yaml` の完全一致、および `collections/`・`environments/`・`specs/` 配下で拡張子 `.yaml/.yml/.json/.proto/.md/.txt` のみ。`.radome/secrets.vault.enc` は `files` に含めず `vault` フィールドのみで扱う。
+  - パス検証: `normalize_posix_rel_path` による相対 POSIX 化（絶対パス・`..`・Windows drive/UNC/backslash traversal 拒否）、重複パス拒否、件数・サイズ上限、import 先の既存 symlink コンポーネント拒否。M5 追加: `:` を含むパス、Windows 予約デバイス名、大文字小文字を無視した重複パス／ファイル・ディレクトリ prefix 衝突、`vault.included=false` なのに `vault.content` があるバンドルを拒否。
+  - export: symlink 無視、隠し一時ファイル（`.tmp-*`・`.` 始まり）無視、非 UTF-8 はエラー。`include_vault=true` は Vault 必須＋`validate_vault_file_json` 検証後に埋め込み、無ければエラー。
+  - import: 全件検証後に原子的書込（all-or-nothing、overlay で既存の未包含ファイルは削除しない）。Vault は `vault.included && include_vault` のときのみ処理し、既存ファイルあり & `!overwrite_vault` ならスキップ（`vault_skipped_existing`）、それ以外は Unix `0600` で原子的書込（`vault_imported`）。上書き時はメモリ上の `team_vault` をロック。`.radome/workspace.yaml` を含む場合は `ai_policy` を再読込。M5 追加: 失敗時のロールバックは Vault ファイルを `0600` で復元する。app-core の import は書き込み前に `.radome/workspace.yaml` を事前パースし、不正なバンドルはワークスペースを変更せずエラーにする。**import は仕様として `.radome/workspace.yaml`（`ai_policy` を含む）をバンドルの内容で置き換える**（明示的な信頼操作）。import 後、デスクトップは env／ツリー／ワークスペース状態を再読込する。
+- **CLI**: `radome export-bundle --workspace <dir> --out <file> [--include-vault]`、`radome import-bundle --workspace <dir> --input <file> [--include-vault] [--overwrite-vault]`。Vault のパスフレーズ操作は CLI 対象外（デスクトップ/API のみ）。
+- **app-core コマンド**: `export_team_bundle(ExportTeamBundleArgs { output_path, include_vault })` / `import_team_bundle(ImportTeamBundleArgs { input_path, include_vault, overwrite_vault })` → `TeamBundleSummaryDto { path, file_count, included_vault, vault_imported, vault_skipped_existing, bytes }`。ワークスペース未オープンはエラー、`output_path` が既存ディレクトリなら拒否、`input_path` は通常ファイルのみ。
+
+### 14.6 画像プレビューと安全策
+
+- `safe_raw_content_type` の allowlist に `image/tiff`・`image/apng` を追加。`image/svg+xml` は WebView 内 XSS 防止のため `application/octet-stream` を維持（既存の SVG ブロック断言を保持）。既存の `image/png`, `image/jpeg`, `image/gif`, `image/webp`, `image/avif`, `image/bmp`, `image/x-icon` は継続。
+- `radome-sandbox` に `GET /image`（PNG 定数バイト、`Content-Type: image/png`）と `GET /image.svg`（`Content-Type: image/svg+xml`）を追加（Docker UI レビュー用）。
+- フロントエンド（`responseUtils.ts` / `ResponsePane.tsx`）: `getResponseMimeType`（parameters 除去・trim・小文字）、`isServerBridgeRuntime`、`buildPayloadProtocolUrl(executionId, { isWindows?, raw?, serverBridge? })`（server bridge 時は `/__radome_payload/<id>?raw=1`）。画像プレビュー可否は `SAFE_IMAGE_PREVIEW_MIME_TYPES`（`image/svg+xml` を含まない）で判定し、`<img>` の `onLoad` で寸法、`onError` でフォールバック、総バイト数と Content-Type を表示。SVG 応答は安全メッセージを表示し、TIFF 等の WebView 非対応時は Hex へ誘導する。0 バイトのファイル選択は multipart／binary とも未送信（Planned、§14.9）。
+
+### 14.7 認証の変更点（要約）
+
+- Basic / Bearer / API Key（header・query・cookie）/ AWS SigV4 はテンプレート解決後に適用。空トークン・空 user/pass は従来どおりヘッダ付与なし（エラーにしない）。
+- M5 修正: AWS SigV4 + multipart は明示エラー `"AWS SigV4 signing is not supported with multipart/form-data bodies"` で拒否する。未知の `apiKeyIn` は `"unsupported apiKeyIn location"` で拒否する。既知シークレットと候補名が衝突してもシークレットマスクをスキップしない。
+- `oauth2_pkce`: `token` があれば Bearer 適用。無ければ明示エラー `"oauth2_pkce requires an access token for desktop send (interactive PKCE flow is not wired yet)"`。
+- `digest` / `gcp_jwt`: 明示エラー `"digest auth is not yet supported for desktop sends"` / `"gcp_jwt auth is not yet supported for desktop sends"`。UI の Auth タブに未配線注記。
+- 未知 type は `"unsupported auth type: <type>"` エラー。`none` / 空は何もしない。
+
+### 14.8 商用・法務・依存品質（2026-12-21 追加）
+
+- 法務・商用成果物: `LICENSE-MIT` / `LICENSE-APACHE`（`Copyright (c) 2026 y-mitsuyoshi`、`Apache-2.0 OR MIT`）、`NOTICE`、`THIRD_PARTY_LICENSES.md`（生成物）、`SECURITY.md`、`PRIVACY.md`、`docs/LEGAL_COMPLIANCE.md`、`docs/COMMERCIAL_READINESS.md`、`docs/DEPENDENCY_POLICY.md`、`scripts/commercial_audit.py`。
+- `scripts/commercial_audit.py`: Python 3 stdlib のみ。`--generate` で実データ（`cargo metadata --locked` の root/Tauri、`pnpm -C apps/desktop licenses list --prod --json` 等）から `THIRD_PARTY_LICENSES.md` を決定的に生成し、`--check` で生成物一致・不許可ライセンス 0・必須ファイル・メタデータ整合・法務整合（免責文言・禁止表現・アセット検査）・デモ secret のデスクトップ配布物/起動経路への非混入を検証する。
+- `deny.toml` は permissive のみの allowlist（MPL-2.0 は未改変利用の例外）に加え、GPL/AGPL/SSPL/LGPL/EUPL/BUSL 等の明示 deny と `unlicensed = "deny"` を設定する。root と Tauri manifest の両方に適用。
+- 非提携・商標免責の正規文言は `NOTICE`・`docs/LEGAL_COMPLIANCE.md`・`README.md` に、UI には短縮版（`third-party-trademark-disclaimer`）を Tools / AI ドロワーに表示する。正式な商標調査・法務レビュー・コード署名・公証・リリース CI・SBOM・輸出管理確認は外部ステップとして `docs/COMMERCIAL_READINESS.md` に列挙する。
+- 依存品質: 未使用依存の整理と lockfile 整合（`--locked` / `pnpm install --frozen-lockfile`）の結果、および `pnpm audit` のネットワーク可否は `docs/DEPENDENCY_POLICY.md` を正とする。
+
+### 14.9 既知の制限・report-only（要約）
+
+詳細は `docs/PARITY_AUDIT.md`。主なもの: Postman/Insomnia 形式へのエクスポート未実装、デスクトップ Collection Runner UI 未実装、OAuth2 ブラウザ PKCE フロー／Digest／GCP JWT 未配線（明示エラー）、AWS SigV4 + multipart は明示エラー、CookieJar のデスクトップ送信自動連携未配線、デスクトップ送信時の pre/post スクリプト自動実行未配線（Test Run / CLI で実行可）、multipart／binary の 0 バイトファイル選択は未送信（Planned）、SVG 応答のインライン非表示（意図的）、TIFF の WebView 非対応の可能性、Windows ACL 制限（Unix `0600` のみ）、Vault のパスフレーズ変更専用コマンドなし、テーマ選択はセッション限定（永続化・OS ライブ変更監視は Planned）、コード署名・公証・正式な法務／商標確認は外部ステップ。
+
+### 14.10 UI テーマ（M5 追加）
+
+- **対象**: `apps/desktop/src/lib/theme.ts` に `preferredTheme()` / `applyTheme(theme)` / `nextTheme(theme)`。ダーク／ライトの 2 テーマを持ち、初期テーマは OS の `prefers-color-scheme` に追従する（`main.tsx` で起動時に適用）。
+- **CSS**: `apps/desktop/src/index.css` は `:root` の CSS 変数パレットを `html.light` で上書きし、Tailwind の組み合わせルール（`.bg-zinc-800.text-white` 等）と CodeMirror のライト用上書き（`.cm-editor` / `.cm-gutters`）を定義する。`color-scheme: dark` / `html.light { color-scheme: light; }` によりネイティブコントロールも追従する。
+- **トグル**: `App.tsx` ヘッダーのボタン（`data-testid="theme-toggle"`、☀/☾、`aria-label` は `Switch to light theme` / `Switch to dark theme`）で切替。**選択はセッション限定で永続化しない**（ブラウザストレージへ書き込まない設計）。
+- **テスト**: `apps/desktop/src/lib/theme.test.ts`（7 テスト）で `preferredTheme` / `applyTheme` / `nextTheme` / トグルを検証。
+- **検証スナップショット（M5 再検証、検証ログ参照）**: UI レビュー 21/21 steps・36 スクリーンショット（dark + light）、console error/warning 0。ライトテーマのコントラストは AA 検証済み（13/13 サンプル、最小 5.48:1、`UI_REVIEW.md`）。
+- **Planned**: テーマ選択の永続化と OS 設定変更のライブ監視リスナー。

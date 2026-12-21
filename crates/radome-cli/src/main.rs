@@ -14,7 +14,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use clap::{Parser, Subcommand, ValueEnum};
 use radome_compat::{ImportFormat, SnippetLanguage, generate_snippet, import_collection};
 use radome_core::{
-    EnvironmentFile, EnvironmentStack, RequestSpec, init_workspace_dir, read_yaml, write_yaml_lf,
+    EnvironmentFile, EnvironmentStack, RequestSpec, build_team_bundle, import_team_bundle,
+    init_workspace_dir, read_team_bundle_file, read_yaml, write_team_bundle_file, write_yaml_lf,
 };
 use radome_mock::{
     LintSeverity, MockServerConfig, lint_openapi, routes_from_openapi, spawn_mock_server,
@@ -147,6 +148,33 @@ enum Commands {
         /// Artificial response latency injected in milliseconds.
         #[arg(long, default_value_t = 0)]
         latency_ms: u64,
+    },
+    /// Export workspace config, environments, collections, specs, and optionally the encrypted team vault as a team bundle.
+    ExportBundle {
+        /// Workspace root directory to export.
+        #[arg(long)]
+        workspace: PathBuf,
+        /// Output bundle JSON file path.
+        #[arg(long)]
+        out: PathBuf,
+        /// Include the encrypted team vault (`.radome/secrets.vault.enc`) in the bundle.
+        #[arg(long, default_value_t = false)]
+        include_vault: bool,
+    },
+    /// Import a team bundle JSON file into a workspace directory (overlay; files not in the bundle are kept).
+    ImportBundle {
+        /// Workspace root directory to import into.
+        #[arg(long)]
+        workspace: PathBuf,
+        /// Input bundle JSON file path.
+        #[arg(long)]
+        input: PathBuf,
+        /// Import the encrypted team vault from the bundle when present.
+        #[arg(long, default_value_t = false)]
+        include_vault: bool,
+        /// Overwrite an existing vault file when `--include-vault` is used.
+        #[arg(long, default_value_t = false)]
+        overwrite_vault: bool,
     },
 }
 
@@ -456,6 +484,17 @@ async fn run(cli: Cli) -> Result<(), String> {
             host,
             latency_ms,
         } => run_mock(&spec, &host, port, latency_ms).await,
+        Commands::ExportBundle {
+            workspace,
+            out,
+            include_vault,
+        } => run_export_bundle(&workspace, &out, include_vault),
+        Commands::ImportBundle {
+            workspace,
+            input,
+            include_vault,
+            overwrite_vault,
+        } => run_import_bundle(&workspace, &input, include_vault, overwrite_vault),
     }
 }
 
@@ -557,11 +596,27 @@ async fn run_collection(
     let mut cases: Vec<CaseReport> = Vec::with_capacity(req_files.len());
 
     for path in &req_files {
-        let parsed = load_request_file(path)?;
+        let file_label = path.display().to_string();
+        let parsed = match load_request_file(path) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                if format == CliOutputFormat::Text {
+                    println!("FAIL [ERR] {file_label}: {err}");
+                }
+                cases.push(CaseReport {
+                    name: file_label.clone(),
+                    file: file_label,
+                    passed: false,
+                    status: None,
+                    duration_ms: 0.0,
+                    failures: vec![err],
+                });
+                continue;
+            }
+        };
         let Some(http) = &parsed.spec.http else {
             continue;
         };
-        let file_label = path.display().to_string();
 
         let expanded_url = match env_stack.render_template(&http.url) {
             Ok(u) => u,
@@ -927,12 +982,88 @@ async fn run_mock(spec_file: &Path, host: &str, port: u16, latency_ms: u64) -> R
     Ok(())
 }
 
+fn run_export_bundle(workspace: &Path, out: &Path, include_vault: bool) -> Result<(), String> {
+    if out.is_dir() {
+        return Err(format!(
+            "bundle output path is an existing directory: {}",
+            out.display()
+        ));
+    }
+    let bundle = build_team_bundle(workspace, include_vault).map_err(|err| err.to_string())?;
+    write_team_bundle_file(out, &bundle).map_err(|err| err.to_string())?;
+    let bytes = fs::metadata(out).map_or(0, |meta| meta.len());
+    let vault_label = if bundle.vault.included {
+        "included"
+    } else {
+        "excluded"
+    };
+    println!(
+        "Exported {} files (vault: {vault_label}) -> {} ({bytes} bytes)",
+        bundle.files.len(),
+        out.display()
+    );
+    Ok(())
+}
+
+fn run_import_bundle(
+    workspace: &Path,
+    input: &Path,
+    include_vault: bool,
+    overwrite_vault: bool,
+) -> Result<(), String> {
+    let meta = fs::symlink_metadata(input)
+        .map_err(|err| format!("failed to read bundle {}: {err}", input.display()))?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(format!(
+            "bundle input path must be a regular file: {}",
+            input.display()
+        ));
+    }
+    let bundle = read_team_bundle_file(input).map_err(|err| err.to_string())?;
+    let report = import_team_bundle(workspace, &bundle, include_vault, overwrite_vault)
+        .map_err(|err| err.to_string())?;
+    let bytes = fs::metadata(input).map_or(0, |meta| meta.len());
+    let vault_label = if report.vault_imported {
+        "imported"
+    } else if report.vault_skipped_existing {
+        "skipped (existing)"
+    } else {
+        "not included"
+    };
+    println!(
+        "Imported {} files (vault: {vault_label}) <- {} ({bytes} bytes)",
+        report.files_written,
+        input.display()
+    );
+    Ok(())
+}
+
 fn xml_escape(input: &str) -> String {
-    input
-        .replace('&', "&amp;")
-        .replace('"', "&quot;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        // XML 1.0 forbids most C0 control characters as well as U+FFFE/U+FFFF;
+        // tab, LF and CR remain valid and are preserved.
+        if matches!(
+            ch,
+            '\u{0}'..='\u{8}'
+                | '\u{B}'
+                | '\u{C}'
+                | '\u{E}'..='\u{1F}'
+                | '\u{FFFE}'
+                | '\u{FFFF}'
+        ) {
+            out.push('\u{FFFD}');
+            continue;
+        }
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '"' => out.push_str("&quot;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            _ => out.push(ch),
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -965,5 +1096,44 @@ mod tests {
         drop(dir_b);
         assert!(!path_a.exists());
         assert!(!path_b.exists());
+    }
+
+    #[test]
+    fn junit_xml_filters_xml_1_0_invalid_control_characters() {
+        let escaped = xml_escape("ok\t\n\r &<>\" \u{0000}\u{0001}\u{001F}\u{FFFE}\u{FFFF} tail");
+        assert!(escaped.contains("ok\t\n\r &amp;&lt;&gt;&quot;"));
+        for invalid in ['\u{0000}', '\u{0001}', '\u{001F}', '\u{FFFE}', '\u{FFFF}'] {
+            assert!(
+                !escaped.contains(invalid),
+                "raw invalid XML char leaked: {invalid:?}"
+            );
+        }
+        assert_eq!(escaped.matches('\u{FFFD}').count(), 5);
+        assert!(escaped.ends_with(" tail"));
+
+        let cases = vec![
+            CaseReport {
+                name: "bad\u{0001}name".to_owned(),
+                file: "01_bad.req.yaml".to_owned(),
+                passed: true,
+                status: Some(200),
+                duration_ms: 12.0,
+                failures: Vec::new(),
+            },
+            CaseReport {
+                name: "nul\u{0000}fail".to_owned(),
+                file: "02_fail.req.yaml".to_owned(),
+                passed: false,
+                status: None,
+                duration_ms: 0.0,
+                failures: vec!["boom\u{0001}\u{0000}".to_owned()],
+            },
+        ];
+        let xml = render_junit_xml(&cases, 1);
+        assert!(!xml.contains('\u{0000}'));
+        assert!(!xml.contains('\u{0001}'));
+        assert!(xml.contains('\u{FFFD}'));
+        assert!(xml.contains("tests=\"2\" failures=\"1\""));
+        assert!(xml.contains("bad\u{FFFD}name"));
     }
 }

@@ -49,7 +49,14 @@ async fn large_payload_100mb_spill_and_seek() {
     });
 
     let dir = tempfile::tempdir().unwrap();
-    let engine = HttpEngine::new(dir.path().to_path_buf()).unwrap();
+    let spill_dir = dir.path().join("spill");
+    std::fs::create_dir(&spill_dir).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&spill_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let engine = HttpEngine::new(spill_dir).unwrap();
 
     let started = Instant::now();
     let result = engine

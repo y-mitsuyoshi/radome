@@ -62,23 +62,48 @@ export function isTlsBypassActiveForUrl(
   return host === dangerSkipVerifyForHost.trim().toLowerCase();
 }
 
+function isStrictLoopbackHost(host: string): boolean {
+  if (host === "localhost" || host === "::1" || host === "[::1]") {
+    return true;
+  }
+  const parts = host.split(".");
+  if (parts.length !== 4) {
+    return false;
+  }
+  const octets: number[] = [];
+  for (const part of parts) {
+    if (!/^\d{1,3}$/.test(part)) {
+      return false;
+    }
+    const value = Number(part);
+    if (!Number.isInteger(value) || value < 0 || value > 255) {
+      return false;
+    }
+    octets.push(value);
+  }
+  return octets[0] === 127;
+}
+
 export function isLoopbackEndpointUrl(rawUrl: string): boolean {
   try {
     const parsed = new URL(rawUrl.trim());
     if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
       return false;
     }
-    const host = parsed.hostname.toLowerCase();
-    return (
-      host === "localhost" ||
-      host === "127.0.0.1" ||
-      host === "::1" ||
-      host === "[::1]" ||
-      host.startsWith("127.")
-    );
+    if (parsed.username !== "" || parsed.password !== "") {
+      return false;
+    }
+    return isStrictLoopbackHost(parsed.hostname.toLowerCase());
   } catch {
     return false;
   }
+}
+
+let queryParamIdCounter = 0;
+
+export function createQueryParamId(): string {
+  queryParamIdCounter += 1;
+  return `qp-${queryParamIdCounter}`;
 }
 
 export function syncQueryParamsFromUrl(rawUrl: string): KeyValueRow[] {
@@ -93,7 +118,7 @@ export function syncQueryParamsFromUrl(rawUrl: string): KeyValueRow[] {
     return [];
   }
   const pairs = queryString.split("&").filter((part) => part.length > 0);
-  return pairs.map((pair, idx) => {
+  return pairs.map((pair) => {
     const eqIndex = pair.indexOf("=");
     const rawKey = eqIndex === -1 ? pair : pair.slice(0, eqIndex);
     const rawVal = eqIndex === -1 ? "" : pair.slice(eqIndex + 1);
@@ -105,7 +130,7 @@ export function syncQueryParamsFromUrl(rawUrl: string): KeyValueRow[] {
       }
     };
     return {
-      id: `qp-${idx + 1}`,
+      id: createQueryParamId(),
       name: safeDecode(rawKey),
       value: safeDecode(rawVal),
       enabled: true,
@@ -280,7 +305,7 @@ export function evaluateJsonPath(jsonText: string, pathExpr: string): JsonPathRe
       for (const item of current) {
         if (item !== null && typeof item === "object" && !Array.isArray(item)) {
           const rec = item as Record<string, unknown>;
-          if (key in rec) {
+          if (Object.hasOwn(rec, key)) {
             next.push(rec[key]);
           }
         }
@@ -317,7 +342,7 @@ export function evaluateJsonPath(jsonText: string, pathExpr: string): JsonPathRe
         for (const item of current) {
           if (item !== null && typeof item === "object" && !Array.isArray(item)) {
             const rec = item as Record<string, unknown>;
-            if (unquoted in rec) {
+            if (Object.hasOwn(rec, unquoted)) {
               next.push(rec[unquoted]);
             }
           }
@@ -410,44 +435,58 @@ export function evaluateAssertions(
     .filter((r) => r.enabled)
     .map((rule) => {
       let actual = "";
+      let comparisonActual = "";
       let exists = false;
+      let invalidTarget = false;
       if (rule.target === "status") {
         actual = String(summary.status);
+        comparisonActual = actual;
         exists = true;
       } else if (rule.target === "latency_ms") {
         actual = summary.timing.total_ms.toFixed(1);
+        comparisonActual = actual;
         exists = true;
       } else if (rule.target === "header") {
         const needle = rule.expression.trim().toLowerCase();
         const found = summary.headers.find(([k]) => k.toLowerCase() === needle);
         actual = found ? found[1] : "";
+        comparisonActual = actual;
         exists = found !== undefined;
       } else if (rule.target === "body_contains") {
         actual = bodyText.slice(0, 120);
+        comparisonActual = bodyText;
         exists = bodyText.includes(rule.expected);
       } else if (rule.target === "jsonpath") {
         const res = evaluateJsonPath(bodyText, rule.expression);
         exists = res.ok && res.matches.length > 0;
         const first = res.matches[0];
         actual = first === undefined ? "" : typeof first === "string" ? first : JSON.stringify(first);
+        comparisonActual = actual;
+        invalidTarget = !res.ok || res.matches.length === 0;
       }
 
       let passed = false;
       switch (rule.operator) {
         case "eq":
-          passed = actual === rule.expected;
+          passed = !invalidTarget && comparisonActual === rule.expected;
           break;
         case "neq":
-          passed = actual !== rule.expected;
+          passed = !invalidTarget && comparisonActual !== rule.expected;
           break;
         case "contains":
-          passed = rule.target === "body_contains" ? exists : actual.includes(rule.expected);
+          if (rule.target === "body_contains") {
+            passed = exists;
+          } else if (rule.target === "header") {
+            passed = exists && actual.includes(rule.expected);
+          } else {
+            passed = !invalidTarget && actual.includes(rule.expected);
+          }
           break;
         case "lt":
-          passed = Number(actual) < Number(rule.expected);
+          passed = !invalidTarget && Number(comparisonActual) < Number(rule.expected);
           break;
         case "gt":
-          passed = Number(actual) > Number(rule.expected);
+          passed = !invalidTarget && Number(comparisonActual) > Number(rule.expected);
           break;
         case "exists":
           passed = exists;
@@ -581,8 +620,9 @@ export function generateMaskedSnippet(
 ): string {
   const safeUrl = maskUrlQuerySecrets(req.url.trim() || "https://api.example.invalid/v1/resource");
   const safeMethod = req.method.trim() || "GET";
+  const normalizedMethod = safeMethod.toUpperCase();
   const maskedHeaders = req.headers.map(([k, v]) => [k, maskHeaderForSnippet(k, v)] as const);
-  const hasBody = req.body !== null && safeMethod !== "GET" && safeMethod !== "HEAD";
+  const hasBody = req.body !== null && normalizedMethod !== "GET" && normalizedMethod !== "HEAD";
 
   switch (language) {
     case "curl": {
@@ -684,12 +724,13 @@ export function toSchemaOnlyJsonText(rawText: string): string {
 export function combineSseLlmChunks(events: ReadonlyArray<{ data: string }>): string {
   const tokens: string[] = [];
   for (const ev of events) {
-    const raw = ev.data.trim();
-    if (!raw || raw === "[DONE]") {
+    const rawData = ev.data;
+    const trimmed = rawData.trim();
+    if (!trimmed || trimmed === "[DONE]") {
       continue;
     }
     try {
-      const parsed = JSON.parse(raw) as {
+      const parsed = JSON.parse(trimmed) as {
         choices?: Array<{ delta?: { content?: string } }>;
         delta?: { text?: string };
         text?: string;
@@ -704,7 +745,7 @@ export function combineSseLlmChunks(events: ReadonlyArray<{ data: string }>): st
         tokens.push(delta);
       }
     } catch {
-      tokens.push(raw);
+      tokens.push(rawData);
     }
   }
   return tokens.join("");
@@ -713,6 +754,32 @@ export function combineSseLlmChunks(events: ReadonlyArray<{ data: string }>): st
 export function getResponseContentType(headers: ReadonlyArray<[string, string]>): string {
   const match = headers.find(([k]) => k.toLowerCase() === "content-type");
   return (match?.[1] ?? "").toLowerCase();
+}
+
+/**
+ * Returns the normalized response media type (parameters stripped, trimmed, lowercased),
+ * e.g. `"image/png; charset=binary"` -> `"image/png"`. Empty string when absent.
+ */
+export function getResponseMimeType(headers: ReadonlyArray<[string, string]>): string {
+  const contentType = getResponseContentType(headers);
+  const separator = contentType.indexOf(";");
+  const mediaType = separator === -1 ? contentType : contentType.slice(0, separator);
+  return mediaType.trim().toLowerCase();
+}
+
+type ServerBridgeWindow = Window & { __RADOME_SERVER_BRIDGE__?: unknown };
+
+/**
+ * Returns true when the web UI is served through the Radome server bridge
+ * (`window.__RADOME_SERVER_BRIDGE__ = true`), where payloads are fetched from
+ * same-origin `/__radome_payload/<id>` routes instead of a custom URI scheme.
+ */
+export function isServerBridgeRuntime(): boolean {
+  if (typeof window === "undefined") {
+    return false;
+  }
+  const candidate = window as unknown as ServerBridgeWindow;
+  return candidate.__RADOME_SERVER_BRIDGE__ === true;
 }
 
 export function isValidPayloadExecutionId(executionId: string): boolean {
@@ -726,21 +793,33 @@ export function isWindowsPlatform(): boolean {
   return /windows/i.test(navigator.userAgent);
 }
 
+export interface PayloadProtocolUrlOptions {
+  isWindows?: boolean;
+  raw?: boolean;
+  /** Force server-bridge relative URL; defaults to `isServerBridgeRuntime()`. */
+  serverBridge?: boolean;
+}
+
 /**
- * Builds a platform-appropriate `radome-payload` custom URI:
+ * Builds a platform-appropriate payload URL:
+ * - Server bridge runtime: `/__radome_payload/<executionId>?raw=1`
  * - Windows WebView2: `http://radome-payload.localhost/<executionId>?raw=1`
  * - macOS/Linux: `radome-payload://localhost/<executionId>?raw=1`
  */
 export function buildPayloadProtocolUrl(
   executionId: string,
-  options: { isWindows?: boolean; raw?: boolean } = {},
+  options: PayloadProtocolUrlOptions = {},
 ): string | null {
   if (!isValidPayloadExecutionId(executionId)) {
     return null;
   }
+  const query = options.raw === false ? "" : "?raw=1";
+  const serverBridge = options.serverBridge ?? isServerBridgeRuntime();
+  if (serverBridge) {
+    return `/__radome_payload/${executionId}${query}`;
+  }
   const win = options.isWindows ?? isWindowsPlatform();
   const origin = win ? "http://radome-payload.localhost" : "radome-payload://localhost";
-  const query = options.raw === false ? "" : "?raw=1";
   return `${origin}/${executionId}${query}`;
 }
 

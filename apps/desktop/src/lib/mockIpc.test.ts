@@ -152,3 +152,285 @@ describe("createMockIpc", () => {
     expect(RADOME_MOCK_MARKER).toBe("radome-mock-fixture");
   });
 });
+
+describe("createMockIpc environments", () => {
+  it("loads default layered environments with activeEnv dev", async () => {
+    const backend = createMockIpc();
+    const dto = await backend.loadWorkspaceEnvironments();
+    expect(dto.activeEnv).toBe("dev");
+    expect(dto.environments.map((e) => e.name)).toEqual(["base", "dev", "staging", "prod"]);
+    expect(dto.environments.find((e) => e.name === "dev")).toEqual({
+      name: "dev",
+      fileName: "dev.yaml",
+      variables: { BASE_URL: "http://mock.invalid" },
+    });
+    expect(dto.environments.find((e) => e.name === "base")?.variables).toEqual({
+      BASE_URL: "https://api.example.invalid",
+      API_VERSION: "v1",
+    });
+  });
+
+  it("saves environments with name/key/size validation and persists them on reload", async () => {
+    const backend = createMockIpc();
+    const saved = await backend.saveWorkspaceEnvironment(" qa ", {
+      " QA_FLAG ": "1",
+      EMPTY: "",
+    });
+    expect(saved).toEqual({
+      name: "qa",
+      fileName: "qa.yaml",
+      variables: { QA_FLAG: "1", EMPTY: "" },
+    });
+    const dto = await backend.loadWorkspaceEnvironments();
+    expect(dto.environments.map((e) => e.name)).toEqual(["base", "dev", "staging", "prod", "qa"]);
+    expect(dto.environments.find((e) => e.name === "qa")).toEqual(saved);
+
+    await expect(backend.saveWorkspaceEnvironment("../evil", {})).rejects.toThrow(
+      /Invalid environment name/,
+    );
+    await expect(backend.saveWorkspaceEnvironment("a".repeat(33), {})).rejects.toThrow(
+      /Invalid environment name/,
+    );
+    await expect(backend.saveWorkspaceEnvironment("qa", { "  ": "x" })).rejects.toThrow(
+      /must not be empty/,
+    );
+    await expect(backend.saveWorkspaceEnvironment("qa", { "BAD\nKEY": "x" })).rejects.toThrow(
+      /control characters/,
+    );
+    await expect(
+      backend.saveWorkspaceEnvironment("qa", { ["K".repeat(129)]: "x" }),
+    ).rejects.toThrow(/exceeds 128/);
+    await expect(
+      backend.saveWorkspaceEnvironment("qa", { A: "1", "A ": "2" }),
+    ).rejects.toThrow(/Duplicate environment variable key "A"/);
+
+    const tooMany: Record<string, string> = {};
+    for (let i = 0; i < 513; i += 1) {
+      tooMany[`K${i}`] = "v";
+    }
+    await expect(backend.saveWorkspaceEnvironment("qa", tooMany)).rejects.toThrow(
+      /Too many environment variables/,
+    );
+    await expect(
+      backend.saveWorkspaceEnvironment("qa", { BIG: "x".repeat(256 * 1024 + 1) }),
+    ).rejects.toThrow(/256 KiB/);
+
+    // Failed saves never overwrite the previously stored layer.
+    expect((await backend.loadWorkspaceEnvironments()).environments.find((e) => e.name === "qa")).toEqual(
+      saved,
+    );
+  });
+
+  it("switches the active environment even without an environment file", async () => {
+    const backend = createMockIpc();
+    const switched = await backend.setActiveEnvironment(" custom ");
+    expect(switched.activeEnv).toBe("custom");
+    expect(switched.environments.some((e) => e.name === "custom")).toBe(false);
+
+    const reloaded = await backend.loadWorkspaceEnvironments();
+    expect(reloaded.activeEnv).toBe("custom");
+    await expect(backend.setActiveEnvironment("../x")).rejects.toThrow(
+      /Invalid environment name/,
+    );
+  });
+});
+
+describe("createMockIpc team vault", () => {
+  it("supports create, set, list (masked), lock, unlock and delete flows", async () => {
+    const backend = createMockIpc();
+    const initial = await backend.teamVaultStatus();
+    expect(initial).toEqual({
+      exists: false,
+      unlocked: false,
+      path: ".radome/secrets.vault.enc",
+      secretNames: [],
+    });
+    await expect(backend.teamVaultList()).rejects.toThrow("team vault is locked");
+    await expect(backend.teamVaultSetSecret("KEY", "value")).rejects.toThrow(
+      "team vault is locked",
+    );
+    await expect(backend.teamVaultDeleteSecret("KEY")).rejects.toThrow("team vault is locked");
+    await expect(backend.teamVaultUnlock("whatever")).rejects.toThrow("team vault does not exist");
+
+    await expect(backend.teamVaultCreate("")).rejects.toThrow("passphrase is required");
+    const created = await backend.teamVaultCreate("correct-horse");
+    expect(created).toEqual({
+      exists: true,
+      unlocked: true,
+      path: ".radome/secrets.vault.enc",
+      secretNames: [],
+    });
+    await expect(backend.teamVaultCreate("again")).rejects.toThrow("team vault already exists");
+
+    await expect(backend.teamVaultSetSecret("  ", "v")).rejects.toThrow("Secret name is required");
+    const alpha = await backend.teamVaultSetSecret("ALPHA", "secret-alpha-9876");
+    expect(alpha).toEqual({ name: "ALPHA", maskedPreview: "••••••••9876", updatedAt: "" });
+    const beta = await backend.teamVaultSetSecret("BETA", "secret-beta-1234");
+    expect(beta).toEqual({ name: "BETA", maskedPreview: "••••••••1234", updatedAt: "" });
+    await expect(backend.teamVaultList()).resolves.toEqual([alpha, beta]);
+    let status = await backend.teamVaultStatus();
+    expect(status.secretNames).toEqual(["ALPHA", "BETA"]);
+
+    const locked = await backend.teamVaultLock();
+    expect(locked.unlocked).toBe(false);
+    expect(locked.secretNames).toEqual([]);
+    await expect(backend.teamVaultList()).rejects.toThrow("team vault is locked");
+
+    await expect(backend.teamVaultUnlock("wrong")).rejects.toThrow(
+      "invalid passphrase or corrupted vault",
+    );
+    expect((await backend.teamVaultStatus()).unlocked).toBe(false);
+
+    const unlocked = await backend.teamVaultUnlock("correct-horse");
+    expect(unlocked.unlocked).toBe(true);
+    expect(unlocked.secretNames).toEqual(["ALPHA", "BETA"]);
+    await expect(backend.teamVaultList()).resolves.toEqual([alpha, beta]);
+
+    await backend.teamVaultDeleteSecret("ALPHA");
+    await expect(backend.teamVaultList()).resolves.toEqual([beta]);
+    await backend.teamVaultDeleteSecret("MISSING");
+    await expect(backend.teamVaultList()).resolves.toEqual([beta]);
+
+    const betaUpdated = await backend.teamVaultSetSecret("BETA", "updated-value-0000");
+    expect(betaUpdated.maskedPreview).toBe("••••••••0000");
+    await expect(backend.teamVaultList()).resolves.toEqual([betaUpdated]);
+  });
+
+  it("masks short team secrets fully and keeps only the last 4 chars for long ones", async () => {
+    const backend = createMockIpc();
+    await backend.teamVaultCreate("passphrase");
+    const short = await backend.teamVaultSetSecret("SHORT", "1234567");
+    expect(short.maskedPreview).toBe("••••••••");
+    const exact = await backend.teamVaultSetSecret("EXACT", "12345678");
+    expect(exact.maskedPreview).toBe("••••••••5678");
+    await backend.teamVaultSetSecret("ZERO", "");
+    const listed = await backend.teamVaultList();
+    expect(listed.map((entry) => [entry.name, entry.maskedPreview])).toEqual([
+      ["EXACT", "••••••••5678"],
+      ["SHORT", "••••••••"],
+      ["ZERO", "••••••••"],
+    ]);
+  });
+});
+
+describe("createMockIpc team bundle", () => {
+  it("exports bundles, requires the vault when requested, and validates paths", async () => {
+    const backend = createMockIpc();
+    const plain = await backend.exportTeamBundle({
+      outputPath: "/tmp/team.json",
+      includeVault: false,
+    });
+    expect(plain.path).toBe("/tmp/team.json");
+    expect(plain.fileCount).toBe(6);
+    expect(plain.includedVault).toBe(false);
+    expect(plain.vaultImported).toBe(false);
+    expect(plain.vaultSkippedExisting).toBe(false);
+    expect(plain.bytes).toBeGreaterThan(0);
+
+    await expect(
+      backend.exportTeamBundle({ outputPath: "/tmp/team.json", includeVault: true }),
+    ).rejects.toThrow(/team vault does not exist/);
+
+    await backend.teamVaultCreate("bundle-pass");
+    const withVault = await backend.exportTeamBundle({
+      outputPath: "/tmp/team-with-vault.json",
+      includeVault: true,
+    });
+    expect(withVault.includedVault).toBe(true);
+    expect(withVault.fileCount).toBe(6);
+
+    await expect(
+      backend.exportTeamBundle({ outputPath: "   ", includeVault: false }),
+    ).rejects.toThrow("outputPath is required");
+    await expect(
+      backend.exportTeamBundle({ outputPath: "/tmp/dir/", includeVault: false }),
+    ).rejects.toThrow(/not a directory/);
+    await expect(
+      backend.exportTeamBundle({ outputPath: "/tmp/mock-error.json", includeVault: false }),
+    ).rejects.toThrow(/failed to write team bundle/);
+  });
+
+  it("imports bundles with vault skip/overwrite semantics and validates input paths", async () => {
+    const backend = createMockIpc();
+    const plain = await backend.importTeamBundle({
+      inputPath: "/tmp/team.json",
+      includeVault: false,
+      overwriteVault: false,
+    });
+    expect(plain).toMatchObject({
+      path: "/tmp/team.json",
+      fileCount: 6,
+      includedVault: false,
+      vaultImported: false,
+      vaultSkippedExisting: false,
+    });
+    expect(plain.bytes).toBeGreaterThan(0);
+
+    const firstVaultImport = await backend.importTeamBundle({
+      inputPath: "/tmp/team.json",
+      includeVault: true,
+      overwriteVault: false,
+    });
+    expect(firstVaultImport).toMatchObject({
+      includedVault: true,
+      vaultImported: true,
+      vaultSkippedExisting: false,
+    });
+    let status = await backend.teamVaultStatus();
+    expect(status.exists).toBe(true);
+    expect(status.unlocked).toBe(false);
+    expect(status.secretNames).toEqual([]);
+    await expect(backend.teamVaultUnlock("any")).rejects.toThrow(
+      "invalid passphrase or corrupted vault",
+    );
+
+    const skipped = await backend.importTeamBundle({
+      inputPath: "/tmp/team.json",
+      includeVault: true,
+      overwriteVault: false,
+    });
+    expect(skipped).toMatchObject({
+      includedVault: true,
+      vaultImported: false,
+      vaultSkippedExisting: true,
+    });
+
+    const overwritten = await backend.importTeamBundle({
+      inputPath: "/tmp/team.json",
+      includeVault: true,
+      overwriteVault: true,
+    });
+    expect(overwritten).toMatchObject({
+      includedVault: true,
+      vaultImported: true,
+      vaultSkippedExisting: false,
+    });
+    status = await backend.teamVaultStatus();
+    expect(status.unlocked).toBe(false);
+
+    await expect(
+      backend.importTeamBundle({ inputPath: "  ", includeVault: false, overwriteVault: false }),
+    ).rejects.toThrow("inputPath is required");
+    await expect(
+      backend.importTeamBundle({
+        inputPath: "/tmp/folder/",
+        includeVault: false,
+        overwriteVault: false,
+      }),
+    ).rejects.toThrow(/not a directory/);
+    await expect(
+      backend.importTeamBundle({
+        inputPath: "/tmp/missing-bundle.json",
+        includeVault: false,
+        overwriteVault: false,
+      }),
+    ).rejects.toThrow(/team bundle not found/);
+    await expect(
+      backend.importTeamBundle({
+        inputPath: "/tmp/mock-error.json",
+        includeVault: false,
+        overwriteVault: false,
+      }),
+    ).rejects.toThrow(/team bundle not found/);
+  });
+});

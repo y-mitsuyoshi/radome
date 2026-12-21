@@ -8,11 +8,28 @@ vi.mock("@tauri-apps/api/core", () => ({ invoke: invokeMock }));
 import {
   decodePayloadText,
   executeHttpRequest,
+  exportTeamBundle,
   fetchPayloadLines,
+  importTeamBundle,
   isTauriRuntime,
+  loadWorkspaceEnvironments,
+  saveWorkspaceEnvironment,
+  setActiveEnvironment,
   shouldUseMockIpc,
+  teamVaultCreate,
+  teamVaultDeleteSecret,
+  teamVaultList,
+  teamVaultLock,
+  teamVaultSetSecret,
+  teamVaultStatus,
+  teamVaultUnlock,
+  type EnvironmentDto,
   type ExecuteHttpArgs,
   type ExecutionSummary,
+  type TeamBundleSummary,
+  type TeamVaultStatus,
+  type VaultSecretEntry,
+  type WorkspaceEnvironmentsDto,
 } from "./tauri";
 
 type TauriWindow = Window & {
@@ -193,6 +210,151 @@ describe("fetchPayloadLines", () => {
     await expect(fetchPayloadLines("missing-exec", 0, 10)).rejects.toThrow(
       "mock: unknown execution missing-exec",
     );
+    expect(invokeMock).not.toHaveBeenCalled();
+  });
+});
+
+describe("environment, team vault and team bundle wrappers", () => {
+  it("invokes the 12 new Tauri commands with the architect §3.6 argument shapes", async () => {
+    setTauriRuntime();
+    const envs: WorkspaceEnvironmentsDto = {
+      activeEnv: "dev",
+      environments: [{ name: "dev", fileName: "dev.yaml", variables: { BASE: "1" } }],
+    };
+    const envDto: EnvironmentDto = { name: "dev", fileName: "dev.yaml", variables: { A: "1" } };
+    const vault: TeamVaultStatus = {
+      exists: true,
+      unlocked: false,
+      path: ".radome/secrets.vault.enc",
+      secretNames: [],
+    };
+    const entry: VaultSecretEntry = {
+      name: "TEAM_KEY",
+      maskedPreview: "••••••••1234",
+      updatedAt: "",
+    };
+    const bundleSummary: TeamBundleSummary = {
+      path: "/tmp/bundle.json",
+      fileCount: 3,
+      includedVault: false,
+      vaultImported: false,
+      vaultSkippedExisting: false,
+      bytes: 321,
+    };
+
+    invokeMock.mockResolvedValueOnce(envs);
+    await expect(loadWorkspaceEnvironments()).resolves.toEqual(envs);
+    expect(invokeMock).toHaveBeenLastCalledWith("load_workspace_environments");
+
+    invokeMock.mockResolvedValueOnce(envDto);
+    await expect(saveWorkspaceEnvironment("dev", { A: "1" })).resolves.toEqual(envDto);
+    expect(invokeMock).toHaveBeenLastCalledWith("save_workspace_environment", {
+      name: "dev",
+      variables: { A: "1" },
+    });
+
+    invokeMock.mockResolvedValueOnce(envs);
+    await expect(setActiveEnvironment("staging")).resolves.toEqual(envs);
+    expect(invokeMock).toHaveBeenLastCalledWith("set_active_environment", { name: "staging" });
+
+    invokeMock.mockResolvedValueOnce(vault);
+    await expect(teamVaultStatus()).resolves.toEqual(vault);
+    expect(invokeMock).toHaveBeenLastCalledWith("team_vault_status");
+
+    invokeMock.mockResolvedValueOnce(vault);
+    await expect(teamVaultCreate("pass-1")).resolves.toEqual(vault);
+    expect(invokeMock).toHaveBeenLastCalledWith("team_vault_create", { passphrase: "pass-1" });
+
+    invokeMock.mockResolvedValueOnce(vault);
+    await expect(teamVaultUnlock("pass-1")).resolves.toEqual(vault);
+    expect(invokeMock).toHaveBeenLastCalledWith("team_vault_unlock", { passphrase: "pass-1" });
+
+    invokeMock.mockResolvedValueOnce(vault);
+    await expect(teamVaultLock()).resolves.toEqual(vault);
+    expect(invokeMock).toHaveBeenLastCalledWith("team_vault_lock");
+
+    invokeMock.mockResolvedValueOnce([entry]);
+    await expect(teamVaultList()).resolves.toEqual([entry]);
+    expect(invokeMock).toHaveBeenLastCalledWith("team_vault_list");
+
+    invokeMock.mockResolvedValueOnce(entry);
+    await expect(teamVaultSetSecret("TEAM_KEY", "val")).resolves.toEqual(entry);
+    expect(invokeMock).toHaveBeenLastCalledWith("team_vault_set_secret", {
+      name: "TEAM_KEY",
+      value: "val",
+    });
+
+    invokeMock.mockResolvedValueOnce(undefined);
+    await expect(teamVaultDeleteSecret("TEAM_KEY")).resolves.toBeUndefined();
+    expect(invokeMock).toHaveBeenLastCalledWith("team_vault_delete_secret", {
+      name: "TEAM_KEY",
+    });
+
+    invokeMock.mockResolvedValueOnce(bundleSummary);
+    await expect(
+      exportTeamBundle({ outputPath: "/tmp/bundle.json", includeVault: true }),
+    ).resolves.toEqual(bundleSummary);
+    expect(invokeMock).toHaveBeenLastCalledWith("export_team_bundle", {
+      args: { outputPath: "/tmp/bundle.json", includeVault: true },
+    });
+
+    invokeMock.mockResolvedValueOnce({ ...bundleSummary, vaultImported: true });
+    await expect(
+      importTeamBundle({ inputPath: "/tmp/bundle.json", includeVault: true, overwriteVault: true }),
+    ).resolves.toMatchObject({ vaultImported: true });
+    expect(invokeMock).toHaveBeenLastCalledWith("import_team_bundle", {
+      args: { inputPath: "/tmp/bundle.json", includeVault: true, overwriteVault: true },
+    });
+
+    expect(invokeMock).toHaveBeenCalledTimes(12);
+  });
+
+  it("routes the new wrappers to the dev mock backend in a browser without Tauri", async () => {
+    const envs = await loadWorkspaceEnvironments();
+    expect(envs.activeEnv).toBe("dev");
+    expect(envs.environments.map((e) => e.name)).toEqual(["base", "dev", "staging", "prod"]);
+
+    const saved = await saveWorkspaceEnvironment("qa", { QA_FLAG: "1" });
+    expect(saved).toEqual({ name: "qa", fileName: "qa.yaml", variables: { QA_FLAG: "1" } });
+    const active = await setActiveEnvironment("qa");
+    expect(active.activeEnv).toBe("qa");
+    expect(active.environments.some((e) => e.name === "qa")).toBe(true);
+
+    const initialStatus = await teamVaultStatus();
+    expect(initialStatus.exists).toBe(false);
+    expect(initialStatus.unlocked).toBe(false);
+    const created = await teamVaultCreate("mock-passphrase");
+    expect(created).toMatchObject({ exists: true, unlocked: true });
+    const entry = await teamVaultSetSecret("MOCK_TEAM_KEY", "value-1234");
+    expect(entry).toEqual({
+      name: "MOCK_TEAM_KEY",
+      maskedPreview: "••••••••1234",
+      updatedAt: "",
+    });
+    await expect(teamVaultList()).resolves.toEqual([entry]);
+    await teamVaultDeleteSecret("MOCK_TEAM_KEY");
+    await expect(teamVaultList()).resolves.toEqual([]);
+    await teamVaultLock();
+    const unlocked = await teamVaultUnlock("mock-passphrase");
+    expect(unlocked.unlocked).toBe(true);
+    const locked = await teamVaultLock();
+    expect(locked.unlocked).toBe(false);
+
+    const exported = await exportTeamBundle({
+      outputPath: "/tmp/mock-bundle.json",
+      includeVault: false,
+    });
+    expect(exported).toMatchObject({
+      path: "/tmp/mock-bundle.json",
+      includedVault: false,
+      vaultImported: false,
+    });
+    const imported = await importTeamBundle({
+      inputPath: "/tmp/mock-bundle.json",
+      includeVault: false,
+      overwriteVault: false,
+    });
+    expect(imported).toMatchObject({ path: "/tmp/mock-bundle.json", includedVault: false });
     expect(invokeMock).not.toHaveBeenCalled();
   });
 });

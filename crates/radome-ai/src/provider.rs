@@ -659,7 +659,7 @@ fn parse_completion_response(
                 AiTokenUsage {
                     prompt_tokens: prompt,
                     completion_tokens: completion,
-                    total_tokens: prompt.and_then(|p| completion.map(|c| p + c)),
+                    total_tokens: prompt.and_then(|p| completion.map(|c| p.saturating_add(c))),
                 }
             });
             (content, usage)
@@ -701,7 +701,7 @@ fn parse_completion_response(
             let usage = (prompt.is_some() || completion.is_some()).then(|| AiTokenUsage {
                 prompt_tokens: prompt,
                 completion_tokens: completion,
-                total_tokens: prompt.and_then(|p| completion.map(|c| p + c)),
+                total_tokens: prompt.and_then(|p| completion.map(|c| p.saturating_add(c))),
             });
             (content, usage)
         }
@@ -729,4 +729,38 @@ fn extract_gemini_text(json: &serde_json::Value) -> String {
                 .collect::<String>()
         })
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn usage_total_tokens_saturate_instead_of_overflowing() {
+        let anthropic = json!({
+            "content": [{ "type": "text", "text": "ok" }],
+            "usage": { "input_tokens": u64::MAX, "output_tokens": u64::MAX }
+        });
+        let parsed =
+            parse_completion_response(ProviderKind::Anthropic, "claude-test", 0, &anthropic)
+                .unwrap();
+        let usage = parsed.usage.expect("usage present");
+        assert_eq!(usage.prompt_tokens, Some(u64::MAX));
+        assert_eq!(usage.completion_tokens, Some(u64::MAX));
+        assert_eq!(usage.total_tokens, Some(u64::MAX));
+
+        let ollama = json!({
+            "message": { "role": "assistant", "content": "ok" },
+            "prompt_eval_count": u64::MAX,
+            "eval_count": 1
+        });
+        let parsed =
+            parse_completion_response(ProviderKind::Ollama, "llama-test", 0, &ollama).unwrap();
+        let usage = parsed.usage.expect("usage present");
+        assert_eq!(usage.prompt_tokens, Some(u64::MAX));
+        assert_eq!(usage.completion_tokens, Some(1));
+        assert_eq!(usage.total_tokens, Some(u64::MAX));
+    }
 }

@@ -2,7 +2,8 @@ export type ProtocolKind = "http" | "graphql" | "grpc" | "websocket" | "sse" | "
 
 export type WorkspaceAiPolicy = "disabled" | "local_only" | "cloud_allowed";
 
-export type EnvironmentLayerName = "base" | "dev" | "staging" | "prod";
+/** Environment layer/lookup name. Backend environment files are user-extensible, so any string is allowed. */
+export type EnvironmentLayerName = string;
 
 export type BodyMode = "json" | "xml" | "raw" | "form" | "multipart" | "binary";
 
@@ -16,6 +17,8 @@ export type AuthType =
   | "aws_sigv4"
   | "gcp_jwt";
 
+export type ApiKeyLocation = "header" | "query" | "cookie";
+
 export interface AuthConfig {
   type: AuthType;
   token?: string;
@@ -24,7 +27,7 @@ export interface AuthConfig {
   realm?: string;
   apiKeyName?: string;
   apiKeyValue?: string;
-  apiKeyIn?: "header" | "query";
+  apiKeyIn?: ApiKeyLocation;
   oauthAuthUrl?: string;
   oauthTokenUrl?: string;
   oauthClientId?: string;
@@ -96,6 +99,16 @@ export interface ExecutionSummary {
   previewText: string | null;
 }
 
+export interface MultipartPartInput {
+  name: string;
+  kind: "text" | "file";
+  value?: string;
+  fileName?: string;
+  contentType?: string;
+  dataBase64?: string;
+  filePath?: string;
+}
+
 export interface ExecuteHttpArgs {
   method: string;
   url: string;
@@ -105,8 +118,17 @@ export interface ExecuteHttpArgs {
   tls?: TlsConfig;
   proxy?: ProxyConfig;
   bodyMode?: BodyMode;
+  /** Legacy text-only multipart fallback; new clients send `multipartParts`. */
   multipartFields?: Array<[string, string]>;
+  formFields?: Array<[string, string]>;
+  multipartParts?: MultipartPartInput[];
+  /** Legacy binary-by-path fallback; new clients send base64 bytes + metadata. */
   binaryFilePath?: string;
+  binaryDataBase64?: string;
+  binaryFileName?: string;
+  binaryContentType?: string;
+  /** Active environment name used for backend `{{ env.* }}` / `{{ secret.* }}` resolution. */
+  environment?: string;
 }
 
 export interface WorkspaceConfigDto {
@@ -150,6 +172,44 @@ export interface VaultSecretEntry {
   name: string;
   maskedPreview: string;
   updatedAt: string;
+}
+
+export interface EnvironmentDto {
+  name: string;
+  fileName: string;
+  variables: Record<string, string>;
+}
+
+export interface WorkspaceEnvironmentsDto {
+  activeEnv: string;
+  environments: EnvironmentDto[];
+}
+
+export interface TeamVaultStatus {
+  exists: boolean;
+  unlocked: boolean;
+  path: string | null;
+  secretNames: string[];
+}
+
+export interface ExportTeamBundleArgs {
+  outputPath: string;
+  includeVault: boolean;
+}
+
+export interface ImportTeamBundleArgs {
+  inputPath: string;
+  includeVault: boolean;
+  overwriteVault: boolean;
+}
+
+export interface TeamBundleSummary {
+  path: string;
+  fileCount: number;
+  includedVault: boolean;
+  vaultImported: boolean;
+  vaultSkippedExisting: boolean;
+  bytes: number;
 }
 
 export interface GraphQlRequestArgs {

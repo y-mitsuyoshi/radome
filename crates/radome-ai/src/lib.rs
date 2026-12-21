@@ -604,56 +604,119 @@ fn find_json_array_end(input: &str, start: usize) -> Option<usize> {
 
 fn redact_heuristic_tokens(input: &str, count: &mut usize) -> String {
     let mut out = String::with_capacity(input.len());
-    let mut idx = 0usize;
     let bytes = input.as_bytes();
+    let mut idx = 0usize;
+
+    // Reusable per-run suffix metadata for JWT validation. Precomputing it
+    // once per delimiter-free run keeps the scan linear even for adversarial
+    // inputs such as long runs of `=` / `-` or repeated `eyJ` prefixes.
+    let mut jwt_valid: Vec<bool> = Vec::new();
+    let mut jwt_dots: Vec<u8> = Vec::new();
+    let mut jwt_double_dot: Vec<bool> = Vec::new();
 
     while idx < bytes.len() {
-        let slice = &input[idx..];
-        let at_token_boundary = input[..idx]
-            .chars()
-            .next_back()
-            .is_none_or(|prev| !(prev.is_ascii_alphanumeric() || prev == '_'));
+        if is_token_delimiter_byte(bytes[idx]) {
+            // Delimiters are ASCII, so byte and char indices coincide here.
+            out.push(char::from(bytes[idx]));
+            idx += 1;
+            continue;
+        }
 
-        if at_token_boundary {
-            let tok_len = slice
-                .bytes()
-                .take_while(|b| !is_token_delimiter_byte(*b))
-                .count();
-            let candidate = &slice[..tok_len];
+        // Find the maximal delimiter-free run once instead of rescanning the
+        // remaining suffix at every token boundary.
+        let run_start = idx;
+        let mut run_end = run_start;
+        while run_end < bytes.len() && !is_token_delimiter_byte(bytes[run_end]) {
+            run_end += 1;
+        }
+        let run = &input[run_start..run_end];
+        let run_len = run.len();
 
-            let matched_tag = if candidate.starts_with("eyJ") && looks_like_jwt(candidate) {
-                Some(("[REDACTED:JWT]", 24usize))
-            } else if is_aws_access_key_id(candidate) {
-                Some(("[REDACTED:TOKEN]", 20usize))
-            } else if candidate.starts_with("sk-")
-                || candidate.starts_with("ghp_")
-                || is_github_pat(candidate)
-                || is_slack_token(candidate)
-                || is_google_api_key(candidate)
-            {
-                Some(("[REDACTED:TOKEN]", 12usize))
-            } else if looks_like_high_entropy_secret(candidate) {
-                Some(("[REDACTED:HIGH_ENTROPY]", 28usize))
-            } else {
-                None
-            };
-
-            if let Some((tag, min_len)) = matched_tag
-                && tok_len >= min_len
-            {
-                out.push_str(tag);
-                *count += 1;
-                idx += tok_len;
-                continue;
+        // `looks_like_jwt` accepts base64url bytes, '.', and 3 or 5 non-empty
+        // dot-separated segments (length >= 24). Compute that suffix predicate
+        // for every position in one reverse pass.
+        let jwt_meta_ready = run.contains("eyJ");
+        if jwt_meta_ready {
+            jwt_valid.resize(run_len, false);
+            jwt_dots.resize(run_len, 0);
+            jwt_double_dot.resize(run_len, false);
+            let run_bytes = run.as_bytes();
+            let mut valid_tail = true;
+            let mut dots_tail: u8 = 0;
+            let mut double_dot_tail = false;
+            for rel in (0..run_len).rev() {
+                let b = run_bytes[rel];
+                if !(b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.')) {
+                    valid_tail = false;
+                } else if b == b'.' {
+                    dots_tail = dots_tail.saturating_add(1).min(5);
+                    if rel + 1 < run_len && run_bytes[rel + 1] == b'.' {
+                        double_dot_tail = true;
+                    }
+                }
+                jwt_valid[rel] = valid_tail;
+                jwt_dots[rel] = dots_tail;
+                jwt_double_dot[rel] = double_dot_tail;
             }
         }
+        let run_ends_with_dot = run.as_bytes().last() == Some(&b'.');
 
-        if let Some(ch) = slice.chars().next() {
-            out.push(ch);
-            idx += ch.len_utf8();
-        } else {
-            break;
+        let mut pos = run_start;
+        while pos < run_end {
+            let candidate = &input[pos..run_end];
+            let at_token_boundary = pos == run_start
+                || input[..pos]
+                    .chars()
+                    .next_back()
+                    .is_none_or(|prev| !(prev.is_ascii_alphanumeric() || prev == '_'));
+
+            if at_token_boundary {
+                let tok_len = run_end - pos;
+                let is_jwt = if jwt_meta_ready && candidate.starts_with("eyJ") && tok_len >= 24 {
+                    let rel = pos - run_start;
+                    let dots = jwt_dots[rel];
+                    jwt_valid[rel]
+                        && (dots == 2 || dots == 4)
+                        && !jwt_double_dot[rel]
+                        && !run_ends_with_dot
+                } else {
+                    false
+                };
+
+                let matched_tag = if is_jwt {
+                    Some(("[REDACTED:JWT]", 24usize))
+                } else if is_aws_access_key_id(candidate) {
+                    Some(("[REDACTED:TOKEN]", 20usize))
+                } else if candidate.starts_with("sk-")
+                    || candidate.starts_with("ghp_")
+                    || is_github_pat(candidate)
+                    || is_slack_token(candidate)
+                    || is_google_api_key(candidate)
+                {
+                    Some(("[REDACTED:TOKEN]", 12usize))
+                } else if looks_like_high_entropy_secret(candidate) {
+                    Some(("[REDACTED:HIGH_ENTROPY]", 28usize))
+                } else {
+                    None
+                };
+
+                if let Some((tag, min_len)) = matched_tag
+                    && tok_len >= min_len
+                {
+                    out.push_str(tag);
+                    *count += 1;
+                    break;
+                }
+            }
+
+            if let Some(ch) = candidate.chars().next() {
+                out.push(ch);
+                pos += ch.len_utf8();
+            } else {
+                break;
+            }
         }
+        idx = run_end;
     }
     out
 }
@@ -765,25 +828,6 @@ fn shannon_entropy(bytes: &[u8]) -> f64 {
         }
     }
     entropy
-}
-
-fn looks_like_jwt(token: &str) -> bool {
-    if token.len() < 24 {
-        return false;
-    }
-    let mut segment_count = 0usize;
-    let mut all_base64url = true;
-    for segment in token.split('.') {
-        segment_count += 1;
-        if segment.is_empty()
-            || !segment
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
-        {
-            all_base64url = false;
-        }
-    }
-    all_base64url && matches!(segment_count, 3 | 5)
 }
 
 pub(crate) fn is_loopback_endpoint(url: &Url) -> bool {
@@ -984,6 +1028,68 @@ mod tests {
         assert!(!out.contains(slack_p));
         assert!(!out.contains(high_ent));
         assert_eq!(count, 9);
+    }
+
+    #[test]
+    fn token_heuristics_scan_long_boundary_runs_in_linear_time() {
+        use std::time::Instant;
+
+        let long_boundary = "=".repeat(100_000);
+        let token = "sk-proj-AbCdEf1234567890";
+        let input = format!("{long_boundary}{token}");
+        let mut count = 0usize;
+        let start = Instant::now();
+        let out = redact_heuristic_tokens(&input, &mut count);
+        let elapsed = start.elapsed();
+        assert_eq!(count, 1);
+        assert!(out.starts_with(&long_boundary));
+        assert!(out.ends_with("[REDACTED:TOKEN]"));
+        assert!(!out.contains(token));
+        assert!(
+            elapsed.as_secs() < 2,
+            "long boundary run scan took too long: {elapsed:?}"
+        );
+
+        // Pure boundary characters must be preserved without over-redaction.
+        let bare = "=".repeat(100_000);
+        let mut bare_count = 0usize;
+        let start = Instant::now();
+        let bare_out = redact_heuristic_tokens(&bare, &mut bare_count);
+        let elapsed = start.elapsed();
+        assert_eq!(bare_out, bare);
+        assert_eq!(bare_count, 0);
+        assert!(
+            elapsed.as_secs() < 2,
+            "bare boundary run scan took too long: {elapsed:?}"
+        );
+
+        // JWT detection also stays linear on long boundary prefixes.
+        let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.signaturepart";
+        let jwt_input = format!("{}{jwt}", "-".repeat(100_000));
+        let mut jwt_count = 0usize;
+        let start = Instant::now();
+        let jwt_out = redact_heuristic_tokens(&jwt_input, &mut jwt_count);
+        let elapsed = start.elapsed();
+        assert_eq!(jwt_count, 1);
+        assert!(jwt_out.ends_with("[REDACTED:JWT]"));
+        assert!(!jwt_out.contains(jwt));
+        assert!(
+            elapsed.as_secs() < 2,
+            "long JWT boundary scan took too long: {elapsed:?}"
+        );
+
+        // Five-segment JWE-shaped tokens remain detected; malformed shapes do not.
+        let five_segment =
+            "eyJhbGciOiJSU0EtT0FFUCJ9.encryptedkey12345.iv1234567890.ciphertext1234.tag12345";
+        let mut five_segment_count = 0usize;
+        let five_segment_out = redact_heuristic_tokens(five_segment, &mut five_segment_count);
+        assert_eq!(five_segment_count, 1);
+        assert_eq!(five_segment_out, "[REDACTED:JWT]");
+        let malformed = "eyJhbGciOiJIUzI1NiJ9..signaturepart";
+        let mut malformed_count = 0usize;
+        let malformed_out = redact_heuristic_tokens(malformed, &mut malformed_count);
+        assert_eq!(malformed_count, 0);
+        assert_eq!(malformed_out, malformed);
     }
 
     #[test]

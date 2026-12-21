@@ -1,0 +1,28 @@
+schema_version: 1
+id: req_01JDEMO0000000000000000010
+name: Form URL-Encoded POST
+protocol: http
+sort_order: 8
+tags:
+  - sandbox
+  - body
+  - form
+http:
+  method: POST
+  url: "{{ env.BASE_URL }}/echo"
+  headers:
+    - name: Content-Type
+      value: application/x-www-form-urlencoded
+      enabled: true
+    - name: Accept
+      value: application/json
+      enabled: true
+  body: "name=radome&framework=tauri&note=form+urlencoded"
+assertions:
+  - target: status_eq
+    expected: 200
+  - target: json_path_eq
+    path: $.ok
+    expected: true
+  - target: body_contains
+    needle: name=radome

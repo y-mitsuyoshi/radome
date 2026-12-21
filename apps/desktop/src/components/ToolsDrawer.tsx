@@ -57,7 +57,7 @@ export function ToolsDrawer() {
         headers: headers
           .filter((h) => h.enabled && h.name.trim())
           .map((h) => [h.name.trim(), h.value]),
-        body: method === "GET" || method === "HEAD" ? null : body,
+        body: ["GET", "HEAD"].includes(method.trim().toUpperCase()) ? null : body,
       }),
     [snippetLang, method, url, headers, body],
   );
@@ -205,6 +205,14 @@ export function ToolsDrawer() {
                     </span>
                   )}
                 </div>
+                <p
+                  data-testid="third-party-trademark-disclaimer"
+                  className="text-[11px] leading-relaxed text-zinc-400"
+                >
+                  Import formats are supported for factual interoperability only. Third-party names
+                  are trademarks of their respective owners. Radome is not affiliated with or
+                  endorsed by them.
+                </p>
               </div>
             </div>
           )}

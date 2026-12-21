@@ -89,6 +89,27 @@ beforeEach(() => {
       ai_policy: "local_only",
       path: "./test",
     },
+    activeEnv: "dev",
+    environments: [],
+    envVariables: [
+      { id: "ev-1", key: "BASE_URL", value: "https://api.example.invalid", layer: "base", enabled: true },
+      { id: "ev-2", key: "BASE_URL", value: "http://mock.invalid", layer: "dev", enabled: true },
+      { id: "ev-3", key: "BASE_URL", value: "https://staging.example.invalid", layer: "staging", enabled: true },
+      { id: "ev-4", key: "BASE_URL", value: "https://prod.example.invalid", layer: "prod", enabled: true },
+      { id: "ev-5", key: "API_VERSION", value: "v1", layer: "base", enabled: true },
+    ],
+    envDirty: false,
+    envBusy: false,
+    envError: null,
+    vaultSecrets: [],
+    revealedSecrets: {},
+    vaultError: null,
+    teamVault: { exists: false, unlocked: false, path: null, secretNames: [] },
+    teamVaultSecrets: [],
+    teamVaultError: null,
+    bundleBusy: false,
+    bundleMessage: null,
+    bundleError: null,
     commandPaletteOpen: false,
     envDrawerOpen: false,
     toolsDrawerOpen: false,
@@ -363,6 +384,38 @@ describe("Radome Desktop UI M1-M6", () => {
     expect(iframe?.getAttribute("srcdoc")).toContain("Buffered payload");
   });
 
+  it("shows an empty-body message instead of the spilled message for 0-byte inline responses", async () => {
+    useRadomeStore.setState({
+      response: {
+        executionId: "exec_empty",
+        status: 204,
+        finalUrl: "https://dev.local/v1/empty",
+        headers: [["content-type", "text/html"]],
+        totalBytes: 0,
+        totalLines: 0,
+        sha256Hex: "d".repeat(64),
+        timing: { ttfb_ms: 5, download_ms: 1, total_ms: 6, redirects_followed: 0 },
+        isSpilled: false,
+        previewText: "",
+      },
+    });
+
+    const container = mountApp();
+    await flushAsync();
+
+    expect(container.querySelector('[data-testid="payload-transfer-badge"]')?.textContent).toBe(
+      "Inline",
+    );
+    act(() => {
+      findButton(container, "html", true).click();
+    });
+    const srcdoc = container
+      .querySelector('iframe[title="Secure HTML Preview"]')
+      ?.getAttribute("srcdoc");
+    expect(srcdoc).toContain("Response body is empty.");
+    expect(srcdoc).not.toContain("spilled");
+  });
+
   it("opens Command Palette on Ctrl/Cmd+K and masks Vault secrets until explicitly revealed", async () => {
     const container = mountApp();
     await flushAsync();
@@ -471,5 +524,98 @@ describe("Radome Desktop UI M1-M6", () => {
     } finally {
       spy.mockRestore();
     }
+  });
+
+  it("derives Active Environment options from backend environments and persists selection asynchronously", async () => {
+    const spy = vi.spyOn(tauri, "setActiveEnvironment").mockImplementation(async (name) => {
+      const current = await tauri.loadWorkspaceEnvironments();
+      return { activeEnv: name, environments: current.environments };
+    });
+    try {
+      const container = mountApp();
+      await flushAsync();
+
+      const select = container.querySelector(
+        '[aria-label="Active Environment"]',
+      ) as HTMLSelectElement | null;
+      expect(select).not.toBeNull();
+      expect(Array.from(select?.options ?? []).map((o) => o.value)).toEqual([
+        "base",
+        "dev",
+        "staging",
+        "prod",
+      ]);
+      expect(select?.value).toBe("dev");
+      expect(container.querySelector('[data-testid="header-active-env"]')?.textContent).toBe(
+        "dev",
+      );
+
+      act(() => {
+        setSelectValue(select as HTMLSelectElement, "staging");
+      });
+      await flushAsync();
+
+      expect(spy).toHaveBeenCalledWith("staging");
+      expect(useWorkspaceStore.getState().activeEnv).toBe("staging");
+      expect(select?.value).toBe("staging");
+      expect(container.querySelector('[data-testid="header-active-env"]')?.textContent).toBe(
+        "staging",
+      );
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it("falls back to base/dev/staging/prod options when environments fail to load", async () => {
+    const spy = vi
+      .spyOn(tauri, "loadWorkspaceEnvironments")
+      .mockRejectedValueOnce(new Error("unknown command"));
+    try {
+      const container = mountApp();
+      await flushAsync();
+
+      const select = container.querySelector(
+        '[aria-label="Active Environment"]',
+      ) as HTMLSelectElement | null;
+      expect(Array.from(select?.options ?? []).map((o) => o.value)).toEqual([
+        "base",
+        "dev",
+        "staging",
+        "prod",
+      ]);
+      expect(select?.value).toBe("dev");
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it("shows the third-party trademark disclaimer in the Tools and AI drawers", async () => {
+    const container = mountApp();
+    await flushAsync();
+
+    act(() => {
+      findButton(container, "Tools", true).click();
+    });
+    const toolsDisclaimer = container.querySelector(
+      '[aria-label="Developer Tools Drawer"] [data-testid="third-party-trademark-disclaimer"]',
+    );
+    expect(toolsDisclaimer?.textContent).toContain(
+      "Third-party names are trademarks of their respective owners. Radome is not affiliated with or endorsed by them.",
+    );
+
+    act(() => {
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    });
+    expect(container.querySelector('[aria-label="Developer Tools Drawer"]')).toBeNull();
+
+    act(() => {
+      findButton(container, "AI").click();
+    });
+    const aiDisclaimer = container.querySelector(
+      '[aria-label="BYOK AI Assistant"] [data-testid="third-party-trademark-disclaimer"]',
+    );
+    expect(aiDisclaimer?.textContent).toContain(
+      "Third-party names are trademarks of their respective owners. Radome is not affiliated with or endorsed by them.",
+    );
   });
 });

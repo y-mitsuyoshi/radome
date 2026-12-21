@@ -214,6 +214,15 @@ export function AiAssistantDrawer() {
             </label>
           </div>
 
+          <p
+            data-testid="third-party-trademark-disclaimer"
+            className="text-[11px] leading-relaxed text-zinc-400"
+          >
+            Provider names identify compatible third-party services only. Third-party names are
+            trademarks of their respective owners. Radome is not affiliated with or endorsed by
+            them.
+          </p>
+
           <div className="flex flex-wrap items-center justify-between gap-2 rounded border border-zinc-800 bg-zinc-900/40 px-3 py-2">
             <label className="flex items-center gap-2 text-zinc-200">
               <input

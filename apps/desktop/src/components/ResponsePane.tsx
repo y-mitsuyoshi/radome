@@ -1,5 +1,6 @@
 import { useMemo, useState } from "react";
 import { VirtualizedResponseViewer } from "./VirtualizedResponseViewer";
+import { SAFE_IMAGE_PREVIEW_MIME_TYPES, formatByteSize } from "../lib/mediaTypes";
 import {
   buildPayloadProtocolUrl,
   computeStructuralDiff,
@@ -9,6 +10,7 @@ import {
   getPayloadTransferBadgeLabel,
   getPayloadTransferMode,
   getResponseContentType,
+  getResponseMimeType,
 } from "../lib/responseUtils";
 import { fetchPayloadLines } from "../lib/tauri";
 import { useRadomeStore } from "../store/useRadomeStore";
@@ -29,6 +31,12 @@ export function ResponsePane() {
     executionId: string;
     text: string;
   } | null>(null);
+  const [imageDims, setImageDims] = useState<{
+    executionId: string;
+    width: number;
+    height: number;
+  } | null>(null);
+  const [imageErrorId, setImageErrorId] = useState<string | null>(null);
 
   const activeBodyText = useMemo(() => {
     if (!response) return "";
@@ -83,8 +91,23 @@ export function ResponsePane() {
 
   const transferMode = response ? getPayloadTransferMode(response) : "inline";
   const contentType = response ? getResponseContentType(response.headers) : "";
-  const isImageResponse = contentType.startsWith("image/");
+  const mimeType = response ? getResponseMimeType(response.headers) : "";
+  const isImageResponse = mimeType.startsWith("image/");
+  const isSvgResponse = mimeType === "image/svg+xml";
+  const canPreviewImage = SAFE_IMAGE_PREVIEW_MIME_TYPES.has(mimeType);
   const payloadProtoUrl = response ? buildPayloadProtocolUrl(response.executionId) : null;
+  const imageDimensions =
+    response && imageDims?.executionId === response.executionId ? imageDims : null;
+  const imageLoadFailed =
+    response !== null && imageErrorId !== null && imageErrorId === response.executionId;
+
+  const handleImageLoad = (executionId: string, img: HTMLImageElement) => {
+    setImageDims({
+      executionId,
+      width: img.naturalWidth,
+      height: img.naturalHeight,
+    });
+  };
 
   const htmlSrcDoc = useMemo(() => {
     if (!response) return "";
@@ -92,7 +115,10 @@ export function ResponsePane() {
     if (transferMode === "range") {
       return "<p>Buffered payload (&gt;64 KiB, &le;256 KiB) fetched via Range IPC. Click \"Load First 200 Lines\" to preview.</p>";
     }
-    return "<p>Preview unavailable for spilled payloads (&gt;256 KiB). Click \"Load First 200 Lines\" for a safe partial preview.</p>";
+    if (transferMode === "spilled") {
+      return "<p>Preview unavailable for spilled payloads (&gt;256 KiB). Click \"Load First 200 Lines\" for a safe partial preview.</p>";
+    }
+    return "<p>Response body is empty.</p>";
   }, [response, activeBodyText, transferMode]);
 
   return (
@@ -238,25 +264,118 @@ export function ResponsePane() {
                   className="h-full w-full rounded border border-zinc-800 bg-white"
                 />
               ) : (
-                <div className="flex h-full flex-col items-center justify-center gap-2 rounded border border-zinc-800 bg-zinc-950 p-4 text-xs text-zinc-400">
-                  {isImageResponse && payloadProtoUrl ? (
-                    <img
-                      src={payloadProtoUrl}
-                      alt="Response image preview"
-                      className="max-h-full max-w-full rounded border border-zinc-800 object-contain"
-                    />
-                  ) : (
-                    <>
-                      <div>
+                <div className="flex h-full flex-col items-center justify-center gap-3 rounded border border-zinc-800 bg-zinc-950 p-4 text-xs text-zinc-400">
+                  {isImageResponse && isSvgResponse ? (
+                    <div
+                      data-testid="response-image-svg-notice"
+                      role="note"
+                      className="max-w-lg space-y-2 text-center"
+                    >
+                      <div className="font-semibold text-amber-300">SVG preview disabled</div>
+                      <p>
+                        SVG is not rendered inline for security reasons (XSS protection); inspect
+                        via Hex/Body.
+                      </p>
+                      <div className="font-mono text-[11px] text-zinc-500">
                         Content-Type:{" "}
-                        <span className="font-mono text-zinc-200">
+                        <span className="text-zinc-300">{contentType || mimeType || "unknown"}</span>{" "}
+                        · {formatByteSize(response.totalBytes)}
+                      </div>
+                    </div>
+                  ) : isImageResponse && canPreviewImage && payloadProtoUrl ? (
+                    imageLoadFailed ? (
+                      <div
+                        data-testid="response-image-error"
+                        role="alert"
+                        className="max-w-lg space-y-2 text-center"
+                      >
+                        <div className="font-semibold text-rose-300">
+                          Image preview failed to load
+                        </div>
+                        <p>
+                          The WebView could not render this{" "}
+                          <span className="font-mono text-zinc-300">{mimeType}</span> image. The
+                          format may be unsupported or the payload may be corrupted; inspect the
+                          payload via Hex or Body.
+                        </p>
+                        <div className="font-mono text-[11px] text-zinc-500">
+                          Content-Type:{" "}
+                          <span className="text-zinc-300">{contentType || mimeType}</span> ·{" "}
+                          {formatByteSize(response.totalBytes)}
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-2.5">
+                        <img
+                          key={response.executionId}
+                          data-testid="response-image-preview"
+                          src={payloadProtoUrl}
+                          alt="Response image preview"
+                          onLoad={(e) =>
+                            handleImageLoad(response.executionId, e.currentTarget)
+                          }
+                          onError={() => setImageErrorId(response.executionId)}
+                          className="max-h-full max-w-full rounded border border-zinc-800 object-contain"
+                        />
+                        <div
+                          data-testid="response-image-meta"
+                          className="flex flex-wrap items-center justify-center gap-x-3 gap-y-1 font-mono text-[11px] text-zinc-400"
+                        >
+                          <span>
+                            Content-Type:{" "}
+                            <span className="text-zinc-200">{contentType || mimeType}</span>
+                          </span>
+                          <span>
+                            Size:{" "}
+                            <span className="text-zinc-200">
+                              {formatByteSize(response.totalBytes)}
+                            </span>
+                          </span>
+                          <span data-testid="response-image-dimensions">
+                            {imageDimensions
+                              ? `Dimensions: ${imageDimensions.width}×${imageDimensions.height}`
+                              : "Dimensions: pending…"}
+                          </span>
+                        </div>
+                      </div>
+                    )
+                  ) : isImageResponse ? (
+                    <div
+                      data-testid="response-image-unsupported"
+                      className="max-w-lg space-y-2 text-center"
+                    >
+                      <div className="font-semibold text-amber-300">
+                        Image preview unavailable
+                      </div>
+                      <p>
+                        Inline preview is not supported for{" "}
+                        <span className="font-mono text-zinc-300">
+                          {mimeType || "this image type"}
+                        </span>
+                        . Use Hex or Body to inspect the payload.
+                      </p>
+                      <div className="font-mono text-[11px] text-zinc-500">
+                        Content-Type:{" "}
+                        <span className="text-zinc-300">{contentType || "unknown"}</span> ·{" "}
+                        {formatByteSize(response.totalBytes)}
+                      </div>
+                    </div>
+                  ) : (
+                    <div
+                      data-testid="response-image-unsupported"
+                      className="max-w-lg space-y-2 text-center"
+                    >
+                      <div className="font-semibold text-zinc-300">
+                        No image preview available
+                      </div>
+                      <p>
+                        This response is not an image (Content-Type:{" "}
+                        <span className="font-mono text-zinc-300">
                           {contentType || "unknown"}
                         </span>
-                      </div>
-                      <div className="text-[11px] text-zinc-500">
-                        Image viewer streams `image/*` binaries via `radome-payload://` without JSON serialization.
-                      </div>
-                    </>
+                        ). Switch to Body or Hex to inspect the payload.
+                      </p>
+                    </div>
                   )}
                 </div>
               )}

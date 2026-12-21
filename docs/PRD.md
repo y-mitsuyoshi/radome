@@ -4,17 +4,19 @@
 | --- | --- |
 | ドキュメント名 | Radome Product Requirements Document (PRD) |
 | 対象リポジトリ | `radome`（App Identifier: `dev.radome.app`） |
-| バージョン | 1.0（Milestone 1 完了時点の仕様確定版） |
-| 最終更新 | 2026-12-20 |
-| 関連ドキュメント | `docs/REQUIREMENTS.md`（要件 ID・受け入れ基準・M1 トレーサビリティ）、`docs/ARCHITECTURE.md`（技術設計）、`.agent/rules/guardrails.md`（不変条件）、`docs/ANTIGRAVITY_PROMPT.md`（実装エージェント向け初期プロンプト）、`README.md` |
+| バージョン | 1.1（Milestone 1〜6 + feature expansion スナップショット反映） |
+| 最終更新 | 2026-12-21 |
+| 関連ドキュメント | `docs/REQUIREMENTS.md`（要件 ID・受け入れ基準・M1 トレーサビリティ）、`docs/ARCHITECTURE.md`（技術設計）、`docs/TEAM_SHARING.md`（チーム共有・Vault・バンドル）、`docs/PARITY_AUDIT.md`（機能監査）、`docs/LEGAL_COMPLIANCE.md`・`docs/COMMERCIAL_READINESS.md`・`docs/DEPENDENCY_POLICY.md`（法務・商用・依存）、`SECURITY.md`・`PRIVACY.md`、`.agent/rules/guardrails.md`（不変条件）、`docs/ANTIGRAVITY_PROMPT.md`（実装エージェント向け初期プロンプト）、`README.md` |
 
-> **本書の位置づけ**: 本書は Radome の**全製品ビジョンと機能要件**を定義する。実装は Milestone 1〜6 の段階的ロードマップで進み、現在のリポジトリは **Milestone 1（基盤・暗号金庫・ストリーミング HTTP コア）** の縦切りスライスを完了しようとしている段階である。実際に実装済みの範囲は「6. 実装ステータス」に明記し、未実装の要件を実装済みとみなさない。要件 ID・優先度・受け入れ基準（AC）は `docs/REQUIREMENTS.md` を正とする。
+> **本書の位置づけ**: 本書は Radome の**全製品ビジョンと機能要件**を定義する。実装は Milestone 1〜6 の段階的ロードマップで進み、現在のリポジトリは **Milestone 1〜6 の実装に加え、2026-12-21 の feature expansion（ボディ型・画像・環境／テンプレート解決・チーム Vault／バンドル共有・商用／法務整備）を反映したスナップショット**にある。実際に実装済みの範囲は「5. 実装ステータス」に明記し、未実装・report-only の要件を実装済みとみなさない。要件 ID・優先度・受け入れ基準（AC）は `docs/REQUIREMENTS.md` を正とする。
+>
+> **第三者商標・非提携の免責**: Radome は独立したプロジェクトであり、Kong Inc.（Insomnia）、Postman, Inc.、Bruno、OpenAI、Anthropic、Google、Ollama その他いかなる第三者の関係会社・提携先・後援者でもない。第三者の名称・商標・ロゴは各権利者に帰属し、本書での名指しは事実的な識別および互換性・相互運用性の説明のみを目的とする。本書は法的助言ではなく、正式な商標調査・法務確認は外部ステップである（`docs/LEGAL_COMPLIANCE.md` 参照）。
 
 ---
 
 ## 1. プロダクトビジョンと設計原則
 
-**Radome**（リポジトリ名: `radome` / App ID: `dev.radome.app`）は、Insomnia が持つプロフェッショナル向けの全主要ワークフロー（マルチプロトコル検証、環境変数・リクエストチェーン、認証自動化、OpenAPI 設計・モック、スクリプトテスト、CLI 実行）を網羅しつつ、Electron 製クライアントの構造的課題（メモリ肥大化、巨大レスポンスでの UI フリーズ、クラウド強制、プラグインの過剰権限）を解消したクロスプラットフォーム（Windows / macOS / Linux）デスクトップ API クライアントである。さらに、開発者のプライバシーと機密情報を保護するローカル・クラウド両対応の **BYOK（Bring Your Own Key）AI 支援機能** を標準統合する。
+**Radome**（リポジトリ名: `radome` / App ID: `dev.radome.app`）は、マルチプロトコル検証、環境変数・リクエストチェーン、認証自動化、OpenAPI 設計・モック、スクリプトテスト、CLI 実行など、プロフェッショナル向け API クライアントの主要ワークフローを備えることを目指す、Rust + Tauri v2 ベースのクロスプラットフォーム（Windows / macOS / Linux）デスクトップ API クライアントである（特定製品の代替・提携・後援を示すものではない）。ネイティブ WebView と Rust コアのストリーミング設計により、巨大レスポンスでの UI フリーズ抑制、ローカルファースト、最小権限を志向する。さらに、開発者のプライバシーと機密情報を保護するローカル・クラウド両対応の **BYOK（Bring Your Own Key）AI 支援機能** を標準統合する。
 
 1. **完全ローカルファースト・ゼロテレメトリ**: アカウント登録不要でオフライン完結。開発元サーバーへの利用統計送信・勝手な外部通信を行わない。
 2. **ネイティブ級の省資源・高スループット**: 巨大ペイロードや数千件のコレクションでも UI スレッドをブロックしないストリーミング設計を採る。
@@ -109,7 +111,7 @@
 - 主要操作はキーボードのみで到達可能（コマンドパレット `Cmd/Ctrl+K`、フォーム送信 `Enter` 等）。
 - フォームコントロールには適切なラベル（`aria-label`、`<label>`）を付与し、フォーカスリングを維持する。
 - 色だけに依存せずステータスを表示する（例: テキスト付きの `Spilled (Range IPC)` バッジ）。
-- 高コントラストなダークテーマを基調とし、OS のスケーリング（High-DPI）に追従する。
+- ダーク／ライトの 2 テーマを提供する。初期テーマは OS の `prefers-color-scheme` に追従し、ヘッダーのトグルボタン（`data-testid="theme-toggle"`）でセッション中に切替できる（テーマ選択は永続化しない）。ライトテーマは AA コントラストを満たし、ネイティブコントロールも `color-scheme` で追従する。OS のスケーリング（High-DPI）に追従する。
 
 ### 3.5 クロスプラットフォーム要件
 
@@ -119,9 +121,9 @@
 
 ---
 
-## 4. 機能要件一覧（Insomnia 互換＋拡張）
+## 4. 機能要件一覧（業界標準ワークフロー対応・互換性と拡張）
 
-各要件の ID・優先度・マイルストーン・受け入れ基準は `docs/REQUIREMENTS.md` に定義する。本章は製品要件としての仕様を記述する。
+各要件の ID・優先度・マイルストーン・受け入れ基準は `docs/REQUIREMENTS.md` に定義する。本章は製品要件としての仕様を記述する。他製品名（Insomnia、Postman、Bruno 等）への言及は、インポート形式やワークフローの事実的な互換性・相互運用性の説明に限定し、提携・後援・代替であることを示すものではない（非提携免責は本書冒頭および `README.md` Trademarks & Non-Affiliation、`docs/LEGAL_COMPLIANCE.md` を参照）。機能ごとの実装済み／一部／計画／report-only の監査は `docs/PARITY_AUDIT.md` を正とする。
 
 ### A. マルチプロトコル通信エンジン（FR-PROTO）
 
@@ -196,9 +198,9 @@
 
 ---
 
-## 5. 実装ステータス（Milestone 1 完了ターゲット時点）
+## 5. 実装ステータス（Milestone 1〜6 + feature expansion スナップショット）
 
-本章は**あるべき論ではなく、実際のリポジトリの状態**を示す。M1 の追加変更（ハードニング、テスト追加、dev 専用 mock IPC、Tauri アイコン、CI 拡張）は実装済みであり、2026-12-20〜21 時点のローカル検証スナップショット（点時刻）を §5.2 に示す。最終回帰・独立 Victory/Success 監査は後続フェーズであり、最終合否は検証担当・監査担当の記録を正とする。
+本章は**あるべき論ではなく、実際のリポジトリの状態**を示す。§5.1〜§5.3 は Milestone 1 時点の記録（履歴）であり、その後の Milestone 2〜6 実装と 2026-12-21 の feature expansion による更新は §5.4 に要約する。M1 の追加変更（ハードニング、テスト追加、dev 専用 mock IPC、Tauri アイコン、CI 拡張）は実装済みであり、2026-12-20〜21 時点のローカル検証スナップショット（点時刻）を §5.2 に示す。最終回帰・独立 Victory/Success 監査は後続フェーズであり、最終合否は検証担当・監査担当の記録を正とする。
 
 ### 5.1 Milestone 1 で実装済み／実装対象の範囲
 
@@ -243,7 +245,26 @@
 - **M5**: OpenAPI 3.0/3.1 エディタ・高度 Lint・ドキュメントプレビュー・コレクション同期、axum モックサーバーの動的応答・強制エラー・インスペクタ UI、アプリ内 Git UI（ブランチ表示・変更一覧・簡易 Diff）。
 - **M6**: BYOK AI プロバイダ実装（OpenAI / Anthropic / Gemini / OpenRouter / Azure OpenAI / OpenAI 互換 / Ollama / LM Studio / vLLM）とストリーミング、SecretScrubber 完全パイプライン、Dry-Run プレビュー UI、5 ワークフロー UI 統合、3-OS パッケージング・署名・アップデータ・CI/CD 完成。
 
-> 注: `radome-script` / `radome-mock` / `radome-compat` には M1 時点で上記の補助 API と単体テストが存在するが、本マイルストーンの確認済みスコープではこれらクレートの本格拡張は行わない（高々既存 API の互換維持）。
+> 注: `radome-script` / `radome-mock` / `radome-compat` には M1 時点で上記の補助 API と単体テストが存在するが、M1 の確認済みスコープではこれらクレートの本格拡張は行わない（高々既存 API の互換維持）。M2〜M6 で段階的に拡張済み（§5.4）。
+
+### 5.4 Milestone 2〜6 および feature expansion のスナップショット（2026-12-21）
+
+§5.1〜§5.3 の M1 時点記述には、その後の実装で更新された項目がある（例: クレート数は **12**、IPC コマンドは **40**、フロントエンドテスト数・モジュール構成は増加、`radome-auth`/`radome-script`/`radome-mock`/`radome-compat` は M2〜M6 で拡張済み）。以下はコード上の実装状況の要約であり、テスト・ビルドの合否は検証担当・監査担当の記録を正とする（未実行の検証結果をここで主張しない）。
+
+| 領域 | 2026-12-21 スナップショット |
+| --- | --- |
+| ワークスペース / クレート | Cargo workspace は **12 クレート**（`radome-core`, `radome-crypto`, `radome-protocols`, `radome-auth`, `radome-script`, `radome-mock`, `radome-compat`, `radome-ai`, `radome-app-core`, `radome-server`, `radome-sandbox`, `radome-cli`）＋ workspace 外の Tauri クレート `radome-desktop`。`radome-app-core` が Tauri 非依存の共有 IPC コアを持つ |
+| IPC / コマンド | Tauri および `radome-server` ブリッジは **40 コマンド**（既存 28 + 環境管理 3・チーム Vault 7・チームバンドル 2）。server ブリッジの IPC ボディ上限は 32 MiB |
+| リクエストボディ | 型付き `formFields`（`application/x-www-form-urlencoded`）、`multipartParts`（テキスト＋ファイル／画像、base64 またはパス、ファイル名サニタイズ・MIME 推定）、バイナリ（bytes またはパス、MIME 推定）、JSON/XML/raw の Content-Type 自動付与（ユーザー指定優先）、Content-Length 再計算。サイズ上限 16 MiB（UI 事前検証＋Rust 検証） |
+| 画像 | アップロード MIME 表 12 拡張子（Rust/TS 共通）。`safe_raw_content_type` に `image/tiff`・`image/apng` を追加し、`image/svg+xml` は XSS 防止のため `application/octet-stream` を維持。レスポンス画像プレビューは安全 allowlist・寸法／サイズ表示・エラー時フォールバック・SVG 非表示メッセージ・server ブリッジ用 URL 対応 |
+| 認証 | Basic / Bearer / API Key（header・query・cookie）/ AWS SigV4 をテンプレート解決後に送信へ適用。Digest・GCP JWT・OAuth2 対話フローは未配線として明示エラー＋UI 注記（`docs/PARITY_AUDIT.md`） |
+| 環境・変数・テンプレート | デスクトップ送信で `{{ env.* }}` / `{{ secret.* }}` を single-pass 解決（URL・ヘッダ・認証・ボディ・form・multipart text）。`environments/base.yaml` ＋ `<env>.yaml` の読込・保存、`.radome/settings.yaml` の `active_env` 永続化、Env 管理 UI。詳細は `docs/TEAM_SHARING.md` |
+| チーム共有 | `.radome/secrets.vault.enc`（Argon2id 64 MiB/3/4、XChaCha20-Poly1305、DEK/KEK、暗号文のみ）の 7 コマンド＋Team Vault UI。`radome-team-bundle` v1 の export/import（CLI `export-bundle`/`import-bundle`、デスクトップ `export_team_bundle`/`import_team_bundle`、allowlist・パス検証・上限・all-or-nothing・vault 上書き規則）。同期サーバーなし |
+| マルチプロトコル / ツール | GraphQL・gRPC・WebSocket・SSE・MCP の専用コンソールとバックエンド、cURL/Insomnia/Postman/Bruno/HAR/OpenAPI インポータ、マスク付きコードスニペット、OpenAPI リンター、axum モックサーバー、QuickJS スクリプト／アサーション、BYOK AI（ポリシー・SecretScrubber・Dry-Run・プロバイダ送信） |
+| CLI | `init` / `send` / `run` / `import` / `snippet` / `lint` / `mock` に `export-bundle` / `import-bundle` を追加。Vault のパスフレーズ操作は CLI 対象外 |
+| UI/UX | 6 ボディモード、ファイルピッカー／ドラッグ＆ドロップ、認証 UI の未配線注記、環境保存／アクティブ切替、Team Vault／Team Share タブ、画像プレビュー改善、ダーク／ライトテーマ（OS 追従・ヘッダートグル・セッション限定）、第三者商標の短縮免責表示（ロゴなし） |
+| 商用・法務 | `Apache-2.0 OR MIT` の `LICENSE-MIT` / `LICENSE-APACHE`、`NOTICE`、`THIRD_PARTY_LICENSES.md`、`SECURITY.md`、`PRIVACY.md`、`docs/LEGAL_COMPLIANCE.md`、`docs/COMMERCIAL_READINESS.md`、`docs/DEPENDENCY_POLICY.md`、`scripts/commercial_audit.py`（`--check` で license・metadata・法務整合・demo secret 隔離を検証）。コード署名・公証・法務レビュー・商標クリアランス・リリース CI は外部ステップ |
+| 機能監査 | 実装済み／一部／計画／report-only の詳細と既知の制限（Postman/Insomnia エクスポート未実装、Collection Runner UI 未実装、OAuth2 ブラウザフロー、Digest/GCP、CookieJar 送信配線、デスクトップ script 自動実行、SVG インライン非表示、TIFF WebView 制限等）は `docs/PARITY_AUDIT.md` |
 
 ---
 

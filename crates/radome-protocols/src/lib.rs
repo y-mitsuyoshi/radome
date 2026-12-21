@@ -72,6 +72,13 @@ pub const DEFAULT_MAX_REDIRECTS: usize = 10;
 /// URI-protocol, and CLI callers cannot materialize an unbounded payload slice.
 pub const MAX_LINES_PER_READ: usize = 2_000;
 
+/// Maximum number of bytes returned by a single `read_line_range` call.
+///
+/// `HttpExecutionResult::read_line_range` clamps the returned slice length to
+/// this limit for both inline and spilled payloads so a single giant line (or
+/// corrupt offset table) cannot force an unbounded allocation.
+pub const MAX_RANGE_BYTES: usize = 4 * 1024 * 1024;
+
 /// Connect timeout for protocol clients (no global timeout: large bodies stream).
 pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -230,12 +237,35 @@ impl std::fmt::Debug for ProxyConfig {
 
 fn redact_url_password(raw_url: &str) -> String {
     match Url::parse(raw_url) {
-        Ok(mut parsed) if parsed.password().is_some() => {
-            let _ = parsed.set_password(Some("***"));
+        Ok(mut parsed) => {
+            if parsed.password().is_some() {
+                let _ = parsed.set_password(Some("***"));
+            }
             parsed.to_string()
         }
-        _ => raw_url.to_owned(),
+        Err(_) => redact_userinfo_raw(raw_url),
     }
+}
+
+/// Best-effort credential redaction for malformed URLs that `Url::parse` rejects.
+///
+/// Masks the userinfo (between `://` and the last `@` of the authority) so a
+/// malformed proxy URL containing a password never leaks it through `Debug`.
+fn redact_userinfo_raw(raw_url: &str) -> String {
+    let Some((scheme, rest)) = raw_url.split_once("://") else {
+        return raw_url.to_owned();
+    };
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    let Some(at) = authority.rfind('@') else {
+        return raw_url.to_owned();
+    };
+    let userinfo = &authority[..at];
+    let masked_userinfo = match userinfo.split_once(':') {
+        Some((user, _)) => format!("{user}:***"),
+        None => "***".to_owned(),
+    };
+    format!("{scheme}://{masked_userinfo}@{}", &rest[at + 1..])
 }
 
 impl ProxyConfig {
@@ -459,7 +489,8 @@ impl HttpExecutionResult {
     /// Reads a slice of lines `[start_line, start_line + count)` without loading
     /// the entire spilled file into memory.
     ///
-    /// `count` is clamped to [`MAX_LINES_PER_READ`]. Requests with `count == 0`
+    /// `count` is clamped to [`MAX_LINES_PER_READ`] and the returned slice length
+    /// is clamped to [`MAX_RANGE_BYTES`]. Requests with `count == 0`
     /// or `start_line >= total_lines` return an empty buffer; corrupt offset
     /// tables yield [`ProtocolError::InvalidPayloadState`] instead of panicking.
     pub fn read_line_range(
@@ -501,7 +532,8 @@ impl HttpExecutionResult {
                         "inline line byte range out of bounds".to_owned(),
                     )
                 })?;
-                Ok(slice.to_vec())
+                let len = slice.len().min(MAX_RANGE_BYTES);
+                Ok(slice[..len].to_vec())
             }
             PayloadStorage::SpilledFile { path, line_offsets } => {
                 let start_pos = *line_offsets.get(start_line).ok_or_else(|| {
@@ -523,9 +555,11 @@ impl HttpExecutionResult {
                         "line offsets are not monotonic".to_owned(),
                     ));
                 }
-                let len = usize::try_from(end_pos - start_pos).map_err(|_| {
-                    ProtocolError::InvalidPayloadState("line range length overflow".to_owned())
-                })?;
+                let len = usize::try_from(end_pos - start_pos)
+                    .map_err(|_| {
+                        ProtocolError::InvalidPayloadState("line range length overflow".to_owned())
+                    })?
+                    .min(MAX_RANGE_BYTES);
                 let mut file = File::open(path)?;
                 file.seek(SeekFrom::Start(start_pos))?;
                 let mut buf = vec![0u8; len];
@@ -689,6 +723,7 @@ impl HttpEngine {
         let mut hasher = Sha256::new();
         let mut inline_buf = Vec::new();
         let mut spill_file: Option<(PathBuf, File)> = None;
+        let mut spill_cleanup = SpillCleanupGuard::new();
         let mut line_offsets: Vec<u64> = vec![0];
         let mut total_bytes = 0u64;
 
@@ -709,6 +744,7 @@ impl HttpEngine {
                 file.write_all(&chunk)?;
             } else if inline_buf.len().saturating_add(chunk.len()) > self.spill_threshold_bytes {
                 let (path, mut file) = create_private_spill_file(&self.spill_dir)?;
+                spill_cleanup.arm(path.clone());
                 if !inline_buf.is_empty() {
                     file.write_all(&inline_buf)?;
                     inline_buf.clear();
@@ -733,6 +769,7 @@ impl HttpEngine {
 
         let payload = if let Some((path, mut file)) = spill_file {
             file.flush()?;
+            spill_cleanup.disarm();
             PayloadStorage::SpilledFile { path, line_offsets }
         } else {
             PayloadStorage::Inline { bytes: inline_buf }
@@ -773,12 +810,12 @@ impl HttpEngine {
 
         let response = loop {
             let hop_client = self.client_for_hop(&current_url, &merged_tls, active_proxy)?;
+            let hop_headers = prepare_hop_headers(&current_headers, current_body.as_ref());
             let mut req_builder = hop_client
                 .request(current_method.clone(), current_url.clone())
-                .headers(current_headers.clone());
+                .headers(hop_headers.clone());
 
-            req_builder =
-                apply_resolved_body(req_builder, &current_headers, current_body.as_ref())?;
+            req_builder = apply_resolved_body(req_builder, &hop_headers, current_body.as_ref())?;
 
             let resp = req_builder.send().await?;
             let status = resp.status();
@@ -868,6 +905,51 @@ impl HttpEngine {
 enum ResolvedBody {
     Raw(Vec<u8>),
     Typed(HttpBody),
+}
+
+/// Removes a partially written spill file on drop unless disarmed after a successful flush.
+struct SpillCleanupGuard {
+    path: Option<PathBuf>,
+}
+
+impl SpillCleanupGuard {
+    fn new() -> Self {
+        Self { path: None }
+    }
+
+    fn arm(&mut self, path: PathBuf) {
+        self.path = Some(path);
+    }
+
+    fn disarm(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for SpillCleanupGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+/// Builds the headers for a single request hop.
+///
+/// `reqwest` computes `Content-Length` from the final encoded body, so any
+/// user-supplied `Content-Length` must be dropped whenever a body (raw or typed)
+/// is present to avoid duplicates or stale lengths. In addition,
+/// `RequestBuilder::multipart` appends its own `Content-Type` (with boundary),
+/// so user-supplied `Content-Type` values must be dropped for multipart bodies.
+fn prepare_hop_headers(headers: &HeaderMap, body: Option<&ResolvedBody>) -> HeaderMap {
+    let mut prepared = headers.clone();
+    if body.is_some() {
+        prepared.remove(reqwest::header::CONTENT_LENGTH);
+    }
+    if matches!(body, Some(ResolvedBody::Typed(HttpBody::Multipart { .. }))) {
+        prepared.remove(reqwest::header::CONTENT_TYPE);
+    }
+    prepared
 }
 
 fn apply_resolved_body(
@@ -1124,18 +1206,50 @@ fn create_private_spill_file(dir: &Path) -> Result<(PathBuf, File), ProtocolErro
 }
 
 fn create_private_dir(dir: &Path) -> Result<(), ProtocolError> {
-    if dir.is_dir() {
-        return Ok(());
+    match fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            let file_type = meta.file_type();
+            if file_type.is_symlink() {
+                return Err(ProtocolError::Io(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!("spill directory `{}` must not be a symlink", dir.display()),
+                )));
+            }
+            if !file_type.is_dir() {
+                return Err(ProtocolError::Io(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!("spill path `{}` is not a directory", dir.display()),
+                )));
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                let mode = meta.permissions().mode() & 0o777;
+                if mode != 0o700 {
+                    return Err(ProtocolError::Io(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        format!(
+                            "spill directory `{}` must have permissions 0700 (found {mode:04o})",
+                            dir.display()
+                        ),
+                    )));
+                }
+            }
+            Ok(())
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            let mut builder = fs::DirBuilder::new();
+            builder.recursive(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt as _;
+                builder.mode(0o700);
+            }
+            builder.create(dir)?;
+            Ok(())
+        }
+        Err(err) => Err(ProtocolError::Io(err)),
     }
-    let mut builder = fs::DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt as _;
-        builder.mode(0o700);
-    }
-    builder.create(dir)?;
-    Ok(())
 }
 
 fn build_line_offsets(bytes: &[u8]) -> Vec<u64> {
@@ -1165,6 +1279,16 @@ mod tests {
     use tokio::net::TcpListener;
 
     use super::*;
+
+    /// Creates a private (0700 on Unix) spill subdirectory under a tempdir root.
+    ///
+    /// `tempfile::tempdir()` creates 0755 directories under a typical umask, which
+    /// the spill directory validation correctly rejects.
+    fn private_spill_dir(root: &Path) -> PathBuf {
+        let spill_dir = root.join("spill");
+        create_private_dir(&spill_dir).unwrap();
+        spill_dir
+    }
 
     #[tokio::test]
     async fn cross_origin_redirect_strips_auth_and_cookie() {
@@ -1647,6 +1771,146 @@ mod tests {
         assert!(captured[1].ends_with(&[0x00, 0x01, 0x02, 0xFF]));
     }
 
+    #[test]
+    fn proxy_config_debug_redacts_malformed_url_password() {
+        let cfg = ProxyConfig {
+            url: "http://alice:malformed-url-secret@host.invalid:99999".to_owned(),
+            ..ProxyConfig::default()
+        };
+        assert!(Url::parse(&cfg.url).is_err());
+        let dbg = format!("{cfg:?}");
+        assert!(
+            !dbg.contains("malformed-url-secret"),
+            "malformed URL password leaked in Debug: {dbg}"
+        );
+        assert!(dbg.contains("***"), "expected redaction marker: {dbg}");
+        assert!(dbg.contains("host.invalid:99999"), "URL host lost: {dbg}");
+    }
+
+    #[test]
+    fn prepare_hop_headers_strips_multipart_content_type_and_length() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            reqwest::header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        );
+        headers.insert(
+            reqwest::header::CONTENT_LENGTH,
+            HeaderValue::from_static("999"),
+        );
+        headers.insert("x-custom", HeaderValue::from_static("keep-me"));
+
+        let multipart = ResolvedBody::Typed(HttpBody::Multipart { parts: Vec::new() });
+        let prepared = prepare_hop_headers(&headers, Some(&multipart));
+        assert!(!prepared.contains_key(reqwest::header::CONTENT_TYPE));
+        assert!(!prepared.contains_key(reqwest::header::CONTENT_LENGTH));
+        assert_eq!(prepared.get("x-custom").unwrap(), "keep-me");
+
+        // Raw bodies keep the user Content-Type but always drop Content-Length so
+        // reqwest recomputes it for the actual bytes sent.
+        let raw = ResolvedBody::Raw(b"x".to_vec());
+        let kept = prepare_hop_headers(&headers, Some(&raw));
+        assert!(kept.contains_key(reqwest::header::CONTENT_TYPE));
+        assert!(!kept.contains_key(reqwest::header::CONTENT_LENGTH));
+        assert_eq!(kept.get("x-custom").unwrap(), "keep-me");
+
+        // Typed non-multipart bodies (Text/Binary/Json) keep Content-Type and drop Content-Length.
+        let text = ResolvedBody::Typed(HttpBody::Text {
+            content: "hello".to_owned(),
+            content_type: Some("application/json".to_owned()),
+        });
+        let text_prepared = prepare_hop_headers(&headers, Some(&text));
+        assert!(text_prepared.contains_key(reqwest::header::CONTENT_TYPE));
+        assert!(!text_prepared.contains_key(reqwest::header::CONTENT_LENGTH));
+
+        // No body at all: leave user headers untouched.
+        let no_body = prepare_hop_headers(&headers, None);
+        assert!(no_body.contains_key(reqwest::header::CONTENT_TYPE));
+        assert!(no_body.contains_key(reqwest::header::CONTENT_LENGTH));
+        assert_eq!(no_body.get("x-custom").unwrap(), "keep-me");
+    }
+
+    #[tokio::test]
+    async fn multipart_body_deduplicates_content_type_and_content_length() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut data = Vec::new();
+            let mut buf = [0u8; 2048];
+            loop {
+                let n = socket.read(&mut buf).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                data.extend_from_slice(&buf[..n]);
+                if let Some(pos) = data.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let head = String::from_utf8_lossy(&data[..pos]).to_lowercase();
+                    let content_length = head
+                        .lines()
+                        .find_map(|line| line.strip_prefix("content-length:"))
+                        .and_then(|v| v.trim().parse::<usize>().ok())
+                        .unwrap_or(0);
+                    if data.len() >= pos + 4 + content_length {
+                        break;
+                    }
+                }
+            }
+            let req = String::from_utf8_lossy(&data).into_owned();
+            let resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+            socket.write_all(resp.as_bytes()).await.unwrap();
+            req
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let engine = HttpEngine::new(dir.path().to_path_buf()).unwrap();
+        let res = engine
+            .execute_with_options(
+                &HttpRequestInput {
+                    method: "POST".to_owned(),
+                    url: format!("http://{addr}/upload"),
+                    headers: vec![
+                        ("Content-Type".to_owned(), "application/json".to_owned()),
+                        ("Content-Length".to_owned(), "999".to_owned()),
+                        ("X-Custom".to_owned(), "keep-me".to_owned()),
+                    ],
+                    body: None,
+                    max_redirects: 0,
+                },
+                &HttpExecutionOptions {
+                    body: Some(HttpBody::Multipart {
+                        parts: vec![MultipartPart {
+                            name: "file".to_owned(),
+                            file_name: Some("a.txt".to_owned()),
+                            content_type: Some("text/plain".to_owned()),
+                            data: b"hello".to_vec(),
+                        }],
+                    }),
+                    ..HttpExecutionOptions::default()
+                },
+            )
+            .await
+            .unwrap();
+        let req = server.await.unwrap();
+        assert_eq!(res.status, 200);
+        let head = req.split("\r\n\r\n").next().unwrap().to_lowercase();
+        assert_eq!(
+            head.matches("content-type:").count(),
+            1,
+            "duplicate Content-Type in headers:\n{head}"
+        );
+        assert_eq!(
+            head.matches("content-length:").count(),
+            1,
+            "duplicate Content-Length in headers:\n{head}"
+        );
+        assert!(head.contains("content-type: multipart/form-data; boundary="));
+        assert!(!head.contains("application/json"));
+        assert!(head.contains("x-custom: keep-me"));
+        assert!(req.contains("name=\"file\""));
+        assert!(req.contains("hello"));
+    }
+
     #[tokio::test]
     async fn large_payload_spills_to_disk_and_reads_line_range() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1675,7 +1939,7 @@ mod tests {
         });
 
         let dir = tempfile::tempdir().unwrap();
-        let engine = HttpEngine::new(dir.path().to_path_buf()).unwrap();
+        let engine = HttpEngine::new(private_spill_dir(dir.path())).unwrap();
         let res = engine
             .execute(&HttpRequestInput {
                 method: "GET".to_owned(),
@@ -1750,6 +2014,45 @@ mod tests {
     }
 
     #[test]
+    fn read_line_range_caps_huge_single_line_to_max_range_bytes() {
+        let huge_len = MAX_RANGE_BYTES + 1024 * 1024;
+
+        // Spilled payload: a single line larger than MAX_RANGE_BYTES (no newline).
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("huge-single-line.bin");
+        fs::write(&path, vec![b'a'; huge_len]).unwrap();
+        let spilled = HttpExecutionResult {
+            status: 200,
+            final_url: "http://example.test/".to_owned(),
+            headers: Vec::new(),
+            total_bytes: u64::try_from(huge_len).unwrap(),
+            total_lines: 1,
+            sha256_hex: String::new(),
+            timing: TimingBreakdown {
+                ttfb_ms: 0.0,
+                download_ms: 0.0,
+                total_ms: 0.0,
+                redirects_followed: 0,
+            },
+            payload: PayloadStorage::SpilledFile {
+                path,
+                line_offsets: vec![0],
+            },
+        };
+        let spilled_slice = spilled.read_line_range(0, 1).unwrap();
+        assert_eq!(spilled_slice.len(), MAX_RANGE_BYTES);
+        assert!(spilled_slice.iter().all(|&b| b == b'a'));
+
+        // Inline payload is clamped identically.
+        let huge_inline = vec![b'a'; huge_len];
+        let inline = inline_result(&huge_inline);
+        assert_eq!(inline.total_lines, 1);
+        let inline_slice = inline.read_line_range(0, 1).unwrap();
+        assert_eq!(inline_slice.len(), MAX_RANGE_BYTES);
+        assert!(inline_slice.iter().all(|&b| b == b'a'));
+    }
+
+    #[test]
     fn inline_line_range_matches_lines_with_and_without_trailing_newline() {
         let with_newline = inline_result(b"alpha\nbeta\ngamma\n");
         assert_eq!(with_newline.total_lines, 3);
@@ -1796,6 +2099,46 @@ mod tests {
                 .extension()
                 .is_some_and(|ext| ext.eq_ignore_ascii_case("bin"))
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn spill_dir_rejects_symlink_and_non_directory() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+        let dir = tempfile::tempdir().unwrap();
+
+        // Regular file is rejected.
+        let not_a_dir = dir.path().join("not-a-dir");
+        fs::write(&not_a_dir, b"x").unwrap();
+        let err = create_private_spill_file(&not_a_dir).unwrap_err();
+        assert!(matches!(
+            err,
+            ProtocolError::Io(ref io) if io.kind() == std::io::ErrorKind::PermissionDenied
+        ));
+
+        // Symlink to a valid 0700 directory is rejected and nothing is written through it.
+        let target = dir.path().join("real-target");
+        fs::create_dir(&target).unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o700)).unwrap();
+        let link = dir.path().join("symlink-dir");
+        symlink(&target, &link).unwrap();
+        let err = create_private_spill_file(&link).unwrap_err();
+        assert!(matches!(
+            err,
+            ProtocolError::Io(ref io) if io.kind() == std::io::ErrorKind::PermissionDenied
+        ));
+        assert!(fs::read_dir(&target).unwrap().next().is_none());
+
+        // World-readable 0755 directory is rejected too.
+        let loose = dir.path().join("loose-dir");
+        fs::create_dir(&loose).unwrap();
+        fs::set_permissions(&loose, fs::Permissions::from_mode(0o755)).unwrap();
+        let err = create_private_spill_file(&loose).unwrap_err();
+        assert!(matches!(
+            err,
+            ProtocolError::Io(ref io) if io.kind() == std::io::ErrorKind::PermissionDenied
+        ));
     }
 
     #[test]
@@ -1845,7 +2188,7 @@ mod tests {
         });
 
         let dir = tempfile::tempdir().unwrap();
-        let engine = HttpEngine::with_threshold(dir.path().to_path_buf(), 16).unwrap();
+        let engine = HttpEngine::with_threshold(private_spill_dir(dir.path()), 16).unwrap();
         let res = engine
             .execute(&HttpRequestInput {
                 method: "GET".to_owned(),
@@ -1865,6 +2208,101 @@ mod tests {
         assert_eq!(res.read_line_range(1, 2).unwrap(), b"second\nthird\n");
         assert_eq!(res.read_line_range(3, 5).unwrap(), b"fourth\n");
         assert_eq!(res.read_line_range(4, 1).unwrap(), Vec::<u8>::new());
+    }
+
+    #[tokio::test]
+    async fn partial_spill_file_removed_on_stream_error() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let _ = socket.read(&mut buf).await.unwrap();
+            let header = "HTTP/1.1 200 OK\r\nContent-Length: 10000\r\nConnection: close\r\n\r\n";
+            socket.write_all(header.as_bytes()).await.unwrap();
+            // Write more than the spill threshold, then close before Content-Length is met.
+            let _ = socket.write_all(&[b'x'; 128]).await;
+            drop(socket);
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let spill_dir = private_spill_dir(dir.path());
+        let engine = HttpEngine::with_threshold(spill_dir.clone(), 16).unwrap();
+        let err = engine
+            .execute(&HttpRequestInput {
+                method: "GET".to_owned(),
+                url: format!("http://{addr}/truncated"),
+                headers: Vec::new(),
+                body: None,
+                max_redirects: 0,
+            })
+            .await
+            .unwrap_err();
+        server.await.unwrap();
+        assert!(
+            matches!(err, ProtocolError::Transport(_)),
+            "unexpected error: {err}"
+        );
+        let leftovers: Vec<String> = fs::read_dir(&spill_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| {
+                name.starts_with("payload_")
+                    && std::path::Path::new(name)
+                        .extension()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("bin"))
+            })
+            .collect();
+        assert_eq!(leftovers, Vec::<String>::new());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn execute_rejects_insecure_spill_directory() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let _ = socket.read(&mut buf).await.unwrap();
+            let resp = "HTTP/1.1 200 OK\r\nContent-Length: 64\r\nConnection: close\r\n\r\n";
+            let _ = socket.write_all(resp.as_bytes()).await;
+            let _ = socket.write_all(&[b'z'; 64]).await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let insecure = dir.path().join("insecure-spill");
+        fs::create_dir(&insecure).unwrap();
+        fs::set_permissions(&insecure, fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Direct helper check.
+        let err = create_private_spill_file(&insecure).unwrap_err();
+        assert!(matches!(
+            err,
+            ProtocolError::Io(ref io) if io.kind() == std::io::ErrorKind::PermissionDenied
+        ));
+        assert!(fs::read_dir(&insecure).unwrap().next().is_none());
+
+        // End-to-end execute check leaves the insecure directory empty.
+        let engine = HttpEngine::with_threshold(insecure.clone(), 16).unwrap();
+        let err = engine
+            .execute(&HttpRequestInput {
+                method: "GET".to_owned(),
+                url: format!("http://{addr}/spill"),
+                headers: Vec::new(),
+                body: None,
+                max_redirects: 0,
+            })
+            .await
+            .unwrap_err();
+        server.await.unwrap();
+        assert!(matches!(
+            err,
+            ProtocolError::Io(ref io) if io.kind() == std::io::ErrorKind::PermissionDenied
+        ));
+        assert!(fs::read_dir(&insecure).unwrap().next().is_none());
     }
 
     #[tokio::test]

@@ -1,5 +1,66 @@
 @import "tailwindcss";
 
+html {
+  color-scheme: dark;
+}
+
+html.light {
+  color-scheme: light;
+  --color-zinc-950: #ffffff;
+  --color-zinc-900: #f4f4f5;
+  --color-zinc-800: #e4e4e7;
+  --color-zinc-700: #d4d4d8;
+  --color-zinc-500: #71717a;
+  --color-zinc-400: #52525b;
+  --color-zinc-300: #3f3f46;
+  --color-zinc-200: #27272a;
+  --color-zinc-100: #18181b;
+  --color-indigo-50: #1e1b4b;
+  --color-indigo-100: #312e81;
+  --color-indigo-200: #3730a3;
+  --color-indigo-300: #4338ca;
+  --color-indigo-400: #4f46e5;
+  --color-indigo-900: #e0e7ff;
+  --color-indigo-950: #eef2ff;
+  --color-emerald-100: #064e3b;
+  --color-emerald-200: #065f46;
+  --color-emerald-300: #047857;
+  --color-emerald-400: #047857;
+  --color-emerald-800: #a7f3d0;
+  --color-emerald-900: #a7f3d0;
+  --color-emerald-950: #ecfdf5;
+  --color-amber-100: #78350f;
+  --color-amber-200: #92400e;
+  --color-amber-300: #92400e;
+  --color-amber-400: #b45309;
+  --color-amber-800: #fde68a;
+  --color-amber-900: #fde68a;
+  --color-amber-950: #fffbeb;
+  --color-rose-100: #881337;
+  --color-rose-200: #9f1239;
+  --color-rose-300: #be123c;
+  --color-rose-400: #be123c;
+  --color-rose-700: #fda4af;
+  --color-rose-800: #fda4af;
+  --color-rose-900: #fecdd3;
+  --color-rose-950: #fff1f2;
+  --color-red-200: #991b1b;
+  --color-red-300: #b91c1c;
+  --color-red-800: #fca5a5;
+  --color-red-900: #fecaca;
+  --color-red-950: #fef2f2;
+  --color-cyan-300: #155e75;
+  --color-cyan-400: #0e7490;
+  --color-cyan-950: #ecfeff;
+  --color-violet-300: #5b21b6;
+  --color-violet-400: #6d28d9;
+  --color-violet-950: #f5f3ff;
+  --color-pink-300: #9d174d;
+  --color-pink-400: #be185d;
+  --color-pink-950: #fdf2f8;
+  --color-sky-400: #0369a1;
+}
+
 html,
 body,
 #root {
@@ -20,4 +81,31 @@ body,
   background-color: #18181b;
   color: #71717a;
   border-right: 1px solid #27272a;
+}
+
+html.light .bg-zinc-800.text-white {
+  background-color: #3f3f46;
+}
+
+html.light .hover\:text-white:hover {
+  color: #18181b;
+}
+
+html.light .bg-indigo-600\/30.text-white {
+  background-color: #4338ca;
+}
+
+html.light .bg-indigo-950\/40.text-white {
+  color: #1e1b4b;
+}
+
+html.light .cm-editor {
+  background-color: #ffffff;
+  color: #18181b;
+}
+
+html.light .cm-gutters {
+  background-color: #f4f4f5;
+  color: #52525b;
+  border-right-color: #e4e4e7;
 }

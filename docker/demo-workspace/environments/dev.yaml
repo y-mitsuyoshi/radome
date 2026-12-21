@@ -1,0 +1,10 @@
+schema_version: 1
+name: dev
+variables:
+  API_VERSION: v1
+  BASE_URL: http://sandbox:4020
+  GRAPHQL_URL: http://sandbox:4020/graphql
+  GRPC_URL: http://sandbox:4021
+  MOCK_URL: http://mock:4010
+  SSE_URL: http://sandbox:4020/sse
+  WS_URL: ws://sandbox:4022

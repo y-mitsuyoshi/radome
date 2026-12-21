@@ -23,17 +23,20 @@ use zeroize::Zeroizing;
 /// OS Keychain / Credential Manager service namespace for Radome.
 pub const KEYRING_SERVICE_NAME: &str = "dev.radome.app";
 
+/// Maximum encrypted vault file size accepted when reading from disk.
+pub const MAX_VAULT_FILE_BYTES: u64 = 4 * 1024 * 1024;
+
 const KEY_LEN: usize = 32;
 const NONCE_LEN: usize = 24;
 const SALT_LEN: usize = 16;
 const VAULT_VERSION: u32 = 1;
 const DEK_WRAP_AAD: &[u8] = b"radome:vault:v1:dek";
 const KDF_MEMORY_KIB_MIN: u32 = 8;
-const KDF_MEMORY_KIB_MAX: u32 = 1_048_576;
+const KDF_MEMORY_KIB_MAX: u32 = 262_144;
 const KDF_ITERATIONS_MIN: u32 = 1;
-const KDF_ITERATIONS_MAX: u32 = 64;
+const KDF_ITERATIONS_MAX: u32 = 16;
 const KDF_PARALLELISM_MIN: u32 = 1;
-const KDF_PARALLELISM_MAX: u32 = 16;
+const KDF_PARALLELISM_MAX: u32 = 8;
 
 /// Secret byte buffer automatically zeroed on drop.
 pub type SecretBytes = Zeroizing<Vec<u8>>;
@@ -176,6 +179,7 @@ struct VaultFileFormat {
 ///
 /// Used both for team-shared `.radome/secrets.vault.enc` files and as the
 /// local encrypted fallback secret store on Linux environments without Secret Service.
+#[derive(Clone)]
 pub struct EncryptedVault {
     version: u32,
     kdf: KdfParams,
@@ -223,6 +227,12 @@ impl EncryptedVault {
 
     /// Loads and unlocks an existing vault file from disk.
     pub fn open(path: &Path, passphrase: &SecretString) -> Result<Self, CryptoError> {
+        let metadata = fs::metadata(path)?;
+        if metadata.len() > MAX_VAULT_FILE_BYTES {
+            return Err(CryptoError::InvalidFormat(format!(
+                "vault file exceeds maximum size of {MAX_VAULT_FILE_BYTES} bytes"
+            )));
+        }
         let raw = fs::read_to_string(path)?;
         Self::from_json(&raw, passphrase)
     }
@@ -523,6 +533,15 @@ pub fn base64_encode(input: &[u8]) -> String {
     B64.encode(input)
 }
 
+/// Decodes standard RFC 4648 Base64, ignoring ASCII whitespace in the input.
+pub fn base64_decode(input: &str) -> Result<Vec<u8>, CryptoError> {
+    let cleaned: String = input
+        .chars()
+        .filter(|ch| !ch.is_ascii_whitespace())
+        .collect();
+    Ok(B64.decode(cleaned.as_bytes())?)
+}
+
 const SHA256_K: [u32; 64] = [
     0x428a_2f98,
     0x7137_4491,
@@ -733,6 +752,48 @@ fn validate_kdf_params(kdf: KdfParams) -> Result<(), CryptoError> {
     Ok(())
 }
 
+/// Validates the JSON shape of an encrypted vault file without deriving a key or decrypting.
+///
+/// Verifies the JSON structure, vault version, KDF parameter bounds, fixed lengths of
+/// the salt/nonce fields, and encoded entry payload shapes so corrupted or tampered
+/// vault files are rejected before import.
+pub fn validate_vault_file_json(json: &str) -> Result<(), CryptoError> {
+    let file: VaultFileFormat = serde_json::from_str(json)?;
+    if file.version != VAULT_VERSION {
+        return Err(CryptoError::InvalidFormat(format!(
+            "unsupported vault version: {}",
+            file.version
+        )));
+    }
+    validate_kdf_params(file.kdf)?;
+    let _salt = decode_fixed::<SALT_LEN>(&file.salt_b64, "salt")?;
+    let _dek_nonce = decode_fixed::<NONCE_LEN>(&file.wrapped_dek_nonce_b64, "wrapped_dek_nonce")?;
+    let wrapped_dek = B64.decode(&file.wrapped_dek_b64)?;
+    if wrapped_dek.len() != KEY_LEN + 16 {
+        return Err(CryptoError::InvalidFormat(
+            "wrapped_dek must be exactly 48 bytes".to_owned(),
+        ));
+    }
+    for (key, entry) in &file.entries {
+        let _entry_nonce = decode_fixed::<NONCE_LEN>(&entry.nonce_b64, "entry nonce")?;
+        let ciphertext = B64.decode(&entry.ciphertext_b64)?;
+        if ciphertext.len() < 16 {
+            return Err(CryptoError::InvalidFormat(format!(
+                "entry `{key}` ciphertext is too short"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Parses and validates the KDF parameters of an encrypted vault JSON file without
+/// deriving a key.
+pub fn vault_kdf_params_from_json(json: &str) -> Result<KdfParams, CryptoError> {
+    validate_vault_file_json(json)?;
+    let file: VaultFileFormat = serde_json::from_str(json)?;
+    Ok(file.kdf)
+}
+
 fn derive_kek(
     passphrase: &[u8],
     salt: &[u8; SALT_LEN],
@@ -935,11 +996,12 @@ mod tests {
 
         let cases = [
             (0, 1, 1),
-            (1_048_577, 1, 1),
+            (7, 1, 1),
+            (262_145, 1, 1),
             (1_024, 0, 1),
-            (1_024, 65, 1),
+            (1_024, 17, 1),
             (1_024, 1, 0),
-            (1_024, 1, 17),
+            (1_024, 1, 9),
             (u32::MAX, u32::MAX, u32::MAX),
         ];
         for (memory_kib, iterations, parallelism) in cases {
@@ -967,6 +1029,93 @@ mod tests {
         });
         let err = EncryptedVault::from_json(&value.to_string(), &pass).unwrap_err();
         assert!(matches!(err, CryptoError::Decryption));
+
+        // Upper-bound KDF parameters are accepted: a deliberately short
+        // wrapped_dek_nonce_b64 fails decoding after validation, proving the
+        // bounds check passed without paying for an expensive Argon2id derivation.
+        for (memory_kib, iterations, parallelism) in [(8u32, 1u32, 1u32), (262_144, 16, 8)] {
+            let mut boundary = value.clone();
+            boundary["kdf"] = serde_json::json!({
+                "memory_kib": memory_kib,
+                "iterations": iterations,
+                "parallelism": parallelism,
+            });
+            boundary["wrapped_dek_nonce_b64"] = serde_json::json!(B64.encode([0u8; 4]));
+            let err = EncryptedVault::from_json(&boundary.to_string(), &pass).unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    CryptoError::InvalidFormat(ref msg)
+                        if msg == "wrapped_dek_nonce must be exactly 24 bytes"
+                ),
+                "boundary ({memory_kib}, {iterations}, {parallelism}) rejected before decode: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_kdf_params_enforces_documented_bounds() {
+        let accepted = [
+            KdfParams {
+                memory_kib: 8,
+                iterations: 1,
+                parallelism: 1,
+            },
+            KdfParams {
+                memory_kib: 262_144,
+                iterations: 16,
+                parallelism: 8,
+            },
+        ];
+        for params in accepted {
+            assert!(
+                validate_kdf_params(params).is_ok(),
+                "should accept {params:?}"
+            );
+        }
+        let rejected = [
+            KdfParams {
+                memory_kib: 7,
+                iterations: 1,
+                parallelism: 1,
+            },
+            KdfParams {
+                memory_kib: 262_145,
+                iterations: 16,
+                parallelism: 8,
+            },
+            KdfParams {
+                memory_kib: 8,
+                iterations: 0,
+                parallelism: 1,
+            },
+            KdfParams {
+                memory_kib: 8,
+                iterations: 17,
+                parallelism: 8,
+            },
+            KdfParams {
+                memory_kib: 8,
+                iterations: 1,
+                parallelism: 0,
+            },
+            KdfParams {
+                memory_kib: 8,
+                iterations: 1,
+                parallelism: 9,
+            },
+            KdfParams {
+                memory_kib: u32::MAX,
+                iterations: u32::MAX,
+                parallelism: u32::MAX,
+            },
+        ];
+        for params in rejected {
+            assert!(
+                validate_kdf_params(params).is_err(),
+                "should reject {params:?}"
+            );
+        }
     }
 
     #[cfg(unix)]
@@ -1169,7 +1318,7 @@ mod tests {
                 parallelism: 1,
             },
             KdfParams {
-                memory_kib: 1_048_577,
+                memory_kib: 262_145,
                 iterations: 1,
                 parallelism: 1,
             },
@@ -1180,7 +1329,7 @@ mod tests {
             },
             KdfParams {
                 memory_kib: 1_024,
-                iterations: 65,
+                iterations: 17,
                 parallelism: 1,
             },
             KdfParams {
@@ -1191,7 +1340,7 @@ mod tests {
             KdfParams {
                 memory_kib: 1_024,
                 iterations: 1,
-                parallelism: 17,
+                parallelism: 9,
             },
         ];
         for params in cases {
@@ -1320,5 +1469,191 @@ mod tests {
             hmac_sha256_hex(b"Jefe", b"what do ya want for nothing?"),
             "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
         );
+    }
+
+    #[test]
+    fn base64_decode_roundtrips_and_tolerates_whitespace() {
+        let encoded = base64_encode(b"radome team bundle payload");
+        assert_eq!(
+            base64_decode(&encoded).unwrap(),
+            b"radome team bundle payload"
+        );
+
+        let messy = format!("  {}\n\t{}\r\n", &encoded[..8], &encoded[8..]);
+        assert_eq!(
+            base64_decode(&messy).unwrap(),
+            b"radome team bundle payload"
+        );
+        assert_eq!(
+            base64_decode(&format!("{}\n", base64_encode(&[0u8; 48]))).unwrap(),
+            vec![0u8; 48]
+        );
+        assert_eq!(base64_decode("").unwrap(), Vec::<u8>::new());
+        assert_eq!(base64_decode(" \n\t ").unwrap(), Vec::<u8>::new());
+
+        for bad in ["!!!not-base64!!!", "abc", "aGVsbG8*", "é"] {
+            let err = base64_decode(bad).unwrap_err();
+            assert!(
+                matches!(err, CryptoError::Base64(_)),
+                "expected Base64 error for {bad:?}, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_vault_file_json_accepts_valid_vault_without_passphrase() {
+        let pass = Zeroizing::new("validate-pass".to_owned());
+        let mut vault = EncryptedVault::create(&pass, KdfParams::FAST_TEST).unwrap();
+        vault
+            .set("API_KEY", &Zeroizing::new("secret-value".to_owned()))
+            .unwrap();
+        let json = vault.to_json().unwrap();
+
+        validate_vault_file_json(&json).unwrap();
+        validate_vault_file_json(&format!("{json}\n\n")).unwrap();
+
+        let empty = EncryptedVault::create(&pass, KdfParams::FAST_TEST).unwrap();
+        validate_vault_file_json(&empty.to_json().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn validate_vault_file_json_rejects_corrupt_shape_version_and_kdf() {
+        let pass = Zeroizing::new("validate-bad-pass".to_owned());
+        let mut vault = EncryptedVault::create(&pass, KdfParams::FAST_TEST).unwrap();
+        vault.set("k", &Zeroizing::new("v".to_owned())).unwrap();
+        let base: serde_json::Value = serde_json::from_str(&vault.to_json().unwrap()).unwrap();
+
+        assert!(matches!(
+            validate_vault_file_json("not-json").unwrap_err(),
+            CryptoError::Serde(_)
+        ));
+        assert!(matches!(
+            validate_vault_file_json("{}").unwrap_err(),
+            CryptoError::Serde(_)
+        ));
+
+        let mut version_two = base.clone();
+        version_two["version"] = serde_json::json!(2);
+        assert!(matches!(
+            validate_vault_file_json(&version_two.to_string()).unwrap_err(),
+            CryptoError::InvalidFormat(msg) if msg.contains("unsupported vault version")
+        ));
+
+        for (memory_kib, iterations, parallelism) in [
+            (7u32, 1u32, 1u32),
+            (1_024, 0, 1),
+            (1_024, 1, 9),
+            (262_145, 1, 1),
+        ] {
+            let mut bad_kdf = base.clone();
+            bad_kdf["kdf"] = serde_json::json!({
+                "memory_kib": memory_kib,
+                "iterations": iterations,
+                "parallelism": parallelism,
+            });
+            assert!(matches!(
+                validate_vault_file_json(&bad_kdf.to_string()).unwrap_err(),
+                CryptoError::InvalidFormat(msg) if msg == "kdf parameters out of range"
+            ));
+        }
+
+        let mut short_salt = base.clone();
+        short_salt["salt_b64"] = serde_json::json!(B64.encode([0u8; 15]));
+        assert!(matches!(
+            validate_vault_file_json(&short_salt.to_string()).unwrap_err(),
+            CryptoError::InvalidFormat(_)
+        ));
+
+        let mut short_nonce = base.clone();
+        short_nonce["wrapped_dek_nonce_b64"] = serde_json::json!(B64.encode([0u8; 23]));
+        assert!(matches!(
+            validate_vault_file_json(&short_nonce.to_string()).unwrap_err(),
+            CryptoError::InvalidFormat(_)
+        ));
+
+        let mut bad_wrapped = base.clone();
+        bad_wrapped["wrapped_dek_b64"] = serde_json::json!(B64.encode([0u8; 47]));
+        assert!(matches!(
+            validate_vault_file_json(&bad_wrapped.to_string()).unwrap_err(),
+            CryptoError::InvalidFormat(_)
+        ));
+
+        let mut bad_b64 = base.clone();
+        bad_b64["wrapped_dek_b64"] = serde_json::json!("!!!not-base64!!!");
+        assert!(matches!(
+            validate_vault_file_json(&bad_b64.to_string()).unwrap_err(),
+            CryptoError::Base64(_)
+        ));
+
+        let mut bad_entry_nonce = base.clone();
+        bad_entry_nonce["entries"]["k"]["nonce_b64"] = serde_json::json!(B64.encode([0u8; 4]));
+        assert!(matches!(
+            validate_vault_file_json(&bad_entry_nonce.to_string()).unwrap_err(),
+            CryptoError::InvalidFormat(_)
+        ));
+
+        let mut short_ciphertext = base.clone();
+        short_ciphertext["entries"]["k"]["ciphertext_b64"] =
+            serde_json::json!(B64.encode([0u8; 4]));
+        assert!(matches!(
+            validate_vault_file_json(&short_ciphertext.to_string()).unwrap_err(),
+            CryptoError::InvalidFormat(_)
+        ));
+
+        let mut bad_entry_b64 = base;
+        bad_entry_b64["entries"]["k"]["ciphertext_b64"] = serde_json::json!("%%%");
+        assert!(matches!(
+            validate_vault_file_json(&bad_entry_b64.to_string()).unwrap_err(),
+            CryptoError::Base64(_)
+        ));
+    }
+
+    #[test]
+    fn open_rejects_vault_file_exceeding_max_size() {
+        let dir = std::env::temp_dir().join(format!(
+            "radome-crypto-oversize-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("secrets.vault.enc");
+        let oversized = vec![b'x'; usize::try_from(MAX_VAULT_FILE_BYTES).unwrap() + 1];
+        fs::write(&path, &oversized).unwrap();
+
+        let pass = Zeroizing::new("oversize-pass".to_owned());
+        let err = EncryptedVault::open(&path, &pass).unwrap_err();
+        match err {
+            CryptoError::InvalidFormat(msg) => {
+                assert!(
+                    msg.contains("exceeds maximum size"),
+                    "unexpected msg: {msg}"
+                );
+            }
+            other => panic!("expected InvalidFormat, got {other:?}"),
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn vault_kdf_params_from_json_reads_production_params_and_rejects_invalid() {
+        let pass = Zeroizing::new("kdf-prod-pass".to_owned());
+        let vault = EncryptedVault::create(&pass, KdfParams::PRODUCTION).unwrap();
+        let json = vault.to_json().unwrap();
+
+        let kdf = vault_kdf_params_from_json(&json).unwrap();
+        assert_eq!(kdf, KdfParams::PRODUCTION);
+
+        assert!(matches!(
+            vault_kdf_params_from_json("not-json").unwrap_err(),
+            CryptoError::Serde(_)
+        ));
+        assert!(matches!(
+            vault_kdf_params_from_json("{}").unwrap_err(),
+            CryptoError::Serde(_)
+        ));
     }
 }

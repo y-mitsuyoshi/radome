@@ -4,8 +4,10 @@ import type {
   AiSendArgs,
   AiSendResult,
   CollectionNode,
+  EnvironmentDto,
   ExecuteHttpArgs,
   ExecutionSummary,
+  ExportTeamBundleArgs,
   GitWorkspaceStatus,
   GraphQlRequestArgs,
   GraphQlSchemaSummary,
@@ -13,6 +15,7 @@ import type {
   GrpcRequestArgs,
   ImportCollectionResult,
   ImportFormat,
+  ImportTeamBundleArgs,
   McpServerConfig,
   McpToolCallResult,
   McpToolInfo,
@@ -25,8 +28,11 @@ import type {
   ScrubPreviewArgs,
   ScrubPreviewDto,
   SseEventItem,
+  TeamBundleSummary,
+  TeamVaultStatus,
   VaultSecretEntry,
   WorkspaceConfigDto,
+  WorkspaceEnvironmentsDto,
   WsMessageItem,
 } from "./types";
 
@@ -69,6 +75,18 @@ export interface IpcBackend {
   gitWorkspaceStatus(): Promise<GitWorkspaceStatus>;
   previewAiScrub(args: ScrubPreviewArgs): Promise<ScrubPreviewDto>;
   sendScrubbedAiPrompt(args: AiSendArgs): Promise<AiSendResult>;
+  loadWorkspaceEnvironments(): Promise<WorkspaceEnvironmentsDto>;
+  saveWorkspaceEnvironment(name: string, variables: Record<string, string>): Promise<EnvironmentDto>;
+  setActiveEnvironment(name: string): Promise<WorkspaceEnvironmentsDto>;
+  teamVaultStatus(): Promise<TeamVaultStatus>;
+  teamVaultCreate(passphrase: string): Promise<TeamVaultStatus>;
+  teamVaultUnlock(passphrase: string): Promise<TeamVaultStatus>;
+  teamVaultLock(): Promise<TeamVaultStatus>;
+  teamVaultList(): Promise<VaultSecretEntry[]>;
+  teamVaultSetSecret(name: string, value: string): Promise<VaultSecretEntry>;
+  teamVaultDeleteSecret(name: string): Promise<void>;
+  exportTeamBundle(args: ExportTeamBundleArgs): Promise<TeamBundleSummary>;
+  importTeamBundle(args: ImportTeamBundleArgs): Promise<TeamBundleSummary>;
 }
 
 const MOCK_MAX_LINES_PER_READ = 2_000;
@@ -89,6 +107,22 @@ export function createMockIpc(): IpcBackend {
     ["DB_WEBHOOK_KEY", { value: "whsec_demo_001122334455", updatedAt: "2026-12-20T12:05:00Z" }],
   ]);
   const approvedMcpHashes = new Set<string>();
+  const ENV_NAME_PATTERN = /^[A-Za-z0-9_-]{1,32}$/;
+  const MAX_ENV_VARIABLES = 512;
+  const MAX_ENV_TOTAL_BYTES = 256 * 1024;
+  const ENV_DISPLAY_ORDER = ["base", "dev", "staging", "prod"];
+  const TEAM_VAULT_PATH = ".radome/secrets.vault.enc";
+  const environments = new Map<string, Record<string, string>>([
+    ["base", { BASE_URL: "https://api.example.invalid", API_VERSION: "v1" }],
+    ["dev", { BASE_URL: "http://mock.invalid" }],
+    ["staging", { BASE_URL: "https://staging.example.invalid" }],
+    ["prod", { BASE_URL: "https://prod.example.invalid" }],
+  ]);
+  let activeEnvironment = "dev";
+  let teamVaultExists = false;
+  let teamVaultUnlocked = false;
+  let teamVaultPassphrase: string | null = null;
+  const teamVaultSecrets = new Map<string, string>();
   let mockServerState: MockServerState = {
     running: false,
     listenAddr: "127.0.0.1:4010",
@@ -414,6 +448,251 @@ export function createMockIpc(): IpcBackend {
 
   const deleteVaultSecret = async (name: string): Promise<void> => {
     secrets.delete(name);
+  };
+
+  const validateEnvironmentName = (name: string): string => {
+    const clean = name.trim();
+    if (!ENV_NAME_PATTERN.test(clean)) {
+      throw new Error(
+        `Invalid environment name "${name}": use 1-32 characters from [A-Za-z0-9_-].`,
+      );
+    }
+    return clean;
+  };
+
+  const normalizeEnvironmentVariables = (
+    variables: Record<string, string>,
+  ): Record<string, string> => {
+    const entries = Object.entries(variables ?? {});
+    if (entries.length > MAX_ENV_VARIABLES) {
+      throw new Error(
+        `Too many environment variables (${entries.length}); maximum is ${MAX_ENV_VARIABLES}.`,
+      );
+    }
+    const normalized: Record<string, string> = {};
+    let totalBytes = 0;
+    for (const [rawKey, rawValue] of entries) {
+      const key = rawKey.trim();
+      if (!key) {
+        throw new Error("Environment variable keys must not be empty.");
+      }
+      if (key.length > 128) {
+        throw new Error(
+          `Environment variable key "${key.slice(0, 24)}..." exceeds 128 characters.`,
+        );
+      }
+      if (/[\r\n\0]/.test(key)) {
+        throw new Error(`Environment variable key "${key.slice(0, 24)}" contains control characters.`);
+      }
+      if (Object.prototype.hasOwnProperty.call(normalized, key)) {
+        throw new Error(`Duplicate environment variable key "${key}".`);
+      }
+      const value = typeof rawValue === "string" ? rawValue : String(rawValue ?? "");
+      totalBytes += utf8ByteLength(key) + utf8ByteLength(value);
+      normalized[key] = value;
+    }
+    if (totalBytes > MAX_ENV_TOTAL_BYTES) {
+      throw new Error(
+        `Environment variables exceed the 256 KiB limit (${totalBytes} bytes).`,
+      );
+    }
+    return normalized;
+  };
+
+  const sortedEnvironmentNames = (): string[] =>
+    Array.from(environments.keys()).sort((a, b) => {
+      const ai = ENV_DISPLAY_ORDER.indexOf(a);
+      const bi = ENV_DISPLAY_ORDER.indexOf(b);
+      if (ai !== -1 || bi !== -1) {
+        const orderA = ai === -1 ? ENV_DISPLAY_ORDER.length : ai;
+        const orderB = bi === -1 ? ENV_DISPLAY_ORDER.length : bi;
+        if (orderA !== orderB) {
+          return orderA - orderB;
+        }
+      }
+      return a < b ? -1 : a > b ? 1 : 0;
+    });
+
+  const toEnvironmentDto = (name: string): EnvironmentDto => ({
+    name,
+    fileName: `${name}.yaml`,
+    variables: { ...(environments.get(name) ?? {}) },
+  });
+
+  const listEnvironmentsDto = (): WorkspaceEnvironmentsDto => ({
+    activeEnv: activeEnvironment,
+    environments: sortedEnvironmentNames().map(toEnvironmentDto),
+  });
+
+  const loadWorkspaceEnvironments = async (): Promise<WorkspaceEnvironmentsDto> =>
+    listEnvironmentsDto();
+
+  const saveWorkspaceEnvironment = async (
+    name: string,
+    variables: Record<string, string>,
+  ): Promise<EnvironmentDto> => {
+    const cleanName = validateEnvironmentName(name);
+    const normalized = normalizeEnvironmentVariables(variables);
+    environments.set(cleanName, normalized);
+    return toEnvironmentDto(cleanName);
+  };
+
+  const setActiveEnvironment = async (name: string): Promise<WorkspaceEnvironmentsDto> => {
+    const cleanName = validateEnvironmentName(name);
+    activeEnvironment = cleanName;
+    return listEnvironmentsDto();
+  };
+
+  const teamVaultStatus = async (): Promise<TeamVaultStatus> => ({
+    exists: teamVaultExists,
+    unlocked: teamVaultUnlocked,
+    path: TEAM_VAULT_PATH,
+    secretNames: teamVaultUnlocked
+      ? Array.from(teamVaultSecrets.keys()).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))
+      : [],
+  });
+
+  const requireUnlockedTeamVault = (): void => {
+    if (!teamVaultExists || !teamVaultUnlocked) {
+      throw new Error("team vault is locked");
+    }
+  };
+
+  const teamVaultCreate = async (passphrase: string): Promise<TeamVaultStatus> => {
+    if (teamVaultExists) {
+      throw new Error("team vault already exists");
+    }
+    if (typeof passphrase !== "string" || passphrase.length === 0) {
+      throw new Error("passphrase is required");
+    }
+    teamVaultExists = true;
+    teamVaultUnlocked = true;
+    teamVaultPassphrase = passphrase;
+    teamVaultSecrets.clear();
+    return teamVaultStatus();
+  };
+
+  const teamVaultUnlock = async (passphrase: string): Promise<TeamVaultStatus> => {
+    if (!teamVaultExists) {
+      throw new Error("team vault does not exist");
+    }
+    if (teamVaultPassphrase === null || passphrase !== teamVaultPassphrase) {
+      throw new Error("invalid passphrase or corrupted vault");
+    }
+    teamVaultUnlocked = true;
+    return teamVaultStatus();
+  };
+
+  const teamVaultLock = async (): Promise<TeamVaultStatus> => {
+    teamVaultUnlocked = false;
+    return teamVaultStatus();
+  };
+
+  const maskSecretPreview = (value: string): string => {
+    const chars = Array.from(value);
+    if (chars.length >= 8) {
+      return `••••••••${chars.slice(-4).join("")}`;
+    }
+    return "••••••••";
+  };
+
+  const teamVaultList = async (): Promise<VaultSecretEntry[]> => {
+    requireUnlockedTeamVault();
+    return Array.from(teamVaultSecrets.entries())
+      .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+      .map(([name, value]) => ({
+        name,
+        maskedPreview: maskSecretPreview(value),
+        updatedAt: "",
+      }));
+  };
+
+  const teamVaultSetSecret = async (name: string, value: string): Promise<VaultSecretEntry> => {
+    requireUnlockedTeamVault();
+    const clean = name.trim();
+    if (!clean) {
+      throw new Error("Secret name is required");
+    }
+    teamVaultSecrets.set(clean, value);
+    return {
+      name: clean,
+      maskedPreview: maskSecretPreview(value),
+      updatedAt: "",
+    };
+  };
+
+  const teamVaultDeleteSecret = async (name: string): Promise<void> => {
+    requireUnlockedTeamVault();
+    teamVaultSecrets.delete(name.trim());
+  };
+
+  const validateBundlePath = (rawPath: string, label: string): string => {
+    const clean = typeof rawPath === "string" ? rawPath.trim() : "";
+    if (!clean) {
+      throw new Error(`${label} is required`);
+    }
+    if (/[\\/]$/.test(clean)) {
+      throw new Error(`${label} must be a file path, not a directory: ${clean}`);
+    }
+    return clean;
+  };
+
+  const exportTeamBundle = async (args: ExportTeamBundleArgs): Promise<TeamBundleSummary> => {
+    const outputPath = validateBundlePath(args.outputPath, "outputPath");
+    const includeVault = Boolean(args.includeVault);
+    if (outputPath.toLowerCase().includes("mock-error")) {
+      throw new Error(`mock: failed to write team bundle: ${outputPath}`);
+    }
+    if (includeVault && !teamVaultExists) {
+      throw new Error("cannot include team vault: team vault does not exist");
+    }
+    const snapshot = JSON.stringify({
+      files: sortedEnvironmentNames().map((name) => [name, environments.get(name)]),
+      includeVault,
+    });
+    return {
+      path: outputPath,
+      fileCount: 2 + environments.size,
+      includedVault: includeVault,
+      vaultImported: false,
+      vaultSkippedExisting: false,
+      bytes: utf8ByteLength(snapshot),
+    };
+  };
+
+  const importTeamBundle = async (args: ImportTeamBundleArgs): Promise<TeamBundleSummary> => {
+    const inputPath = validateBundlePath(args.inputPath, "inputPath");
+    if (
+      inputPath.toLowerCase().includes("mock-error") ||
+      inputPath.toLowerCase().includes("missing")
+    ) {
+      throw new Error(`mock: team bundle not found: ${inputPath}`);
+    }
+    const includeVault = Boolean(args.includeVault);
+    const overwriteVault = Boolean(args.overwriteVault);
+    let vaultImported = false;
+    let vaultSkippedExisting = false;
+    if (includeVault) {
+      if (teamVaultExists && !overwriteVault) {
+        vaultSkippedExisting = true;
+      } else {
+        vaultImported = true;
+        teamVaultExists = true;
+        teamVaultUnlocked = false;
+        teamVaultPassphrase = null;
+        teamVaultSecrets.clear();
+      }
+    }
+    const fileCount = 2 + environments.size;
+    const snapshot = JSON.stringify({ inputPath, includeVault, overwriteVault, fileCount });
+    return {
+      path: inputPath,
+      fileCount,
+      includedVault: includeVault,
+      vaultImported,
+      vaultSkippedExisting,
+      bytes: utf8ByteLength(snapshot),
+    };
   };
 
   const executeGraphQl = async (args: GraphQlRequestArgs): Promise<ExecutionSummary> => {
@@ -832,5 +1111,17 @@ export function createMockIpc(): IpcBackend {
     gitWorkspaceStatus,
     previewAiScrub,
     sendScrubbedAiPrompt,
+    loadWorkspaceEnvironments,
+    saveWorkspaceEnvironment,
+    setActiveEnvironment,
+    teamVaultStatus,
+    teamVaultCreate,
+    teamVaultUnlock,
+    teamVaultLock,
+    teamVaultList,
+    teamVaultSetSecret,
+    teamVaultDeleteSecret,
+    exportTeamBundle,
+    importTeamBundle,
   };
 }

@@ -1,0 +1,20 @@
+schema_version: 1
+id: req_01JDEMO0000000000000000008
+name: Image Preview (PNG)
+protocol: http
+sort_order: 6
+tags:
+  - sandbox
+  - image
+http:
+  method: GET
+  url: "{{ env.BASE_URL }}/image"
+  headers:
+    - name: Accept
+      value: image/png
+      enabled: true
+assertions:
+  - target: status_eq
+    expected: 200
+  - target: body_contains
+    needle: PNG

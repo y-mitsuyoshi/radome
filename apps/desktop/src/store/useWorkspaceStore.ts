@@ -1,19 +1,32 @@
 import { create } from "zustand";
+import { flattenEnvironmentRows } from "../lib/environmentUtils";
 import {
   deleteVaultSecret,
+  exportTeamBundle,
   gitWorkspaceStatus,
   importCollection,
+  importTeamBundle,
   initRadomeWorkspace,
   lintOpenApiSpec,
   listVaultSecrets,
   listWorkspaceTree,
+  loadWorkspaceEnvironments,
   openRadomeWorkspace,
   previewAiScrub,
   revealVaultSecret,
+  saveWorkspaceEnvironment,
   sendScrubbedAiPrompt,
+  setActiveEnvironment,
   setVaultSecret,
   startMockServer,
   stopMockServer,
+  teamVaultCreate,
+  teamVaultDeleteSecret,
+  teamVaultList,
+  teamVaultLock,
+  teamVaultSetSecret,
+  teamVaultStatus,
+  teamVaultUnlock,
 } from "../lib/tauri";
 import type {
   AiProviderKind,
@@ -21,6 +34,7 @@ import type {
   AiWorkflowKind,
   CollectionNode,
   CollectionRequestItem,
+  EnvironmentDto,
   EnvironmentLayerName,
   EnvironmentVariable,
   GitWorkspaceStatus,
@@ -30,20 +44,57 @@ import type {
   MockServerState,
   OpenApiLintIssue,
   ScrubPreviewDto,
+  TeamVaultStatus,
   VaultSecretEntry,
   WorkspaceAiPolicy,
   WorkspaceConfigDto,
 } from "../lib/types";
 
-interface WorkspaceState {
+function toErrorMessage(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+function isWorkspaceConfigDto(value: unknown): value is WorkspaceConfigDto {
+  if (!value || typeof value !== "object") {
+    return false;
+  }
+  const cfg = value as Partial<WorkspaceConfigDto>;
+  return (
+    typeof cfg.schema_version === "number" &&
+    typeof cfg.id === "string" &&
+    typeof cfg.name === "string" &&
+    typeof cfg.ai_policy === "string"
+  );
+}
+
+const DEFAULT_TEAM_VAULT_PATH = ".radome/secrets.vault.enc";
+
+const INITIAL_TEAM_VAULT: TeamVaultStatus = {
+  exists: false,
+  unlocked: false,
+  path: null,
+  secretNames: [],
+};
+
+export interface WorkspaceState {
   workspace: WorkspaceConfigDto;
   tree: CollectionNode[];
   sidebarFilter: string;
   activeEnv: EnvironmentLayerName;
+  environments: EnvironmentDto[];
   envVariables: EnvironmentVariable[];
+  envDirty: boolean;
+  envBusy: boolean;
+  envError: string | null;
   vaultSecrets: VaultSecretEntry[];
   revealedSecrets: Record<string, string>;
   vaultError: string | null;
+  teamVault: TeamVaultStatus;
+  teamVaultSecrets: VaultSecretEntry[];
+  teamVaultError: string | null;
+  bundleBusy: boolean;
+  bundleMessage: string | null;
+  bundleError: string | null;
 
   // Drawers & overlays
   commandPaletteOpen: boolean;
@@ -77,7 +128,10 @@ interface WorkspaceState {
   initWorkspace: (path: string, name: string) => Promise<void>;
   openWorkspace: (path: string) => Promise<void>;
   setSidebarFilter: (filter: string) => void;
-  setActiveEnv: (env: EnvironmentLayerName) => void;
+  setActiveEnv: (env: EnvironmentLayerName) => Promise<void>;
+  loadEnvironments: () => Promise<void>;
+  saveEnvLayer: (layer: string) => Promise<void>;
+  addEnvironment: (name: string) => Promise<void>;
   addEnvVariable: (layer: EnvironmentLayerName) => void;
   updateEnvVariable: (id: string, patch: Partial<Omit<EnvironmentVariable, "id">>) => void;
   removeEnvVariable: (id: string) => void;
@@ -88,6 +142,20 @@ interface WorkspaceState {
   saveVaultSecret: (name: string, value: string) => Promise<void>;
   toggleRevealSecret: (name: string) => Promise<void>;
   removeVaultSecret: (name: string) => Promise<void>;
+
+  // Team vault & team bundle sharing
+  refreshTeamVault: () => Promise<void>;
+  createTeamVault: (passphrase: string) => Promise<void>;
+  unlockTeamVault: (passphrase: string) => Promise<void>;
+  lockTeamVault: () => Promise<void>;
+  saveTeamVaultSecret: (name: string, value: string) => Promise<void>;
+  removeTeamVaultSecret: (name: string) => Promise<void>;
+  exportBundle: (outputPath: string, includeVault: boolean) => Promise<void>;
+  importBundle: (
+    inputPath: string,
+    includeVault: boolean,
+    overwriteVault: boolean,
+  ) => Promise<void>;
 
   // Overlay toggles
   setCommandPaletteOpen: (open: boolean) => void;
@@ -174,6 +242,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   tree: [],
   sidebarFilter: "",
   activeEnv: "dev",
+  environments: [],
   envVariables: [
     { id: "ev-1", key: "BASE_URL", value: "https://api.example.invalid", layer: "base", enabled: true },
     { id: "ev-2", key: "BASE_URL", value: "http://mock.invalid", layer: "dev", enabled: true },
@@ -181,9 +250,18 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     { id: "ev-4", key: "BASE_URL", value: "https://prod.example.invalid", layer: "prod", enabled: true },
     { id: "ev-5", key: "API_VERSION", value: "v1", layer: "base", enabled: true },
   ],
+  envDirty: false,
+  envBusy: false,
+  envError: null,
   vaultSecrets: [],
   revealedSecrets: {},
   vaultError: null,
+  teamVault: { ...INITIAL_TEAM_VAULT, secretNames: [] },
+  teamVaultSecrets: [],
+  teamVaultError: null,
+  bundleBusy: false,
+  bundleMessage: null,
+  bundleError: null,
 
   commandPaletteOpen: false,
   envDrawerOpen: false,
@@ -236,30 +314,163 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   aiResult: null,
 
   loadInitialWorkspace: async () => {
-    try {
-      const [tree, vaultSecrets] = await Promise.all([
-        listWorkspaceTree(),
-        listVaultSecrets(),
-      ]);
-      set({ tree, vaultSecrets });
-    } catch {
-      // Keep graceful defaults when backend commands are not yet wired.
+    const [treeResult, vaultResult, envResult, teamResult] = await Promise.allSettled([
+      listWorkspaceTree(),
+      listVaultSecrets(),
+      loadWorkspaceEnvironments(),
+      teamVaultStatus(),
+    ]);
+    const patch: Partial<WorkspaceState> = {};
+    if (treeResult.status === "fulfilled") {
+      patch.tree = treeResult.value;
     }
+    if (vaultResult.status === "fulfilled") {
+      patch.vaultSecrets = vaultResult.value;
+    }
+    if (envResult.status === "fulfilled") {
+      const dto = envResult.value;
+      patch.environments = dto.environments;
+      patch.activeEnv = dto.activeEnv;
+      if (dto.environments.length > 0) {
+        patch.envVariables = flattenEnvironmentRows(dto.environments);
+      }
+      patch.envDirty = false;
+      patch.envError = null;
+    } else {
+      // Backend may not have the env commands yet: keep default env options/rows.
+      patch.envError = toErrorMessage(envResult.reason);
+    }
+    if (teamResult.status === "fulfilled") {
+      patch.teamVault = teamResult.value;
+      patch.teamVaultError = null;
+      if (teamResult.value.unlocked) {
+        try {
+          patch.teamVaultSecrets = await teamVaultList();
+        } catch (err) {
+          patch.teamVaultError = toErrorMessage(err);
+        }
+      } else {
+        patch.teamVaultSecrets = [];
+      }
+    } else {
+      patch.teamVaultError = toErrorMessage(teamResult.reason);
+    }
+    set(patch);
   },
 
   initWorkspace: async (path, name) => {
     const cfg = await initRadomeWorkspace(path, name);
     set({ workspace: { ...cfg, path } });
+    await Promise.allSettled([get().loadEnvironments(), get().refreshTeamVault()]);
   },
 
   openWorkspace: async (path) => {
     const cfg = await openRadomeWorkspace(path);
     const tree = await listWorkspaceTree();
     set({ workspace: { ...cfg, path }, tree });
+    await Promise.allSettled([get().loadEnvironments(), get().refreshTeamVault()]);
   },
 
   setSidebarFilter: (sidebarFilter) => set({ sidebarFilter }),
-  setActiveEnv: (activeEnv) => set({ activeEnv }),
+
+  setActiveEnv: async (env) => {
+    const previous = get().activeEnv;
+    set({ activeEnv: env, envError: null });
+    try {
+      const dto = await setActiveEnvironment(env);
+      set((state) => ({
+        activeEnv: dto.activeEnv,
+        environments: dto.environments,
+        envVariables:
+          state.envDirty || dto.environments.length === 0
+            ? state.envVariables
+            : flattenEnvironmentRows(dto.environments),
+        envError: null,
+      }));
+    } catch (err) {
+      set({ activeEnv: previous, envError: toErrorMessage(err) });
+    }
+  },
+
+  loadEnvironments: async () => {
+    set({ envBusy: true, envError: null });
+    try {
+      const dto = await loadWorkspaceEnvironments();
+      set((state) => ({
+        environments: dto.environments,
+        activeEnv: dto.activeEnv,
+        envVariables:
+          dto.environments.length > 0
+            ? flattenEnvironmentRows(dto.environments)
+            : state.envVariables,
+        envDirty: false,
+        envBusy: false,
+        envError: null,
+      }));
+    } catch (err) {
+      set({ envBusy: false, envError: toErrorMessage(err) });
+    }
+  },
+
+  saveEnvLayer: async (layer) => {
+    const variables: Record<string, string> = {};
+    for (const row of get().envVariables) {
+      if (row.layer !== layer || !row.enabled) {
+        continue;
+      }
+      const key = row.key.trim();
+      if (!key) {
+        continue;
+      }
+      // Duplicate keys within a layer: the later row wins.
+      variables[key] = row.value;
+    }
+    set({ envBusy: true, envError: null });
+    try {
+      const dto = await saveWorkspaceEnvironment(layer, variables);
+      set((state) => {
+        const otherRows = state.envVariables.filter((v) => v.layer !== layer);
+        const savedRows = flattenEnvironmentRows([dto]);
+        const exists = state.environments.some((e) => e.name === dto.name);
+        return {
+          environments: exists
+            ? state.environments.map((e) => (e.name === dto.name ? dto : e))
+            : [...state.environments, dto],
+          envVariables: [...otherRows, ...savedRows],
+          envDirty: false,
+          envBusy: false,
+          envError: null,
+        };
+      });
+    } catch (err) {
+      set({ envBusy: false, envError: toErrorMessage(err) });
+    }
+  },
+
+  addEnvironment: async (name) => {
+    const cleanName = name.trim();
+    if (!cleanName) {
+      set({ envError: "Environment name is required." });
+      return;
+    }
+    if (get().environments.some((e) => e.name === cleanName)) {
+      set({ envError: `Environment "${cleanName}" already exists.` });
+      return;
+    }
+    set({ envBusy: true, envError: null });
+    try {
+      const dto = await saveWorkspaceEnvironment(cleanName, {});
+      set((state) => ({
+        environments: state.environments.some((e) => e.name === dto.name)
+          ? state.environments.map((e) => (e.name === dto.name ? dto : e))
+          : [...state.environments, dto],
+        envBusy: false,
+        envError: null,
+      }));
+    } catch (err) {
+      set({ envBusy: false, envError: toErrorMessage(err) });
+    }
+  },
 
   addEnvVariable: (layer) =>
     set((state) => ({
@@ -267,16 +478,19 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
         ...state.envVariables,
         { id: `ev-${++envIdSeq}`, key: "", value: "", layer, enabled: true },
       ],
+      envDirty: true,
     })),
 
   updateEnvVariable: (id, patch) =>
     set((state) => ({
       envVariables: state.envVariables.map((v) => (v.id === id ? { ...v, ...patch } : v)),
+      envDirty: true,
     })),
 
   removeEnvVariable: (id) =>
     set((state) => ({
       envVariables: state.envVariables.filter((v) => v.id !== id),
+      envDirty: true,
     })),
 
   addCollectionRequest: (req) =>
@@ -333,6 +547,168 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       });
     } catch (err) {
       set({ vaultError: err instanceof Error ? err.message : String(err) });
+    }
+  },
+
+  refreshTeamVault: async () => {
+    try {
+      const status = await teamVaultStatus();
+      let teamVaultSecrets: VaultSecretEntry[] = [];
+      if (status.unlocked) {
+        teamVaultSecrets = await teamVaultList();
+      }
+      set({ teamVault: status, teamVaultSecrets, teamVaultError: null });
+    } catch (err) {
+      set({ teamVaultError: toErrorMessage(err) });
+    }
+  },
+
+  createTeamVault: async (passphrase) => {
+    set({ teamVaultError: null });
+    try {
+      const status = await teamVaultCreate(passphrase);
+      const teamVaultSecrets = status.unlocked ? await teamVaultList() : [];
+      set({ teamVault: status, teamVaultSecrets, teamVaultError: null });
+    } catch (err) {
+      set({ teamVaultError: toErrorMessage(err) });
+    }
+  },
+
+  unlockTeamVault: async (passphrase) => {
+    set({ teamVaultError: null });
+    try {
+      const status = await teamVaultUnlock(passphrase);
+      const teamVaultSecrets = status.unlocked ? await teamVaultList() : [];
+      set({ teamVault: status, teamVaultSecrets, teamVaultError: null });
+    } catch (err) {
+      set({ teamVaultError: toErrorMessage(err) });
+    }
+  },
+
+  lockTeamVault: async () => {
+    set({ teamVaultError: null });
+    try {
+      const status = await teamVaultLock();
+      set({ teamVault: status, teamVaultSecrets: [], teamVaultError: null });
+    } catch (err) {
+      set({ teamVaultError: toErrorMessage(err) });
+    }
+  },
+
+  saveTeamVaultSecret: async (name, value) => {
+    set({ teamVaultError: null });
+    try {
+      const entry = await teamVaultSetSecret(name, value);
+      set((state) => {
+        const next = [
+          ...state.teamVaultSecrets.filter((s) => s.name !== entry.name),
+          entry,
+        ].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+        return {
+          teamVaultSecrets: next,
+          teamVault: {
+            ...state.teamVault,
+            exists: true,
+            unlocked: true,
+            secretNames: next.map((s) => s.name),
+          },
+          teamVaultError: null,
+        };
+      });
+    } catch (err) {
+      set({ teamVaultError: toErrorMessage(err) });
+    }
+  },
+
+  removeTeamVaultSecret: async (name) => {
+    set({ teamVaultError: null });
+    try {
+      await teamVaultDeleteSecret(name);
+      set((state) => {
+        const next = state.teamVaultSecrets.filter((s) => s.name !== name);
+        return {
+          teamVaultSecrets: next,
+          teamVault: {
+            ...state.teamVault,
+            secretNames: next.map((s) => s.name),
+          },
+          teamVaultError: null,
+        };
+      });
+    } catch (err) {
+      set({ teamVaultError: toErrorMessage(err) });
+    }
+  },
+
+  exportBundle: async (outputPath, includeVault) => {
+    set({ bundleBusy: true, bundleMessage: null, bundleError: null });
+    try {
+      const summary = await exportTeamBundle({ outputPath, includeVault });
+      set({
+        bundleBusy: false,
+        bundleError: null,
+        bundleMessage: `Exported ${summary.fileCount} files (vault: ${summary.includedVault ? "included" : "excluded"}) -> ${summary.path} (${summary.bytes} bytes)`,
+      });
+    } catch (err) {
+      set({ bundleBusy: false, bundleMessage: null, bundleError: toErrorMessage(err) });
+    }
+  },
+
+  importBundle: async (inputPath, includeVault, overwriteVault) => {
+    set({ bundleBusy: true, bundleMessage: null, bundleError: null });
+    try {
+      const summary = await importTeamBundle({ inputPath, includeVault, overwriteVault });
+      const vaultNote = summary.vaultImported
+        ? "; vault imported"
+        : summary.vaultSkippedExisting
+          ? "; vault skipped (already exists)"
+          : "; vault not imported";
+      set((state) => ({
+        bundleBusy: false,
+        bundleError: null,
+        bundleMessage: `Imported ${summary.fileCount} files -> ${summary.path} (${summary.bytes} bytes)${vaultNote}`,
+        ...(summary.vaultImported
+          ? {
+              teamVault: {
+                exists: true,
+                unlocked: false,
+                path: state.teamVault.path ?? DEFAULT_TEAM_VAULT_PATH,
+                secretNames: [],
+              },
+              teamVaultSecrets: [],
+            }
+          : {}),
+      }));
+
+      // The import may have replaced workspace files (environments, collections,
+      // workspace.yaml / ai_policy): refresh frontend state from the backend.
+      // Refresh failures are isolated so the import success result is preserved.
+      const workspacePath = get().workspace.path;
+      const refreshes: Array<Promise<unknown>> = [
+        Promise.resolve().then(() => get().loadEnvironments()),
+        Promise.resolve().then(() => get().refreshTeamVault()),
+        Promise.resolve()
+          .then(() => listWorkspaceTree())
+          .then((tree) => {
+            if (Array.isArray(tree)) {
+              set({ tree });
+            }
+          }),
+      ];
+      if (workspacePath) {
+        refreshes.push(
+          Promise.resolve()
+            .then(() => openRadomeWorkspace(workspacePath))
+            .then((cfg) => {
+              if (isWorkspaceConfigDto(cfg)) {
+                set({ workspace: { ...cfg, path: workspacePath } });
+              }
+            }),
+        );
+      }
+      await Promise.allSettled(refreshes);
+    } catch (err) {
+      set({ bundleBusy: false, bundleMessage: null, bundleError: toErrorMessage(err) });
     }
   },
 

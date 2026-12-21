@@ -1,0 +1,22 @@
+schema_version: 1
+id: req_01JDEMO0000000000000000013
+name: Binary Body (Body tab)
+protocol: http
+sort_order: 11
+tags:
+  - sandbox
+  - body
+  - binary
+http:
+  method: POST
+  url: "{{ env.BASE_URL }}/echo"
+  headers:
+    - name: Accept
+      value: application/json
+      enabled: true
+assertions:
+  - target: status_eq
+    expected: 200
+  - target: json_path_eq
+    path: $.ok
+    expected: true

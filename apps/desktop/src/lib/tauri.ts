@@ -4,8 +4,10 @@ import type {
   AiSendArgs,
   AiSendResult,
   CollectionNode,
+  EnvironmentDto,
   ExecuteHttpArgs,
   ExecutionSummary,
+  ExportTeamBundleArgs,
   GitWorkspaceStatus,
   GraphQlRequestArgs,
   GraphQlSchemaSummary,
@@ -13,6 +15,7 @@ import type {
   GrpcRequestArgs,
   ImportCollectionResult,
   ImportFormat,
+  ImportTeamBundleArgs,
   McpServerConfig,
   McpToolCallResult,
   McpToolInfo,
@@ -25,9 +28,12 @@ import type {
   ScrubPreviewArgs,
   ScrubPreviewDto,
   SseEventItem,
+  TeamBundleSummary,
+  TeamVaultStatus,
   TimingBreakdown,
   VaultSecretEntry,
   WorkspaceConfigDto,
+  WorkspaceEnvironmentsDto,
   WsMessageItem,
 } from "./types";
 
@@ -35,8 +41,10 @@ export type {
   AiSendArgs,
   AiSendResult,
   CollectionNode,
+  EnvironmentDto,
   ExecuteHttpArgs,
   ExecutionSummary,
+  ExportTeamBundleArgs,
   GitWorkspaceStatus,
   GraphQlRequestArgs,
   GraphQlSchemaSummary,
@@ -44,6 +52,7 @@ export type {
   GrpcRequestArgs,
   ImportCollectionResult,
   ImportFormat,
+  ImportTeamBundleArgs,
   McpServerConfig,
   McpToolCallResult,
   McpToolInfo,
@@ -56,9 +65,12 @@ export type {
   ScrubPreviewArgs,
   ScrubPreviewDto,
   SseEventItem,
+  TeamBundleSummary,
+  TeamVaultStatus,
   TimingBreakdown,
   VaultSecretEntry,
   WorkspaceConfigDto,
+  WorkspaceEnvironmentsDto,
   WsMessageItem,
 };
 
@@ -221,6 +233,96 @@ export async function deleteVaultSecret(name: string): Promise<void> {
     return getMockBackend().deleteVaultSecret(name);
   }
   return invoke<void>("delete_vault_secret", { name });
+}
+
+export async function loadWorkspaceEnvironments(): Promise<WorkspaceEnvironmentsDto> {
+  if (import.meta.env.DEV && isDevMockActive()) {
+    return getMockBackend().loadWorkspaceEnvironments();
+  }
+  return invoke<WorkspaceEnvironmentsDto>("load_workspace_environments");
+}
+
+export async function saveWorkspaceEnvironment(
+  name: string,
+  variables: Record<string, string>,
+): Promise<EnvironmentDto> {
+  if (import.meta.env.DEV && isDevMockActive()) {
+    return getMockBackend().saveWorkspaceEnvironment(name, variables);
+  }
+  return invoke<EnvironmentDto>("save_workspace_environment", { name, variables });
+}
+
+export async function setActiveEnvironment(name: string): Promise<WorkspaceEnvironmentsDto> {
+  if (import.meta.env.DEV && isDevMockActive()) {
+    return getMockBackend().setActiveEnvironment(name);
+  }
+  return invoke<WorkspaceEnvironmentsDto>("set_active_environment", { name });
+}
+
+export async function teamVaultStatus(): Promise<TeamVaultStatus> {
+  if (import.meta.env.DEV && isDevMockActive()) {
+    return getMockBackend().teamVaultStatus();
+  }
+  return invoke<TeamVaultStatus>("team_vault_status");
+}
+
+export async function teamVaultCreate(passphrase: string): Promise<TeamVaultStatus> {
+  if (import.meta.env.DEV && isDevMockActive()) {
+    return getMockBackend().teamVaultCreate(passphrase);
+  }
+  return invoke<TeamVaultStatus>("team_vault_create", { passphrase });
+}
+
+export async function teamVaultUnlock(passphrase: string): Promise<TeamVaultStatus> {
+  if (import.meta.env.DEV && isDevMockActive()) {
+    return getMockBackend().teamVaultUnlock(passphrase);
+  }
+  return invoke<TeamVaultStatus>("team_vault_unlock", { passphrase });
+}
+
+export async function teamVaultLock(): Promise<TeamVaultStatus> {
+  if (import.meta.env.DEV && isDevMockActive()) {
+    return getMockBackend().teamVaultLock();
+  }
+  return invoke<TeamVaultStatus>("team_vault_lock");
+}
+
+export async function teamVaultList(): Promise<VaultSecretEntry[]> {
+  if (import.meta.env.DEV && isDevMockActive()) {
+    return getMockBackend().teamVaultList();
+  }
+  return invoke<VaultSecretEntry[]>("team_vault_list");
+}
+
+export async function teamVaultSetSecret(
+  name: string,
+  value: string,
+): Promise<VaultSecretEntry> {
+  if (import.meta.env.DEV && isDevMockActive()) {
+    return getMockBackend().teamVaultSetSecret(name, value);
+  }
+  return invoke<VaultSecretEntry>("team_vault_set_secret", { name, value });
+}
+
+export async function teamVaultDeleteSecret(name: string): Promise<void> {
+  if (import.meta.env.DEV && isDevMockActive()) {
+    return getMockBackend().teamVaultDeleteSecret(name);
+  }
+  return invoke<void>("team_vault_delete_secret", { name });
+}
+
+export async function exportTeamBundle(args: ExportTeamBundleArgs): Promise<TeamBundleSummary> {
+  if (import.meta.env.DEV && isDevMockActive()) {
+    return getMockBackend().exportTeamBundle(args);
+  }
+  return invoke<TeamBundleSummary>("export_team_bundle", { args });
+}
+
+export async function importTeamBundle(args: ImportTeamBundleArgs): Promise<TeamBundleSummary> {
+  if (import.meta.env.DEV && isDevMockActive()) {
+    return getMockBackend().importTeamBundle(args);
+  }
+  return invoke<TeamBundleSummary>("import_team_bundle", { args });
 }
 
 export async function executeGraphQlRequest(

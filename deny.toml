@@ -2,6 +2,21 @@
 # Checked in CI by the `cargo-deny` job (`cargo deny check`), both for the root
 # Cargo workspace and for `apps/desktop/src-tauri` (excluded from the workspace,
 # checked via `--manifest-path apps/desktop/src-tauri/Cargo.toml`).
+#
+# License policy: permissive licenses only, plus MPL-2.0 as a weak-copyleft
+# exception for unmodified dependencies (file-level obligations apply if a
+# covered file is modified and distributed). Prohibited families: GPL-2.0,
+# GPL-3.0, AGPL-3.0, LGPL-2.1, LGPL-3.0, SSPL-1.0, EUPL-1.2, BUSL-1.1,
+# Elastic-2.0, CC-BY-4.0, CC-BY-SA-4.0, CC-BY-NC-4.0 and any other license not
+# listed in `allow`.
+#
+# Schema note (cargo-deny 0.22.3): the `[licenses] deny` and
+# `[licenses] unlicensed` keys were removed in cargo-deny 0.22 (see
+# https://github.com/EmbarkStudios/cargo-deny/pull/611). Every license is now
+# denied unless it is explicitly listed in `allow`, and unlicensed crates fail
+# the check unless a `clarify` entry is provided. This is equivalent to (and
+# stricter than) an explicit deny list plus `unlicensed = "deny"`: prohibited
+# licenses and unlicensed crates are rejected by default.
 
 [advisories]
 # Fail on yanked crate versions.
@@ -12,8 +27,8 @@ ignore = []
 [licenses]
 # Require high confidence when inferring a license from license text.
 confidence-threshold = 0.9
-# Permissive / common OSS licenses covering the current dependency tree.
-# A new dependency must use a license from this allow list.
+# Explicit permissive allowlist. Anything not listed here is denied.
+# MPL-2.0 is allowed only for unmodified dependencies; see docs/LEGAL_COMPLIANCE.md.
 allow = [
     "MIT",
     "Apache-2.0",
@@ -32,6 +47,9 @@ allow = [
     "CDLA-Permissive-2.0",
     "OpenSSL",
 ]
+# Keep the default (warn) so unused allowlist entries stay visible and are not
+# silently hidden.
+unused-allowed-license = "warn"
 
 [bans]
 # Report duplicate crate versions as warnings instead of failing.

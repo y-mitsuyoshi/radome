@@ -1,0 +1,21 @@
+schema_version: 1
+id: req_01JDEMO0000000000000000009
+name: SVG Security Preview
+protocol: http
+sort_order: 7
+tags:
+  - sandbox
+  - image
+  - security
+http:
+  method: GET
+  url: "{{ env.BASE_URL }}/image.svg"
+  headers:
+    - name: Accept
+      value: image/svg+xml
+      enabled: true
+assertions:
+  - target: status_eq
+    expected: 200
+  - target: body_contains
+    needle: "<svg"

@@ -257,18 +257,15 @@ impl TemplateContext {
         }
         let req_id = self.eval_arg(&args[0], env_map, ad_hoc_lookup, depth)?;
         let path = self.eval_arg(&args[1], env_map, ad_hoc_lookup, depth)?;
+        // Never interpolate resolved argument values (which may originate from
+        // secrets) into error messages.
         let response = self.chain_responses.get(req_id.as_str()).ok_or_else(|| {
-            CoreError::TemplateError(format!(
-                "chain response not found for request '{}'",
-                req_id.as_str()
-            ))
+            CoreError::TemplateError(
+                "chain response not found for referenced request id".to_owned(),
+            )
         })?;
         let extracted = extract_json_path(response, path.as_str()).ok_or_else(|| {
-            CoreError::TemplateError(format!(
-                "json path '{}' not found in response '{}'",
-                path.as_str(),
-                req_id.as_str()
-            ))
+            CoreError::TemplateError("json path not found in referenced chain response".to_owned())
         })?;
         Ok(SecretString::new(json_value_to_string(extracted)?))
     }
@@ -296,10 +293,11 @@ impl TemplateContext {
                 "ms" | "millis" | "milliseconds" => {
                     (now.unix_timestamp_nanos() / 1_000_000).to_string()
                 }
-                other => {
-                    return Err(CoreError::TemplateError(format!(
-                        "unsupported timestamp() unit: {other}"
-                    )));
+                _ => {
+                    return Err(CoreError::TemplateError(
+                        "unsupported timestamp() unit; expected one of: s, sec, seconds, ms, millis, milliseconds"
+                            .to_owned(),
+                    ));
                 }
             }
         } else {
@@ -652,9 +650,9 @@ fn format_now(dt: OffsetDateTime, format_name: &str) -> Result<String, CoreError
             u8::from(utc.month()),
             utc.day()
         )),
-        other => Err(CoreError::TemplateError(format!(
-            "unsupported now() format: {other}"
-        ))),
+        _ => Err(CoreError::TemplateError(
+            "unsupported now() format; expected one of: iso8601, rfc3339, date".to_owned(),
+        )),
     }
 }
 
@@ -905,5 +903,33 @@ mod tests {
         // Dependency extractor also bounds recursion safely without stack overflow.
         let deps = extract_chain_dependencies(&template);
         assert_eq!(deps, Vec::<String>::new());
+    }
+
+    #[test]
+    fn template_errors_do_not_embed_resolved_secret_values() {
+        let marker = "SUPER_SECRET_TEMPLATE_VALUE_42";
+        let ctx = TemplateContext::new()
+            .with_secret("CHAIN_REQ", SecretString::new(format!("req_{marker}")))
+            .with_secret("CHAIN_PATH", SecretString::new(format!("$.{marker}")))
+            .with_secret("TIME_UNIT", SecretString::new(marker.to_owned()))
+            .with_chain_response("login", serde_json::json!({ "data": { "id": 1 } }));
+
+        for template in [
+            "{{ chain(secret.CHAIN_REQ, '$.id') }}",
+            "{{ chain('login', secret.CHAIN_PATH) }}",
+            "{{ timestamp(secret.TIME_UNIT) }}",
+            "{{ now(secret.TIME_UNIT) }}",
+        ] {
+            let err = ctx.render(template).unwrap_err();
+            let message = err.to_string();
+            assert!(
+                matches!(&err, CoreError::TemplateError(_)),
+                "expected TemplateError for {template}, got {err:?}"
+            );
+            assert!(
+                !message.contains(marker),
+                "template error for {template} leaked resolved secret: {message}"
+            );
+        }
     }
 }
