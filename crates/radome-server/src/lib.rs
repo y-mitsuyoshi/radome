@@ -3,6 +3,14 @@
 //! Serves the unmodified production `apps/desktop/dist` bundle while injecting a
 //! runtime-only `window.__TAURI_INTERNALS__` shim on `index.html` responses that
 //! dispatches all 28 Tauri IPC commands to the real `radome-app-core` Rust backend.
+//!
+//! Security model: the binary binds to loopback by default (`127.0.0.1:1420`,
+//! overridable through `RADOME_BIND` for containerized demos), and every route
+//! enforces a loopback `Host` allowlist (`localhost`, `127.0.0.1`, `[::1]`) to
+//! block DNS-rebinding and non-loopback access. IPC routes additionally require
+//! the per-boot bridge token (constant-time compared), a same-origin
+//! `Sec-Fetch-Site` when present, and an allowlisted `Origin` host that matches
+//! `Host` when an `Origin` header is present.
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
@@ -11,9 +19,10 @@ use std::sync::Arc;
 
 use axum::Router;
 use axum::body::Body;
-use axum::extract::{DefaultBodyLimit, Path as AxumPath, Query, State};
+use axum::extract::{DefaultBodyLimit, Path as AxumPath, Query, Request, State};
 use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE, HOST, ORIGIN};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, Uri};
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use radome_app_core::{
@@ -35,6 +44,8 @@ use url::Url;
 
 const BRIDGE_TOKEN_HEADER: &str = "x-radome-bridge-token";
 const SEC_FETCH_SITE_HEADER: &str = "sec-fetch-site";
+/// Loopback hostnames permitted in the `Host`/`Origin` headers of bridge requests.
+const ALLOWED_LOOPBACK_HOSTS: &[&str] = &["localhost", "127.0.0.1", "[::1]", "::1"];
 const MAX_IPC_BODY_BYTES: usize = 20 * 1024 * 1024;
 const DEMO_SEED_SECRET_NAME: &str = "DEMO_API_KEY";
 const DEMO_SEED_SECRET_VALUE: &str = "radome_demo_sk_9f8e7d6c5b4a3210";
@@ -153,6 +164,8 @@ impl ServerState {
 
 /// Builds the Axum router exposing healthz, runtime bridge JS, authenticated IPC,
 /// raw/range payload streaming, and path-traversal-guarded static asset serving.
+/// Every route (including the static/SPA fallback) is gated by the loopback `Host`
+/// allowlist middleware.
 pub fn build_router(state: Arc<ServerState>) -> Router {
     Router::new()
         .route("/healthz", get(healthz_handler))
@@ -165,6 +178,7 @@ pub fn build_router(state: Arc<ServerState>) -> Router {
         .route("/", get(index_handler))
         .fallback(get(static_or_spa_handler))
         .with_state(state)
+        .layer(middleware::from_fn(enforce_loopback_host))
 }
 
 fn generate_bridge_token() -> String {
@@ -188,11 +202,52 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-fn normalize_host_header(host: &str, scheme: &str) -> Option<String> {
-    let parsed = Url::parse(&format!("{scheme}://{host}/")).ok()?;
+/// Parses a `Host` header value (`host`, `host:port`, `[::1]`, `[::1]:port`) into a
+/// lowercase hostname and port. Rejects userinfo/path/query/fragment/whitespace/control
+/// characters so crafted values cannot be reinterpreted by the URL parser.
+fn parse_host_authority(host_header: &str, scheme: &str) -> Option<(String, u16)> {
+    let trimmed = host_header.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().any(|ch| {
+            ch.is_control() || ch.is_whitespace() || matches!(ch, '@' | '/' | '\\' | '?' | '#')
+        })
+    {
+        return None;
+    }
+    let parsed = Url::parse(&format!("{scheme}://{trimmed}/")).ok()?;
     let host_part = parsed.host_str()?.to_ascii_lowercase();
     let port = parsed.port_or_known_default()?;
+    Some((host_part, port))
+}
+
+fn is_allowed_loopback_host(host: &str) -> bool {
+    ALLOWED_LOOPBACK_HOSTS.contains(&host)
+}
+
+fn normalize_host_header(host: &str, scheme: &str) -> Option<String> {
+    let (host_part, port) = parse_host_authority(host, scheme)?;
     Some(format!("{host_part}:{port}"))
+}
+
+/// Global middleware enforcing the loopback `Host` allowlist on every route.
+async fn enforce_loopback_host(request: Request, next: Next) -> Response {
+    let Some(host_header) = request
+        .headers()
+        .get(HOST)
+        .and_then(|value| value.to_str().ok())
+    else {
+        return text_error_response(StatusCode::FORBIDDEN, "missing or invalid Host header");
+    };
+    let Some((host_name, _port)) = parse_host_authority(host_header, "http") else {
+        return text_error_response(StatusCode::FORBIDDEN, "invalid Host header");
+    };
+    if !is_allowed_loopback_host(&host_name) {
+        return text_error_response(
+            StatusCode::FORBIDDEN,
+            "Host header is not an allowed loopback host",
+        );
+    }
+    next.run(request).await
 }
 
 fn verify_ipc_request(
@@ -212,6 +267,24 @@ fn verify_ipc_request(
         return Err((
             StatusCode::FORBIDDEN,
             "invalid X-Radome-Bridge-Token".to_owned(),
+        ));
+    }
+
+    let host_header = headers
+        .get(HOST)
+        .and_then(|v| v.to_str().ok())
+        .ok_or_else(|| {
+            (
+                StatusCode::FORBIDDEN,
+                "missing or invalid Host header".to_owned(),
+            )
+        })?;
+    let (host_name, _host_port) = parse_host_authority(host_header, "http")
+        .ok_or_else(|| (StatusCode::FORBIDDEN, "invalid Host header".to_owned()))?;
+    if !is_allowed_loopback_host(&host_name) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            format!("IPC Host {host_name} is not an allowed loopback host"),
         ));
     }
 
@@ -242,20 +315,17 @@ fn verify_ipc_request(
             .host_str()
             .ok_or_else(|| (StatusCode::FORBIDDEN, "Origin missing host".to_owned()))?
             .to_ascii_lowercase();
+        if !is_allowed_loopback_host(&origin_host) {
+            return Err((
+                StatusCode::FORBIDDEN,
+                format!("IPC Origin host {origin_host} is not an allowed loopback host"),
+            ));
+        }
         let origin_port = origin_url
             .port_or_known_default()
             .ok_or_else(|| (StatusCode::FORBIDDEN, "Origin missing port".to_owned()))?;
         let origin_authority = format!("{origin_host}:{origin_port}");
 
-        let host_header = headers
-            .get(HOST)
-            .and_then(|v| v.to_str().ok())
-            .ok_or_else(|| {
-                (
-                    StatusCode::FORBIDDEN,
-                    "Host header required when Origin is present".to_owned(),
-                )
-            })?;
         let host_authority = normalize_host_header(host_header, scheme)
             .ok_or_else(|| (StatusCode::FORBIDDEN, "invalid Host header".to_owned()))?;
         if origin_authority != host_authority {
@@ -1337,5 +1407,202 @@ mod tests {
             .unwrap();
         assert_eq!(mig_resp["detectedFormat"], "curl");
         assert_eq!(mig_resp["detectedSecrets"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn parse_host_authority_accepts_loopback_forms_and_rejects_crafted_values() {
+        assert_eq!(
+            parse_host_authority("localhost:1420", "http"),
+            Some(("localhost".to_owned(), 1420))
+        );
+        assert_eq!(
+            parse_host_authority("127.0.0.1:1420", "http"),
+            Some(("127.0.0.1".to_owned(), 1420))
+        );
+        assert_eq!(
+            parse_host_authority("[::1]:1420", "http"),
+            Some(("[::1]".to_owned(), 1420))
+        );
+        assert!(is_allowed_loopback_host("localhost"));
+        assert!(is_allowed_loopback_host("127.0.0.1"));
+        assert!(is_allowed_loopback_host("[::1]"));
+        assert!(is_allowed_loopback_host("::1"));
+        assert!(!is_allowed_loopback_host("evil.example"));
+        assert!(!is_allowed_loopback_host("localhost.evil.example"));
+        for bad in [
+            "",
+            "evil.example",
+            "evil@localhost",
+            "localhost/evil",
+            "localhost\\evil",
+            "localhost?x",
+            "localhost#x",
+            "localhost:notaport",
+            "127.0.0.1:99999",
+            "localhost evil",
+        ] {
+            if let Some((host, _port)) = parse_host_authority(bad, "http") {
+                assert!(
+                    !is_allowed_loopback_host(&host),
+                    "crafted Host {bad:?} was parsed as loopback host {host:?}"
+                );
+            }
+        }
+        assert_eq!(parse_host_authority("", "http"), None);
+        assert_eq!(parse_host_authority("localhost:notaport", "http"), None);
+        assert_eq!(parse_host_authority("localhost/evil", "http"), None);
+        assert_eq!(parse_host_authority("evil@localhost", "http"), None);
+    }
+
+    #[test]
+    fn verify_ipc_request_requires_allowlisted_host_and_origin() {
+        let token = "test-token";
+        let mut headers = HeaderMap::new();
+        headers.insert(BRIDGE_TOKEN_HEADER, HeaderValue::from_static("test-token"));
+
+        // Missing Host is rejected even with a valid token.
+        assert_eq!(
+            verify_ipc_request(&headers, token).unwrap_err().0,
+            StatusCode::FORBIDDEN
+        );
+
+        headers.insert(HOST, HeaderValue::from_static("127.0.0.1:1420"));
+        assert!(verify_ipc_request(&headers, token).is_ok());
+
+        headers.insert(HOST, HeaderValue::from_static("evil.example:1420"));
+        assert_eq!(
+            verify_ipc_request(&headers, token).unwrap_err().0,
+            StatusCode::FORBIDDEN
+        );
+
+        // Loopback Host with a non-loopback Origin is rejected.
+        headers.insert(HOST, HeaderValue::from_static("localhost:1420"));
+        headers.insert(ORIGIN, HeaderValue::from_static("http://evil.example:1420"));
+        assert_eq!(
+            verify_ipc_request(&headers, token).unwrap_err().0,
+            StatusCode::FORBIDDEN
+        );
+
+        // Matching loopback Origin/Host passes.
+        headers.insert(ORIGIN, HeaderValue::from_static("http://localhost:1420"));
+        assert!(verify_ipc_request(&headers, token).is_ok());
+
+        // IPv6 loopback Origin/Host passes.
+        headers.insert(HOST, HeaderValue::from_static("[::1]:1420"));
+        headers.insert(ORIGIN, HeaderValue::from_static("http://[::1]:1420"));
+        assert!(verify_ipc_request(&headers, token).is_ok());
+
+        // Origin/Host mismatch on loopback ports is rejected.
+        headers.insert(ORIGIN, HeaderValue::from_static("http://localhost:1420"));
+        assert_eq!(
+            verify_ipc_request(&headers, token).unwrap_err().0,
+            StatusCode::FORBIDDEN
+        );
+
+        // Malformed Host is rejected.
+        headers.remove(ORIGIN);
+        headers.insert(HOST, HeaderValue::from_static("localhost:notaport"));
+        assert_eq!(
+            verify_ipc_request(&headers, token).unwrap_err().0,
+            StatusCode::FORBIDDEN
+        );
+    }
+
+    #[tokio::test]
+    async fn loopback_host_allowlist_blocks_non_loopback_hosts_on_all_routes() {
+        let dist = tempfile::tempdir().unwrap();
+        std::fs::write(dist.path().join("index.html"), "<html><head></head></html>").unwrap();
+        let (addr, token, _spill) = spawn_test_server(dist.path().to_path_buf(), None).await;
+        let client = reqwest::Client::new();
+        let port = addr.port();
+
+        // 1) Non-loopback Host on `/` is rejected before the token-injected HTML is served.
+        let evil_index = client
+            .get(format!("http://{addr}/"))
+            .header("Host", "evil.example")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(evil_index.status(), 403);
+        let evil_index_body = evil_index.text().await.unwrap();
+        assert!(!evil_index_body.contains(&token));
+
+        // 2) Non-loopback Host on healthz is rejected as well.
+        let evil_health = client
+            .get(format!("http://{addr}/healthz"))
+            .header("Host", "evil.example")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(evil_health.status(), 403);
+
+        // 3) Non-loopback Host with a valid token on IPC is rejected.
+        let evil_ipc = client
+            .post(format!("http://{addr}/__radome_ipc/list_vault_secrets"))
+            .header("Host", "evil.example")
+            .header("X-Radome-Bridge-Token", &token)
+            .body("{}")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(evil_ipc.status(), 403);
+
+        // 4) DNS-rebinding shape: Origin == Host == evil.example:<port> + same-origin is rejected.
+        let rebinding = client
+            .post(format!("http://{addr}/__radome_ipc/list_vault_secrets"))
+            .header("Host", format!("evil.example:{port}"))
+            .header("X-Radome-Bridge-Token", &token)
+            .header("Origin", format!("http://evil.example:{port}"))
+            .header("Sec-Fetch-Site", "same-origin")
+            .body("{}")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(rebinding.status(), 403);
+
+        // 5) Loopback Host aliases are accepted on normal routes.
+        for host in [
+            format!("localhost:{port}"),
+            format!("127.0.0.1:{port}"),
+            format!("[::1]:{port}"),
+        ] {
+            let ok_health = client
+                .get(format!("http://{addr}/healthz"))
+                .header("Host", &host)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                ok_health.status(),
+                200,
+                "expected loopback Host {host} to be allowed"
+            );
+        }
+
+        // 6) Normal loopback Host + matching Origin + valid token still works.
+        let ok_ipc = client
+            .post(format!("http://{addr}/__radome_ipc/list_vault_secrets"))
+            .header("Host", format!("localhost:{port}"))
+            .header("X-Radome-Bridge-Token", &token)
+            .header("Sec-Fetch-Site", "same-origin")
+            .header("Origin", format!("http://localhost:{port}"))
+            .body("{}")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok_ipc.status(), 200);
+
+        // 7) Loopback Host + non-loopback Origin is rejected even with a valid token.
+        let evil_origin = client
+            .post(format!("http://{addr}/__radome_ipc/list_vault_secrets"))
+            .header("Host", format!("127.0.0.1:{port}"))
+            .header("X-Radome-Bridge-Token", &token)
+            .header("Sec-Fetch-Site", "same-origin")
+            .header("Origin", "http://evil.example")
+            .body("{}")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(evil_origin.status(), 403);
     }
 }

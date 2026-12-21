@@ -12,6 +12,7 @@ import { Sidebar } from "./components/Sidebar";
 import { SplashScreen } from "./components/SplashScreen";
 import { ToolsDrawer } from "./components/ToolsDrawer";
 import { isProductionEnvName } from "./lib/responseUtils";
+import { applyThemeToDocument, nextTheme } from "./lib/themePreference";
 import { useI18n } from "./lib/useI18n";
 import { useRadomeStore } from "./store/useRadomeStore";
 import { useWorkspaceStore } from "./store/useWorkspaceStore";
@@ -68,6 +69,7 @@ export function App() {
     setAiDrawerOpen,
     setRunnerDrawerOpen,
     setSettingsModalOpen,
+    setTheme,
   } = useWorkspaceStore();
 
   const { locale, t } = useI18n();
@@ -89,14 +91,7 @@ export function App() {
   }, [locale]);
 
   useEffect(() => {
-    const html = document.documentElement;
-    if (theme === "light") {
-      html.classList.add("radome-light");
-      html.classList.remove("dark");
-    } else {
-      html.classList.remove("radome-light");
-      html.classList.add("dark");
-    }
+    applyThemeToDocument(theme);
   }, [theme]);
 
   const handleSaveActiveRequest = useCallback(async () => {
@@ -239,6 +234,17 @@ export function App() {
             className="whitespace-nowrap rounded border border-[#1F2B42] bg-[#141E33] px-2.5 py-1 text-slate-200 hover:bg-[#1B2840] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#22D3EE]/50"
           >
             {t("header.ai")}
+          </button>
+
+          <button
+            type="button"
+            data-testid="theme-toggle"
+            aria-label={theme === "dark" ? "Switch to light theme" : "Switch to dark theme"}
+            title={theme === "dark" ? "Switch to light theme" : "Switch to dark theme"}
+            onClick={() => setTheme(nextTheme(theme))}
+            className="whitespace-nowrap rounded border border-[#1F2B42] bg-[#141E33] px-2 py-1 text-xs text-slate-300 hover:bg-[#1B2840] hover:text-slate-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#22D3EE]/50"
+          >
+            {theme === "dark" ? "☀" : "☾"}
           </button>
 
           <button

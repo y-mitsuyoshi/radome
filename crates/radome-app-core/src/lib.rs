@@ -4773,6 +4773,63 @@ mod tests {
     }
 
     #[test]
+    fn team_vault_rejects_oversized_file_and_excessive_kdf_params() -> Result<(), String> {
+        let spill = std::env::temp_dir().join(format!("radome-vault-cap-spill-{}", Ulid::new()));
+        let ws = std::env::temp_dir().join(format!("radome-vault-cap-ws-{}", Ulid::new()));
+        let engine = HttpEngine::new(spill.clone()).map_err(|e| e.to_string())?;
+        let state = AppCoreState::new(engine);
+        state.init_workspace(ws.to_string_lossy().into_owned(), "VaultCaps")?;
+        let vault_path = ws.join(".radome").join("secrets.vault.enc");
+
+        let pass = zeroize::Zeroizing::new("pw".to_owned());
+        let vault = radome_crypto::EncryptedVault::create(
+            &pass,
+            radome_crypto::KdfParams {
+                memory_kib: 1_024,
+                iterations: 1,
+                parallelism: 1,
+            },
+        )
+        .map_err(|e| e.to_string())?;
+        let mut json: serde_json::Value =
+            serde_json::from_str(&vault.to_json().map_err(|e| e.to_string())?)
+                .map_err(|e| e.to_string())?;
+        json["kdf"] = serde_json::json!({
+            "memory_kib": 131_072,
+            "iterations": 4,
+            "parallelism": 4
+        });
+        std::fs::write(
+            &vault_path,
+            serde_json::to_string(&json).map_err(|e| e.to_string())?,
+        )
+        .map_err(|e| e.to_string())?;
+
+        let err = state.vault_unlock_or_init("pw".to_owned()).unwrap_err();
+        assert!(
+            err.contains("KDF parameters exceed"),
+            "unexpected error: {err}"
+        );
+        let rotate_err = state
+            .vault_rotate_passphrase("pw".to_owned(), "pw2".to_owned())
+            .unwrap_err();
+        assert!(
+            rotate_err.contains("KDF parameters exceed"),
+            "unexpected error: {rotate_err}"
+        );
+
+        let oversized =
+            vec![b'x'; usize::try_from(radome_crypto::MAX_VAULT_FILE_BYTES).unwrap() + 1];
+        std::fs::write(&vault_path, oversized).map_err(|e| e.to_string())?;
+        let err = state.vault_unlock_or_init("pw".to_owned()).unwrap_err();
+        assert!(err.contains("too large"), "unexpected error: {err}");
+
+        let _ = std::fs::remove_dir_all(&ws);
+        let _ = std::fs::remove_dir_all(&spill);
+        Ok(())
+    }
+
+    #[test]
     fn import_collection_accepts_auto_and_auth_supports_hawk_alg_oauth_and_gcp_ref()
     -> Result<(), String> {
         let auto_res = import_collection_standalone(

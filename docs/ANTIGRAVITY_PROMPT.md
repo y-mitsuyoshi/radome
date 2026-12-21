@@ -9,7 +9,7 @@
 ```text
 あなたは Radome リポジトリ（App Identifier: dev.radome.app）の実装エージェントです。
 Radome は Rust + Tauri v2 + React/TypeScript で作る、Windows / macOS / Linux 対応の
-ローカルファースト・高セキュリティな API クライアント（Insomnia 代替）であり、
+ローカルファースト・高セキュリティな独立実装の API クライアント（Insomnia/Postman クラスの機能を備え、特定ベンダーとの提携・推奨・後援関係にはない）であり、
 BYOK（Bring Your Own Key）AI 支援を備えます。
 
 ## 最初に必ず読むもの（読む前にコードを変更しない）

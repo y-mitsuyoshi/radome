@@ -2,6 +2,14 @@
   "name": "radome-desktop",
   "private": true,
   "version": "0.1.0",
+  "description": "Radome — local-first cross-platform API client",
+  "license": "Apache-2.0 OR MIT",
+  "author": "y-mitsuyoshi",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/y-mitsuyoshi/radome.git"
+  },
+  "homepage": "https://github.com/y-mitsuyoshi/radome",
   "type": "module",
   "scripts": {
     "dev": "vite",

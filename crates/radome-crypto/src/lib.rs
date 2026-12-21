@@ -23,6 +23,9 @@ use zeroize::Zeroizing;
 /// OS Keychain / Credential Manager service namespace for Radome.
 pub const KEYRING_SERVICE_NAME: &str = "dev.radome.app";
 
+/// Maximum encrypted vault file size accepted when reading from disk.
+pub const MAX_VAULT_FILE_BYTES: u64 = 4 * 1024 * 1024;
+
 const KEY_LEN: usize = 32;
 const NONCE_LEN: usize = 24;
 const SALT_LEN: usize = 16;
@@ -176,6 +179,7 @@ struct VaultFileFormat {
 ///
 /// Used both for team-shared `.radome/secrets.vault.enc` files and as the
 /// local encrypted fallback secret store on Linux environments without Secret Service.
+#[derive(Clone)]
 pub struct EncryptedVault {
     version: u32,
     kdf: KdfParams,
@@ -223,6 +227,12 @@ impl EncryptedVault {
 
     /// Loads and unlocks an existing vault file from disk.
     pub fn open(path: &Path, passphrase: &SecretString) -> Result<Self, CryptoError> {
+        let metadata = fs::metadata(path)?;
+        if metadata.len() > MAX_VAULT_FILE_BYTES {
+            return Err(CryptoError::InvalidFormat(format!(
+                "vault file exceeds maximum size of {MAX_VAULT_FILE_BYTES} bytes"
+            )));
+        }
         let raw = fs::read_to_string(path)?;
         Self::from_json(&raw, passphrase)
     }
@@ -719,6 +729,14 @@ pub fn hmac_sha256_hex(key: &[u8], data: &[u8]) -> String {
         let _ = write!(out, "{b:02x}");
     }
     out
+}
+
+/// Parses and validates the KDF parameters of an encrypted vault JSON file without
+/// deriving a key.
+pub fn vault_kdf_params_from_json(json: &str) -> Result<KdfParams, CryptoError> {
+    let file: VaultFileFormat = serde_json::from_str(json)?;
+    validate_kdf_params(file.kdf)?;
+    Ok(file.kdf)
 }
 
 fn validate_kdf_params(kdf: KdfParams) -> Result<(), CryptoError> {
@@ -1408,5 +1426,54 @@ mod tests {
             hmac_sha256_hex(b"Jefe", b"what do ya want for nothing?"),
             "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
         );
+    }
+
+    #[test]
+    fn open_rejects_vault_file_exceeding_max_size() {
+        let dir = std::env::temp_dir().join(format!(
+            "radome-crypto-oversize-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("secrets.vault.enc");
+        let oversized = vec![b'x'; usize::try_from(MAX_VAULT_FILE_BYTES).unwrap() + 1];
+        fs::write(&path, &oversized).unwrap();
+
+        let pass = Zeroizing::new("oversize-pass".to_owned());
+        let err = EncryptedVault::open(&path, &pass).unwrap_err();
+        match err {
+            CryptoError::InvalidFormat(msg) => {
+                assert!(
+                    msg.contains("exceeds maximum size"),
+                    "unexpected msg: {msg}"
+                );
+            }
+            other => panic!("expected InvalidFormat, got {other:?}"),
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn vault_kdf_params_from_json_reads_production_params_and_rejects_invalid() {
+        let pass = Zeroizing::new("kdf-prod-pass".to_owned());
+        let vault = EncryptedVault::create(&pass, KdfParams::PRODUCTION).unwrap();
+        let json = vault.to_json().unwrap();
+
+        let kdf = vault_kdf_params_from_json(&json).unwrap();
+        assert_eq!(kdf, KdfParams::PRODUCTION);
+
+        assert!(matches!(
+            vault_kdf_params_from_json("not-json").unwrap_err(),
+            CryptoError::Serde(_)
+        ));
+        assert!(matches!(
+            vault_kdf_params_from_json("{}").unwrap_err(),
+            CryptoError::Serde(_)
+        ));
     }
 }

@@ -21,7 +21,7 @@ async fn main() -> ExitCode {
 }
 
 async fn run() -> Result<(), String> {
-    let bind_addr = std::env::var("RADOME_BIND").unwrap_or_else(|_| "0.0.0.0:1420".to_owned());
+    let bind_addr = std::env::var("RADOME_BIND").unwrap_or_else(|_| "127.0.0.1:1420".to_owned());
     let dist_dir = std::env::var("RADOME_DIST_DIR")
         .map_or_else(|_| PathBuf::from("apps/desktop/dist"), PathBuf::from);
     let spill_dir = std::env::var("RADOME_SPILL_DIR").map_or_else(

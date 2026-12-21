@@ -34,6 +34,7 @@ import {
 } from "../lib/tauri";
 import { detectInitialLocale, type Locale } from "../lib/i18n";
 import { isProductionEnvName } from "../lib/responseUtils";
+import { initialTheme } from "../lib/themePreference";
 import type {
   AiProviderKind,
   AiSendResult,
@@ -367,7 +368,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   },
   workspaceReady: false,
   startupStatus: "",
-  theme: "dark",
+  theme: initialTheme(),
   locale: detectInitialLocale(),
   tree: [],
   sidebarFilter: "",

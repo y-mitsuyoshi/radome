@@ -260,12 +260,15 @@ impl SpillTempDir {
         let base = std::env::temp_dir();
         for _ in 0..32 {
             let candidate = base.join(format!("radome-cli-spill-{}", random_dir_token()));
-            let mut builder = DirBuilder::new();
             #[cfg(unix)]
-            {
+            let builder = {
                 use std::os::unix::fs::DirBuilderExt as _;
+                let mut builder = DirBuilder::new();
                 builder.mode(0o700);
-            }
+                builder
+            };
+            #[cfg(not(unix))]
+            let builder = DirBuilder::new();
             match builder.create(&candidate) {
                 Ok(()) => return Ok(Self { path: candidate }),
                 Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}

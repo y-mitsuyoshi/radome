@@ -12,6 +12,7 @@ Fast, local-first, security-hardened cross-platform API client (Windows / macOS 
 - Technical Architecture & Design: `docs/ARCHITECTURE.md`
 - Project Guardrails: `.agent/rules/guardrails.md`
 - Initial Specification Prompt: `docs/ANTIGRAVITY_PROMPT.md`
+- Documentation & Compliance: [LEGAL.md](LEGAL.md), [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md), [PRIVACY.md](PRIVACY.md), [SECURITY.md](SECURITY.md), [docs/LEGAL_COMPLIANCE.md](docs/LEGAL_COMPLIANCE.md), [docs/COMMERCIAL_READINESS.md](docs/COMMERCIAL_READINESS.md), [docs/DEPENDENCY_POLICY.md](docs/DEPENDENCY_POLICY.md), [docs/TEAM_SHARING.md](docs/TEAM_SHARING.md), [docs/PARITY_AUDIT.md](docs/PARITY_AUDIT.md)
 
 ## Repository Layout
 

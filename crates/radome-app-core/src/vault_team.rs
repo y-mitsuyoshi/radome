@@ -188,6 +188,16 @@ fn default_kdf_params() -> KdfParams {
     }
 }
 
+const MAX_TEAM_VAULT_MEMORY_KIB: u32 = 65_536;
+const MAX_TEAM_VAULT_ITERATIONS: u32 = 3;
+const MAX_TEAM_VAULT_PARALLELISM: u32 = 4;
+
+fn team_kdf_within_limits(kdf: KdfParams) -> bool {
+    kdf.memory_kib <= MAX_TEAM_VAULT_MEMORY_KIB
+        && kdf.iterations <= MAX_TEAM_VAULT_ITERATIONS
+        && kdf.parallelism <= MAX_TEAM_VAULT_PARALLELISM
+}
+
 impl AppCoreState {
     pub(crate) fn require_workspace_root(&self) -> Result<PathBuf, String> {
         let guard = self
@@ -197,6 +207,23 @@ impl AppCoreState {
         guard
             .clone()
             .ok_or_else(|| "no Radome workspace is currently open".to_owned())
+    }
+
+    fn ensure_radome_dir_usable(root: &Path) -> Result<(), String> {
+        let meta_dir = root.join(WORKSPACE_META_DIR);
+        match fs::symlink_metadata(&meta_dir) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(".radome directory must not be a symlink".to_owned());
+                }
+                if !meta.is_dir() {
+                    return Err(".radome path must be a directory".to_owned());
+                }
+                Ok(())
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(err.to_string()),
+        }
     }
 
     fn vault_file_path(&self) -> Result<Option<PathBuf>, String> {
@@ -244,11 +271,32 @@ impl AppCoreState {
             return Err("vault passphrase must not be empty".to_owned());
         }
         let root = self.require_workspace_root()?;
+        Self::ensure_radome_dir_usable(&root)?;
         let path = root.join(WORKSPACE_META_DIR).join(VAULT_FILENAME);
         let kdf = default_kdf_params();
 
-        let vault = if path.is_file() {
-            let opened = EncryptedVault::open(&path, &pass).map_err(|err| err.to_string())?;
+        let existing_meta = match fs::symlink_metadata(&path) {
+            Ok(meta) => Some(meta),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+            Err(err) => return Err(err.to_string()),
+        };
+        let vault = if let Some(meta) = existing_meta {
+            if meta.file_type().is_symlink() {
+                return Err("team vault file must not be a symlink".to_owned());
+            }
+            if !meta.is_file() {
+                return Err("team vault file must be a regular file".to_owned());
+            }
+            if meta.len() > radome_crypto::MAX_VAULT_FILE_BYTES {
+                return Err("team vault file is too large".to_owned());
+            }
+            let raw = fs::read_to_string(&path).map_err(|err| err.to_string())?;
+            let file_kdf = radome_crypto::vault_kdf_params_from_json(&raw)
+                .map_err(|err| format!("invalid passphrase or corrupted vault: {err}"))?;
+            if !team_kdf_within_limits(file_kdf) {
+                return Err("team vault KDF parameters exceed supported limits".to_owned());
+            }
+            let opened = EncryptedVault::from_json(&raw, &pass).map_err(|err| err.to_string())?;
             // Hydrate in-memory zeroized secret store from decrypted vault entries.
             let now = now_rfc3339();
             let mut hydrated: BTreeMap<String, StoredVaultSecret> = BTreeMap::new();
@@ -322,11 +370,33 @@ impl AppCoreState {
             return Err("both currentPassphrase and newPassphrase must be non-empty".to_owned());
         }
         let root = self.require_workspace_root()?;
+        Self::ensure_radome_dir_usable(&root)?;
         let path = root.join(WORKSPACE_META_DIR).join(VAULT_FILENAME);
-        if !path.is_file() {
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Err(
+                    "encrypted vault file does not exist yet; initialize it first".to_owned(),
+                );
+            }
+            Err(err) => return Err(err.to_string()),
+        };
+        if meta.file_type().is_symlink() {
+            return Err("team vault file must not be a symlink".to_owned());
+        }
+        if !meta.is_file() {
             return Err("encrypted vault file does not exist yet; initialize it first".to_owned());
         }
-        let old_vault = EncryptedVault::open(&path, &current).map_err(|err| err.to_string())?;
+        if meta.len() > radome_crypto::MAX_VAULT_FILE_BYTES {
+            return Err("team vault file is too large".to_owned());
+        }
+        let raw = fs::read_to_string(&path).map_err(|err| err.to_string())?;
+        let current_kdf = radome_crypto::vault_kdf_params_from_json(&raw)
+            .map_err(|err| format!("invalid passphrase or corrupted vault: {err}"))?;
+        if !team_kdf_within_limits(current_kdf) {
+            return Err("team vault KDF parameters exceed supported limits".to_owned());
+        }
+        let old_vault = EncryptedVault::from_json(&raw, &current).map_err(|err| err.to_string())?;
         let kdf = default_kdf_params();
         let mut rotated = EncryptedVault::create(&next, kdf).map_err(|err| err.to_string())?;
         let mut refreshed: BTreeMap<String, StoredVaultSecret> = BTreeMap::new();
@@ -376,8 +446,10 @@ impl AppCoreState {
             .write()
             .map_err(|_| "failed to acquire unlocked vault write lock".to_owned())?;
         if let Some(slot) = slot_guard.as_mut() {
-            slot.vault.set(key, value).map_err(|err| err.to_string())?;
-            slot.vault.save(&slot.path).map_err(|err| err.to_string())?;
+            let mut updated = slot.vault.clone();
+            updated.set(key, value).map_err(|err| err.to_string())?;
+            updated.save(&slot.path).map_err(|err| err.to_string())?;
+            slot.vault = updated;
         }
         Ok(())
     }
@@ -387,10 +459,13 @@ impl AppCoreState {
             .unlocked_vault
             .write()
             .map_err(|_| "failed to acquire unlocked vault write lock".to_owned())?;
-        if let Some(slot) = slot_guard.as_mut()
-            && slot.vault.remove(key)
-        {
-            slot.vault.save(&slot.path).map_err(|err| err.to_string())?;
+        if let Some(slot) = slot_guard.as_mut() {
+            let mut updated = slot.vault.clone();
+            let removed = updated.remove(key);
+            if removed {
+                updated.save(&slot.path).map_err(|err| err.to_string())?;
+                slot.vault = updated;
+            }
         }
         Ok(())
     }
@@ -595,6 +670,7 @@ impl AppCoreState {
             ));
         }
         let root = self.require_workspace_root()?;
+        Self::ensure_radome_dir_usable(&root)?;
         let stored_ai = self.stored_ai_policy()?;
         let payload: TeamBundlePayload = serde_json::from_str(bundle_json)
             .map_err(|err| format!("invalid team bundle JSON: {err}"))?;
