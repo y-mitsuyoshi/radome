@@ -1,4 +1,5 @@
 import { create } from "zustand";
+import { useRadomeStore } from "./useRadomeStore";
 import {
   applyMigration,
   createWorkspaceFolder,
@@ -713,7 +714,12 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       template !== undefined
         ? await initRadomeWorkspace(path, name, template)
         : await initRadomeWorkspace(path, name);
-    set({ workspace: { ...cfg, path: cfg.path ?? path } });
+    useRadomeStore.getState().resetForWorkspaceChange();
+    set({
+      workspace: { ...cfg, path: cfg.path ?? path },
+      runtimeEnvOverrides: {},
+      revealedSecrets: {},
+    });
     await Promise.allSettled([
       (async () => {
         const tree = await listWorkspaceTree();
@@ -723,7 +729,18 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       get().refreshVaultStatus(),
       get().refreshTeamPolicy(),
       get().refreshWorkspaces(),
+      get().refreshGlobalVariables(),
     ]);
+    const envs = get().environments;
+    if (envs.length > 0 && !envs.some((e) => e.name === get().activeEnv)) {
+      set({
+        activeEnv:
+          envs.find((e) => e.name === "sandbox")?.name ??
+          envs.find((e) => !e.isProduction)?.name ??
+          envs[0]?.name ??
+          "base",
+      });
+    }
   },
 
   updateActiveWorkspaceConfig: async (args) => {
@@ -737,14 +754,31 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
 
   openWorkspace: async (path) => {
     const cfg = await openRadomeWorkspace(path);
+    useRadomeStore.getState().resetForWorkspaceChange();
     const tree = await listWorkspaceTree();
-    set({ workspace: { ...cfg, path: cfg.path ?? path }, tree });
+    set({
+      workspace: { ...cfg, path: cfg.path ?? path },
+      tree,
+      runtimeEnvOverrides: {},
+      revealedSecrets: {},
+    });
     await Promise.allSettled([
       get().refreshEnvironments(),
       get().refreshVaultStatus(),
       get().refreshTeamPolicy(),
       get().refreshWorkspaces(),
+      get().refreshGlobalVariables(),
     ]);
+    const envs = get().environments;
+    if (envs.length > 0 && !envs.some((e) => e.name === get().activeEnv)) {
+      set({
+        activeEnv:
+          envs.find((e) => e.name === "sandbox")?.name ??
+          envs.find((e) => !e.isProduction)?.name ??
+          envs[0]?.name ??
+          "base",
+      });
+    }
   },
 
   refreshWorkspaces: async () => {

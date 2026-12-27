@@ -72,6 +72,7 @@ export function App() {
     wsConfig,
     sseConfig,
     mcpConfig,
+    inheritedFromFolder,
     openNewTab,
     switchTab,
     closeTab,
@@ -175,7 +176,12 @@ export function App() {
         binaryFilePath: bodyMode === "binary" ? binaryFilePath || binaryFileName || undefined : undefined,
         binaryFileName: bodyMode === "binary" ? binaryFileName || undefined : undefined,
         binaryContentType: bodyMode === "binary" ? binaryContentType || undefined : undefined,
-        auth: auth.type !== "none" ? auth : undefined,
+        auth:
+          auth.type === "inherit"
+            ? undefined
+            : auth.type !== "none" || Boolean(inheritedFromFolder?.auth?.scheme)
+              ? auth
+              : undefined,
         assertions,
         preScript,
         postScript,
@@ -246,6 +252,7 @@ export function App() {
       binaryFileName,
       binaryContentType,
       auth,
+      inheritedFromFolder,
       assertions,
       preScript,
       postScript,
@@ -300,6 +307,30 @@ export function App() {
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
+      const target = event.target as HTMLElement | null;
+      if (event.defaultPrevented || event.repeat) return;
+      if (
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.tagName === "SELECT" ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      const ws = useWorkspaceStore.getState();
+      const overlayOpen =
+        ws.commandPaletteOpen ||
+        ws.envDrawerOpen ||
+        ws.toolsDrawerOpen ||
+        ws.aiDrawerOpen ||
+        ws.migrationModalOpen ||
+        ws.runnerDrawerOpen ||
+        ws.settingsModalOpen ||
+        ws.workspaceManagerOpen ||
+        Boolean(ws.folderSettingsTarget) ||
+        saveAsOpen;
+      if (overlayOpen) return;
       const mod = event.metaKey || event.ctrlKey;
       if (mod && event.key.toLowerCase() === "k") {
         event.preventDefault();
@@ -314,7 +345,7 @@ export function App() {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [protocol, sendRequest, setCommandPaletteOpen, handleSaveActiveRequest]);
+  }, [protocol, sendRequest, setCommandPaletteOpen, handleSaveActiveRequest, saveAsOpen]);
 
   useEffect(() => {
     if (!saveAsOpen) return;

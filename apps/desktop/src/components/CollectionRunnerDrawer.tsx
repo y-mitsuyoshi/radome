@@ -208,6 +208,16 @@ export function CollectionRunnerDrawer() {
 
           {runnerReport && (
             <div data-testid="collection-run-report" className="space-y-3">
+              {runnerReport.warnings && runnerReport.warnings.length > 0 && (
+                <div
+                  role="status"
+                  className="space-y-1 rounded border border-amber-800/70 bg-amber-950/30 p-2.5 text-amber-200"
+                >
+                  {runnerReport.warnings.map((w, idx) => (
+                    <div key={idx}>{w}</div>
+                  ))}
+                </div>
+              )}
               <div className="grid grid-cols-4 gap-2">
                 <div className="rounded border border-[#1F2B42] bg-[#0B1120] p-2.5 text-center">
                   <div className="font-mono text-base font-semibold text-slate-100">

@@ -531,7 +531,7 @@ export function RequestPane() {
                         >
                           <span className="shrink-0 text-[#22D3EE]">{v.key}</span>
                           <span className="min-w-0 truncate text-slate-300">{v.maskedValue}</span>
-                          <span className="shrink-0 rounded bg-[#141E33] px-1.5 py-0.2 text-[10px] uppercase text-slate-400">
+                          <span className="shrink-0 rounded bg-[#141E33] px-1.5 py-0.2 text-[12px] uppercase text-slate-400">
                             {v.layer}
                           </span>
                         </div>
@@ -561,9 +561,11 @@ export function RequestPane() {
                 ["headers", t("req.tab.headers", { count: headers.length })],
                 [
                   "auth",
-                  auth.type !== "none"
+                  auth.type !== "none" && auth.type !== "inherit"
                     ? t("req.tab.authWithType", { type: auth.type })
-                    : t("req.tab.auth"),
+                    : auth.type === "inherit" && inheritedFromFolder?.auth?.scheme
+                      ? t("req.tab.authWithType", { type: inheritedFromFolder.auth.scheme })
+                      : t("req.tab.auth"),
                 ],
                 ["body", t("req.tab.body")],
                 ["cookies", t("req.tab.cookies", { count: cookies.length })],
@@ -755,6 +757,7 @@ export function RequestPane() {
                       onChange={(e) => setAuth({ type: e.target.value as AuthType })}
                       className="radome-input rounded border border-[#1F2B42] bg-[#141E33] px-2.5 py-1 text-xs"
                     >
+                      <option value="inherit">{t("req.auth.inherit")}</option>
                       <option value="none">{t("req.auth.none")}</option>
                       <option value="bearer">{t("req.auth.bearer")}</option>
                       <option value="basic">{t("req.auth.basic")}</option>
@@ -767,6 +770,17 @@ export function RequestPane() {
                       <option value="gcp_jwt">{t("req.auth.gcpJwt")}</option>
                     </select>
                   </div>
+
+                  {auth.type === "inherit" && (
+                    <p className="rounded border border-[#1F2B42] bg-[#0B1120] px-2.5 py-1.5 text-[12px] text-slate-300">
+                      {inheritedFromFolder?.auth?.scheme
+                        ? t("req.auth.inheritedInfo", {
+                            scheme: inheritedFromFolder.auth.scheme,
+                            folder: inheritedFromFolder.folderPath,
+                          })
+                        : t("req.auth.inheritedNone")}
+                    </p>
+                  )}
 
                   {auth.type === "bearer" && (
                     <input

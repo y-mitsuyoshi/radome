@@ -33,6 +33,7 @@ export function WorkspaceManagerModal() {
   const {
     workspace,
     workspaces,
+    workspaceListError,
     workspaceManagerOpen,
     setWorkspaceManagerOpen,
     updateActiveWorkspaceConfig,
@@ -66,7 +67,7 @@ export function WorkspaceManagerModal() {
     setStatusMsg(null);
     setErrorMsg(null);
     void refreshWorkspaces();
-  }, [workspaceManagerOpen, workspace, refreshWorkspaces]);
+  }, [workspaceManagerOpen, workspace.id, workspace.path, refreshWorkspaces]);
 
   useEffect(() => {
     if (!workspaceManagerOpen) return;
@@ -164,6 +165,18 @@ export function WorkspaceManagerModal() {
     if (picked) setter(picked);
   };
 
+  const handleRemoveEntry = async (path: string) => {
+    setBusy(true);
+    setErrorMsg(null);
+    try {
+      await removeWorkspace(path);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
   return (
     <div
       role="dialog"
@@ -218,9 +231,9 @@ export function WorkspaceManagerModal() {
         </div>
 
         <div className="max-h-[70vh] space-y-3 overflow-auto p-4">
-          {errorMsg && (
+          {(errorMsg ?? workspaceListError) && (
             <div role="alert" className="rounded border border-rose-800 bg-rose-950/60 p-2 text-rose-200">
-              {errorMsg}
+              {errorMsg ?? workspaceListError}
             </div>
           )}
           {statusMsg && (
@@ -436,7 +449,7 @@ export function WorkspaceManagerModal() {
                         {!active && (
                           <button
                             type="button"
-                            disabled={busy}
+                            disabled={busy || !entry.available}
                             onClick={async () => {
                               setBusy(true);
                               setErrorMsg(null);
@@ -457,7 +470,7 @@ export function WorkspaceManagerModal() {
                         <button
                           type="button"
                           disabled={active || busy}
-                          onClick={() => void removeWorkspace(entry.path)}
+                          onClick={() => void handleRemoveEntry(entry.path)}
                           className="rounded px-2 py-1 text-rose-300 hover:bg-rose-950/60 disabled:opacity-40"
                         >
                           {t("common.remove")}

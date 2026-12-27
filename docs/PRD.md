@@ -1,5 +1,7 @@
 # Product Requirements Document (PRD): Radome
 
+> **Later implementation note (2026-12):** this file is the M1 snapshot; current implementation state (V3 Workspace Manager/templates, folder settings, global variables, saved examples, JSON tree viewer, network console, HEX raw slice, data-driven desktop runner, workspace exports, OpenAPI bidirectional sync) is documented in README.md and docs/PARITY_AUDIT.md.
+
 | 項目 | 内容 |
 | --- | --- |
 | ドキュメント名 | Radome Product Requirements Document (PRD) |

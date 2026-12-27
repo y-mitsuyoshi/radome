@@ -2,7 +2,7 @@
 //!
 //! Serves the unmodified production `apps/desktop/dist` bundle while injecting a
 //! runtime-only `window.__TAURI_INTERNALS__` shim on `index.html` responses that
-//! dispatches all 53 Tauri IPC commands to the real `radome-app-core` Rust backend.
+//! dispatches all 69 Tauri IPC commands to the real `radome-app-core` Rust backend.
 //!
 //! Security model: the binary binds to loopback by default (`127.0.0.1:1420`,
 //! overridable through `RADOME_BIND` for containerized demos), and every route
@@ -49,7 +49,9 @@ const BRIDGE_TOKEN_HEADER: &str = "x-radome-bridge-token";
 const SEC_FETCH_SITE_HEADER: &str = "sec-fetch-site";
 /// Loopback hostnames permitted in the `Host`/`Origin` headers of bridge requests.
 const ALLOWED_LOOPBACK_HOSTS: &[&str] = &["localhost", "127.0.0.1", "[::1]", "::1"];
-const MAX_IPC_BODY_BYTES: usize = 20 * 1024 * 1024;
+/// Maximum accepted IPC request body size; large enough for workspace imports and
+/// saved-response example batches while still bounding memory per request.
+const MAX_IPC_BODY_BYTES: usize = 64 * 1024 * 1024;
 const DEMO_SEED_SECRET_NAME: &str = "DEMO_API_KEY";
 const DEMO_SEED_SECRET_VALUE: &str = "radome_demo_sk_9f8e7d6c5b4a3210";
 

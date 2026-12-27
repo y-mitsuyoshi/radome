@@ -13,6 +13,7 @@ export type EnvironmentLayerName = string;
 export type BodyMode = "json" | "xml" | "raw" | "form" | "multipart" | "binary";
 
 export type AuthType =
+  | "inherit"
   | "none"
   | "bearer"
   | "basic"
@@ -581,6 +582,7 @@ export interface CollectionRunReportDto {
   totalDurationMs: number;
   stoppedEarly: boolean;
   cases: CollectionRunCaseResult[];
+  warnings?: string[];
   iterations?: number;
   junitXml?: string;
   reportJson?: string;

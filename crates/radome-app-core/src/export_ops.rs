@@ -115,6 +115,9 @@ pub fn generate_collection_from_openapi(
 
         let target_path = resolve_workspace_rel_path(workspace_root, &rel_posix)
             .map_err(|err| err.to_string())?;
+        if target_path.exists() {
+            warnings.push(format!("overwrote existing request `{rel_posix}`"));
+        }
         write_yaml_lf(&target_path, spec).map_err(|err| err.to_string())?;
         written_paths.push(rel_posix);
     }

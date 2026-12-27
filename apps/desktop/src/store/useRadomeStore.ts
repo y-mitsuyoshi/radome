@@ -185,6 +185,7 @@ interface RadomeState {
   // Tab actions
   openNewTab: (initial?: Partial<RequestTab>) => string;
   switchTab: (tabId: string) => void;
+  resetForWorkspaceChange: () => void;
   closeTab: (tabId: string) => void;
   markActiveTabClean: (relativePath?: string | null, title?: string) => void;
   renameActiveTab: (title: string) => void;
@@ -579,6 +580,21 @@ export const useRadomeStore = create<RadomeState>((set, get) => ({
     });
   },
 
+  resetForWorkspaceChange: () => {
+    const fresh = createInitialTab({ id: nextTabId() });
+    set({
+      tabs: [fresh],
+      ...applyTabToState(fresh),
+      cookies: [],
+      history: [],
+      scriptReports: [],
+      isSending: false,
+      pendingProdConfirm: null,
+      diffBaselineId: null,
+      toastMessage: null,
+    });
+  },
+
   closeTab: (tabId) => {
     const state = get();
     if (state.tabs.length <= 1) {
@@ -676,6 +692,7 @@ export const useRadomeStore = create<RadomeState>((set, get) => ({
 
   clearBinaryUpload: () =>
     set((state) => ({
+      binaryFilePath: "",
       binaryFileName: "",
       binaryDataBase64: null,
       binaryContentType: "application/octet-stream",
@@ -1058,7 +1075,6 @@ export const useRadomeStore = create<RadomeState>((set, get) => ({
 
   inspectHistoryEntry: (entry) =>
     set((state) => ({
-      protocol: entry.protocol,
       response: entry.summary,
       assertionResults: evaluateAssertions(
         state.assertions,
@@ -1125,7 +1141,11 @@ export const useRadomeStore = create<RadomeState>((set, get) => ({
       const nextMethod = req.protocol === "http" ? req.method : state.method;
       const nextTitle = req.name ?? state.activeRequestTitle;
       const nextRel = req.relativePath ?? null;
-      const nextAuth: AuthConfig = req.auth ? { ...req.auth } : { ...DEFAULT_AUTH };
+      const nextAuth: AuthConfig = req.auth
+        ? { ...req.auth }
+        : req.inheritedFromFolder?.auth?.scheme
+          ? { type: "inherit" }
+          : { ...DEFAULT_AUTH };
       const nextSettings: RequestSettingsDto = {
         ...DEFAULT_SETTINGS,
         ...(req.settings ?? {}),
@@ -1191,6 +1211,9 @@ export const useRadomeStore = create<RadomeState>((set, get) => ({
         wsConfig: req.websocket ? { ...req.websocket } : {},
         sseConfig: req.sse ? { ...req.sse } : {},
         mcpConfig: req.mcp ? { ...req.mcp } : {},
+        response: null,
+        assertionResults: [],
+        scriptReports: [],
         error: null,
         tabs: state.tabs.map((t) =>
           t.id === state.activeTabId
@@ -1224,6 +1247,10 @@ export const useRadomeStore = create<RadomeState>((set, get) => ({
                 wsConfig: req.websocket ? { ...req.websocket } : {},
                 sseConfig: req.sse ? { ...req.sse } : {},
                 mcpConfig: req.mcp ? { ...req.mcp } : {},
+                response: null,
+                assertionResults: [],
+                scriptReports: [],
+                error: null,
               }
             : t,
         ),
@@ -1241,6 +1268,7 @@ export const useRadomeStore = create<RadomeState>((set, get) => ({
     if (get().isSending) {
       return;
     }
+    const originTabId = get().activeTabId;
     const {
       method,
       url,
@@ -1262,6 +1290,7 @@ export const useRadomeStore = create<RadomeState>((set, get) => ({
       preScript,
       postScript,
     } = get();
+    let binaryFilePath = get().binaryFilePath;
 
     if (!url.trim()) {
       set({ error: "URL is required." });
@@ -1270,7 +1299,13 @@ export const useRadomeStore = create<RadomeState>((set, get) => ({
 
     const normalizedMethod = method.trim().toUpperCase();
     const sendsBody = normalizedMethod !== "GET" && normalizedMethod !== "HEAD";
-    if (sendsBody && bodyMode === "binary" && !binaryFileName.trim() && !binaryDataBase64) {
+    if (
+      sendsBody &&
+      bodyMode === "binary" &&
+      !binaryFilePath.trim() &&
+      !binaryFileName.trim() &&
+      !binaryDataBase64
+    ) {
       set({ error: "Binary file path is required for binary body mode." });
       return;
     }
@@ -1323,7 +1358,6 @@ export const useRadomeStore = create<RadomeState>((set, get) => ({
 
       let sendBody: string | null = null;
       let multipartFields: Array<[string, string] | MultipartFieldDto> | undefined;
-      let binaryFilePath: string | undefined;
 
       if (sendsBody) {
         if (bodyMode === "form") {
@@ -1358,8 +1392,9 @@ export const useRadomeStore = create<RadomeState>((set, get) => ({
             });
         } else if (bodyMode === "binary") {
           sendBody = null;
-          if (!binaryDataBase64 && binaryFileName.trim()) {
-            binaryFilePath = binaryFileName.trim();
+          if (!binaryDataBase64) {
+            const p = binaryFilePath.trim() || binaryFileName.trim();
+            if (p) binaryFilePath = p;
           }
         } else {
           sendBody = body;
@@ -1375,8 +1410,8 @@ export const useRadomeStore = create<RadomeState>((set, get) => ({
       if (multipartFields !== undefined) {
         args.multipartFields = multipartFields;
       }
-      if (binaryFilePath !== undefined) {
-        args.binaryFilePath = binaryFilePath;
+      if (!binaryDataBase64 && binaryFilePath.trim()) {
+        args.binaryFilePath = binaryFilePath.trim();
       }
       if (sendsBody && bodyMode === "binary" && binaryDataBase64) {
         args.binaryDataBase64 = binaryDataBase64;
@@ -1387,8 +1422,11 @@ export const useRadomeStore = create<RadomeState>((set, get) => ({
           args.binaryContentType = binaryContentType.trim();
         }
       }
-      if (auth.type !== "none") {
+      const hasInheritedFolderAuth = Boolean(get().inheritedFromFolder?.auth?.scheme);
+      if (auth.type !== "none" && auth.type !== "inherit") {
         args.auth = auth;
+      } else if (auth.type === "none" && hasInheritedFolderAuth) {
+        args.auth = { type: "none" };
       }
       if (
         tls.caCertPath.trim() ||
@@ -1498,19 +1536,29 @@ export const useRadomeStore = create<RadomeState>((set, get) => ({
         totalBytes: summary.totalBytes,
         summary,
       };
-      set((state) => ({
-        response: summary,
-        assertionResults,
-        isSending: false,
-        history: [historyEntry, ...state.history].slice(0, 20),
-        diffBaselineId: state.diffBaselineId ?? state.history[0]?.executionId ?? null,
-      }));
+      set((state) => {
+        const isActiveOrigin = state.activeTabId === originTabId;
+        return {
+          tabs: state.tabs.map((t) =>
+            t.id === originTabId ? { ...t, response: summary, assertionResults } : t,
+          ),
+          ...(isActiveOrigin ? { response: summary, assertionResults } : {}),
+          isSending: false,
+          history: [historyEntry, ...state.history].slice(0, 20),
+          diffBaselineId: state.diffBaselineId ?? state.history[0]?.executionId ?? null,
+        };
+      });
     } catch (err) {
-      set({
-        response: null,
-        assertionResults: [],
-        error: err instanceof Error ? err.message : String(err),
-        isSending: false,
+      const message = err instanceof Error ? err.message : String(err);
+      set((state) => {
+        const isActiveOrigin = state.activeTabId === originTabId;
+        return {
+          ...(isActiveOrigin ? { response: null, assertionResults: [], error: message } : {}),
+          tabs: state.tabs.map((t) =>
+            t.id === originTabId ? { ...t, response: null, assertionResults: [] } : t,
+          ),
+          isSending: false,
+        };
       });
     }
   },

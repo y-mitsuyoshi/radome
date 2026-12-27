@@ -5,9 +5,11 @@
 use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write as _;
 use std::fs;
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use radome_auth::{DigestCredentials, build_digest_authorization, parse_digest_challenge};
 use radome_core::chain::extract_json_path;
 use radome_core::cookies::StoredCookie;
 use radome_core::{
@@ -32,17 +34,20 @@ use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 use ulid::Ulid;
 use url::Url;
+use zeroize::Zeroizing;
 
 use crate::migration::slugify_segment;
 use crate::{
     AppCoreState, AuthConfigDto, CollectionNodeDto, CollectionRequestItemDto,
     MAX_REQUEST_BODY_BYTES, MockRouteConfigDto, MockServerStateDto, TlsConfigDto,
     apply_auth_config, build_tls_configs, detect_mime_type, expand_auth_config,
-    folder_auth_to_auth_config_dto, now_rfc3339,
+    folder_auth_to_auth_config_dto, is_same_origin, now_rfc3339, remove_evicted_spill_file,
+    set_or_replace_header,
 };
 
 const MAX_COLLECTION_ITERATIONS: usize = 100;
 const MAX_COLLECTION_DELAY_MS: u64 = 5_000;
+const MAX_RUNNER_SPILLED_READ_BYTES: usize = 4 * 1024 * 1024;
 const MAX_SAVED_EXAMPLES_PER_REQUEST: usize = 50;
 const MAX_SAVED_EXAMPLE_BODY_BYTES: usize = 1024 * 1024;
 
@@ -514,6 +519,7 @@ pub struct CollectionRunReportDto {
     pub total_duration_ms: f64,
     pub stopped_early: bool,
     pub cases: Vec<CollectionRunCaseDto>,
+    pub warnings: Vec<String>,
     pub junit_xml: String,
     pub report_json: String,
 }
@@ -910,7 +916,7 @@ pub(crate) fn build_full_collection_tree(
     }
 
     let root_inherited =
-        resolve_folder_inheritance(workspace_root, "collections").map_err(|err| err.to_string())?;
+        resolve_folder_inheritance(workspace_root, "collections").unwrap_or_default();
     walk_tree_dir(workspace_root, &collections_dir, &root_inherited)
 }
 
@@ -947,7 +953,9 @@ fn walk_tree_dir(
                 .strip_prefix(workspace_root)
                 .map_err(|_| format!("invalid request path: {}", path.display()))?;
             let rel_posix = normalize_posix_rel_path(rel).map_err(|err| err.to_string())?;
-            let spec: RequestSpec = read_yaml(&path).map_err(|err| err.to_string())?;
+            let Ok(spec) = read_yaml::<RequestSpec>(&path) else {
+                continue;
+            };
             let sort = spec.sort_order;
             let dto = request_spec_to_dto_with_inheritance(
                 spec,
@@ -980,8 +988,8 @@ fn walk_tree_dir(
             .unwrap_or(&dir_name)
             .to_owned();
 
-        let sub_inherited = resolve_folder_inheritance(workspace_root, &rel_posix)
-            .map_err(|err| err.to_string())?;
+        let sub_inherited =
+            resolve_folder_inheritance(workspace_root, &rel_posix).unwrap_or_default();
         let children = walk_tree_dir(workspace_root, &subdir, &sub_inherited)?;
 
         let (headers, auth, variables) = match meta {
@@ -1770,6 +1778,27 @@ impl AppCoreState {
                 .unwrap_or_default(),
         };
 
+        let http_section = if protocol == ProtocolKind::Http {
+            Some(HttpSpec {
+                method: spec_dto
+                    .method
+                    .unwrap_or_else(|| "GET".to_owned())
+                    .to_ascii_uppercase(),
+                url: spec_dto.url.unwrap_or_default(),
+                headers,
+                body: spec_dto.body,
+                body_mode: spec_dto.body_mode,
+                query_params,
+                form_fields,
+                multipart_fields,
+                binary_file_path: spec_dto.binary_file_path,
+                binary_file_name: spec_dto.binary_file_name,
+                binary_content_type: spec_dto.binary_content_type,
+            })
+        } else {
+            None
+        };
+
         let spec = RequestSpec {
             schema_version: SCHEMA_VERSION,
             id: spec_dto
@@ -1787,28 +1816,27 @@ impl AppCoreState {
                 .sort_order
                 .or_else(|| existing_spec.as_ref().map(|s| s.sort_order))
                 .unwrap_or(0),
-            tags: spec_dto.tags,
-            description: spec_dto
-                .description
-                .map(|s| s.trim().to_owned())
-                .filter(|s| !s.is_empty()),
+            tags: if spec_dto.tags.is_empty() {
+                existing_spec
+                    .as_ref()
+                    .map(|s| s.tags.clone())
+                    .unwrap_or_default()
+            } else {
+                spec_dto.tags.clone()
+            },
+            description: match spec_dto.description {
+                Some(s) => {
+                    let t = s.trim();
+                    if t.is_empty() {
+                        None
+                    } else {
+                        Some(t.to_owned())
+                    }
+                }
+                None => existing_spec.as_ref().and_then(|s| s.description.clone()),
+            },
             auth: spec_dto.auth.map(dto_to_request_auth_sanitized),
-            http: Some(HttpSpec {
-                method: spec_dto
-                    .method
-                    .unwrap_or_else(|| "GET".to_owned())
-                    .to_ascii_uppercase(),
-                url: spec_dto.url.unwrap_or_default(),
-                headers,
-                body: spec_dto.body,
-                body_mode: spec_dto.body_mode,
-                query_params,
-                form_fields,
-                multipart_fields,
-                binary_file_path: spec_dto.binary_file_path,
-                binary_file_name: spec_dto.binary_file_name,
-                binary_content_type: spec_dto.binary_content_type,
-            }),
+            http: http_section,
             assertions: spec_dto
                 .assertions
                 .unwrap_or_default()
@@ -1900,11 +1928,17 @@ impl AppCoreState {
         }
         let target =
             resolve_workspace_rel_path(&root, &rel_posix).map_err(|err| err.to_string())?;
-        if target.is_file() {
-            fs::remove_file(&target).map_err(|err| err.to_string())?;
-        } else if target.is_dir() {
-            fs::remove_dir_all(&target).map_err(|err| err.to_string())?;
+        let file_name = target.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if target.is_dir() {
+            return Err("delete_workspace_request only deletes request files; use delete_workspace_folder for folders".to_owned());
         }
+        if !target.is_file() {
+            return Err(format!("request file not found: `{rel_posix}`"));
+        }
+        if file_name == "_folder.yaml" || !file_name.ends_with(".req.yaml") {
+            return Err("only *.req.yaml request files can be deleted".to_owned());
+        }
+        fs::remove_file(&target).map_err(|err| err.to_string())?;
         Ok(())
     }
 
@@ -2188,8 +2222,13 @@ impl AppCoreState {
         }
         if let Some(auth) = args.auth {
             let scheme = auth.scheme.trim().to_ascii_lowercase();
-            if scheme.is_empty() || scheme == "none" || scheme == "inherit" {
+            if scheme.is_empty() || scheme == "inherit" {
                 spec.auth = None;
+            } else if scheme == "none" {
+                spec.auth = Some(FolderAuthConfig {
+                    scheme: "none".to_owned(),
+                    params: BTreeMap::new(),
+                });
             } else {
                 spec.auth = Some(dto_to_folder_auth(auth));
             }
@@ -2362,12 +2401,26 @@ impl AppCoreState {
 
         let data_rows =
             parse_runner_data_rows(opts.data_csv.as_deref(), opts.data_json.as_deref())?;
+        let mut warnings = Vec::new();
         let iterations = match opts.iterations {
-            Some(n) => n.clamp(1, MAX_COLLECTION_ITERATIONS),
+            Some(n) => {
+                if n > MAX_COLLECTION_ITERATIONS {
+                    warnings.push(format!(
+                        "requested {n} iterations; capped at {MAX_COLLECTION_ITERATIONS}"
+                    ));
+                }
+                n.clamp(1, MAX_COLLECTION_ITERATIONS)
+            }
             None => {
                 if data_rows.is_empty() {
                     1
                 } else {
+                    if data_rows.len() > MAX_COLLECTION_ITERATIONS {
+                        warnings.push(format!(
+                            "data source had {} rows; truncated to {MAX_COLLECTION_ITERATIONS} iterations",
+                            data_rows.len()
+                        ));
+                    }
                     data_rows.len().clamp(1, MAX_COLLECTION_ITERATIONS)
                 }
             }
@@ -2584,17 +2637,24 @@ impl AppCoreState {
                     expanded_headers.push(("Content-Type".to_owned(), ct));
                 }
 
-                // 5) Apply effective auth (request auth overrides folder auth; none/inherit uses folder auth)
-                let effective_raw_auth: Option<AuthConfigDto> = spec
+                // 5) Apply effective auth (`None`/empty/`inherit` inherits folder auth; explicit `none` disables auth)
+                let request_explicit_none = spec
                     .auth
                     .as_ref()
-                    .and_then(request_auth_spec_to_exec_dto)
-                    .or_else(|| {
-                        loaded
-                            .effective_auth
-                            .as_ref()
-                            .and_then(folder_auth_to_auth_config_dto)
-                    });
+                    .is_some_and(|a| a.auth_type.trim().eq_ignore_ascii_case("none"));
+                let effective_raw_auth: Option<AuthConfigDto> = if request_explicit_none {
+                    None
+                } else {
+                    spec.auth
+                        .as_ref()
+                        .and_then(request_auth_spec_to_exec_dto)
+                        .or_else(|| {
+                            loaded
+                                .effective_auth
+                                .as_ref()
+                                .and_then(folder_auth_to_auth_config_dto)
+                        })
+                };
 
                 let expanded_auth = match &effective_raw_auth {
                     Some(auth) => match expand_auth_config(self, &tctx, auth) {
@@ -2607,9 +2667,13 @@ impl AppCoreState {
                     None => None,
                 };
 
+                let is_digest = expanded_auth
+                    .as_ref()
+                    .is_some_and(|a| a.auth_type.eq_ignore_ascii_case("digest"));
+
                 if failures.is_empty()
                     && let Some(auth) = &expanded_auth
-                    && !auth.auth_type.eq_ignore_ascii_case("digest")
+                    && !is_digest
                     && let Err(err) = apply_auth_config(
                         self,
                         auth,
@@ -2677,22 +2741,24 @@ impl AppCoreState {
                     .and_then(|s| s.max_redirects)
                     .unwrap_or(radome_protocols::DEFAULT_MAX_REDIRECTS);
 
+                let request_body_for_input = if typed_body.is_some()
+                    || (raw_body_bytes.is_empty() && expanded_body_str.is_none())
+                {
+                    None
+                } else {
+                    Some(raw_body_bytes)
+                };
+
                 let input = HttpRequestInput {
                     method: http.method.clone(),
                     url: expanded_url.clone(),
                     headers: expanded_headers.clone(),
-                    body: if typed_body.is_some()
-                        || (raw_body_bytes.is_empty() && expanded_body_str.is_none())
-                    {
-                        None
-                    } else {
-                        Some(raw_body_bytes)
-                    },
+                    body: request_body_for_input.clone(),
                     max_redirects,
                 };
                 let options = HttpExecutionOptions {
-                    body: typed_body,
-                    tls_configs,
+                    body: typed_body.clone(),
+                    tls_configs: tls_configs.clone(),
                     proxy: None,
                     measure_connection_timing: false,
                     follow_redirects: spec.settings.as_ref().and_then(|s| s.follow_redirects),
@@ -2700,7 +2766,102 @@ impl AppCoreState {
                     timeout_ms: spec.settings.as_ref().and_then(|s| s.timeout_ms),
                 };
 
-                match self.http_engine.execute_detailed(&input, &options).await {
+                let exec_outcome = match self.http_engine.execute_detailed(&input, &options).await {
+                    Ok(mut detailed) => {
+                        let mut retry_err = None;
+                        if is_digest
+                            && detailed.result.status == 401
+                            && let Some(auth) = &expanded_auth
+                            && let Some((_, www_auth)) =
+                                detailed.result.headers.iter().find(|(k, v)| {
+                                    k.eq_ignore_ascii_case("www-authenticate")
+                                        && v.trim_start()
+                                            .get(..6)
+                                            .is_some_and(|p| p.eq_ignore_ascii_case("digest"))
+                                })
+                        {
+                            let orig_url = Url::parse(&expanded_url);
+                            let final_url_str = detailed.result.final_url.clone();
+                            let final_url = Url::parse(&final_url_str);
+                            if let (Ok(ou), Ok(fu)) = (orig_url, final_url)
+                                && is_same_origin(&ou, &fu)
+                            {
+                                match parse_digest_challenge(www_auth).and_then(|challenge| {
+                                    let request_uri = match fu.query() {
+                                        Some(q) => format!("{}?{q}", fu.path()),
+                                        None => fu.path().to_owned(),
+                                    };
+                                    let creds = DigestCredentials {
+                                        username: auth.username.clone().unwrap_or_default(),
+                                        password: Zeroizing::new(
+                                            auth.password.clone().unwrap_or_default(),
+                                        ),
+                                    };
+                                    build_digest_authorization(
+                                        &challenge,
+                                        &creds,
+                                        &http.method,
+                                        &request_uri,
+                                        None,
+                                        1,
+                                    )
+                                }) {
+                                    Ok(digest_header) => {
+                                        let mut retry_headers = expanded_headers.clone();
+                                        set_or_replace_header(
+                                            &mut retry_headers,
+                                            "Authorization",
+                                            digest_header.as_str(),
+                                        );
+                                        let retry_input = HttpRequestInput {
+                                            method: http.method.clone(),
+                                            url: final_url_str,
+                                            headers: retry_headers,
+                                            body: request_body_for_input,
+                                            max_redirects: 0,
+                                        };
+                                        let retry_options = HttpExecutionOptions {
+                                            body: typed_body,
+                                            tls_configs,
+                                            proxy: None,
+                                            measure_connection_timing: false,
+                                            follow_redirects: Some(false),
+                                            max_redirects: Some(0),
+                                            timeout_ms: spec
+                                                .settings
+                                                .as_ref()
+                                                .and_then(|s| s.timeout_ms),
+                                        };
+                                        match self
+                                            .http_engine
+                                            .execute_detailed(&retry_input, &retry_options)
+                                            .await
+                                        {
+                                            Ok(retried) => {
+                                                let prev =
+                                                    std::mem::replace(&mut detailed, retried);
+                                                remove_evicted_spill_file(Some(prev.result));
+                                            }
+                                            Err(err) => retry_err = Some(err),
+                                        }
+                                    }
+                                    Err(err) => {
+                                        failures
+                                            .push(format!("digest auth challenge error: {err}"));
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(err) = retry_err {
+                            Err(err)
+                        } else {
+                            Ok(detailed)
+                        }
+                    }
+                    Err(err) => Err(err),
+                };
+
+                match exec_outcome {
                     Ok(detailed) => {
                         let res = detailed.result;
                         let duration_ms = res.timing.total_ms;
@@ -2714,8 +2875,14 @@ impl AppCoreState {
                                 String::from_utf8_lossy(bytes).into_owned()
                             }
                             PayloadStorage::SpilledFile { path, .. } => {
-                                let bytes = fs::read(path).unwrap_or_default();
+                                let (bytes, truncated) =
+                                    read_spilled_bounded(path, MAX_RUNNER_SPILLED_READ_BYTES);
                                 let _ = fs::remove_file(path);
+                                if truncated {
+                                    logs.push(format!(
+                                        "response body exceeded {MAX_RUNNER_SPILLED_READ_BYTES} bytes and was truncated for runner assertions/scripts"
+                                    ));
+                                }
                                 String::from_utf8_lossy(&bytes).into_owned()
                             }
                         };
@@ -2880,6 +3047,7 @@ impl AppCoreState {
             "failed": failed,
             "totalDurationMs": total_duration_ms,
             "stoppedEarly": stopped_early,
+            "warnings": warnings,
             "cases": cases,
         }))
         .unwrap_or_else(|_| "{}".to_owned());
@@ -2894,6 +3062,7 @@ impl AppCoreState {
             total_duration_ms,
             stopped_early,
             cases,
+            warnings,
             junit_xml,
             report_json,
         })
@@ -3140,7 +3309,7 @@ fn evaluate_request_assertion(
                 .and_then(|json| extract_json_path(json, rule.expression.trim()))
                 .map(json_value_to_env_string)
         }
-        _ => return Ok(()),
+        other => return Err(format!("unsupported assertion target `{other}`")),
     };
 
     let passed = match op.as_str() {
@@ -3294,9 +3463,34 @@ fn parse_csv_records(input: &str) -> Result<Vec<Vec<String>>, String> {
     Ok(records)
 }
 
+fn read_spilled_bounded(path: &Path, max_bytes: usize) -> (Vec<u8>, bool) {
+    let Ok(file) = fs::File::open(path) else {
+        return (Vec::new(), false);
+    };
+    let mut buf = Vec::new();
+    let cap = (max_bytes as u64).saturating_add(1);
+    let _ = file.take(cap).read_to_end(&mut buf);
+    if buf.len() > max_bytes {
+        buf.truncate(max_bytes);
+        (buf, true)
+    } else {
+        (buf, false)
+    }
+}
+
+fn is_valid_xml10_char(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x09 | 0x0A | 0x0D | 0x20..=0xD7FF | 0xE000..=0xFFFD | 0x0001_0000..=0x0010_FFFF
+    )
+}
+
 fn xml_escape(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     for ch in raw.chars() {
+        if !is_valid_xml10_char(ch) {
+            continue;
+        }
         match ch {
             '&' => out.push_str("&amp;"),
             '<' => out.push_str("&lt;"),

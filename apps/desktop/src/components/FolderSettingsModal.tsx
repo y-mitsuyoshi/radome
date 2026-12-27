@@ -18,6 +18,7 @@ export function FolderSettingsModal() {
   const [authScheme, setAuthScheme] = useState("none");
   const [authParam1, setAuthParam1] = useState("");
   const [authParam2, setAuthParam2] = useState("");
+  const [apiKeyIn, setApiKeyIn] = useState<"header" | "query" | "cookie">("header");
   const [vars, setVars] = useState<VarPair[]>([]);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -37,15 +38,23 @@ export function FolderSettingsModal() {
     if (scheme === "bearer") {
       setAuthParam1(params.token ?? "");
       setAuthParam2("");
+      setApiKeyIn("header");
     } else if (scheme === "basic") {
       setAuthParam1(params.username ?? "");
       setAuthParam2(params.password ?? "");
+      setApiKeyIn("header");
     } else if (scheme === "api_key") {
       setAuthParam1(params.name ?? "X-Api-Key");
       setAuthParam2(params.value ?? "");
+      setApiKeyIn(
+        (params.in as "header" | "query" | "cookie") === "query" || params.in === "cookie"
+          ? (params.in as "header" | "query" | "cookie")
+          : "header",
+      );
     } else {
       setAuthParam1("");
       setAuthParam2("");
+      setApiKeyIn("header");
     }
     setVars(
       Object.entries(folderSettingsTarget.variables ?? {}).map(([k, v], i) => ({
@@ -94,7 +103,7 @@ export function FolderSettingsModal() {
       } else if (authScheme === "api_key") {
         auth = {
           scheme: "api_key",
-          params: { name: authParam1 || "X-Api-Key", value: authParam2, in: "header" },
+          params: { name: authParam1 || "X-Api-Key", value: authParam2, in: apiKeyIn },
         };
       } else {
         auth = { scheme: "none", params: {} };
@@ -296,6 +305,16 @@ export function FolderSettingsModal() {
                   placeholder="{{ secret.API_KEY }}"
                   className="radome-input rounded border border-[#1F2B42] bg-[#0B1120] px-2 py-1 font-mono"
                 />
+                <select
+                  aria-label={t("folder.apiKeyIn")}
+                  value={apiKeyIn}
+                  onChange={(e) => setApiKeyIn(e.target.value as "header" | "query" | "cookie")}
+                  className="radome-input rounded border border-[#1F2B42] bg-[#0B1120] px-2 py-1 font-mono"
+                >
+                  <option value="header">{t("folder.apiKeyInHeader")}</option>
+                  <option value="query">{t("folder.apiKeyInQuery")}</option>
+                  <option value="cookie">{t("folder.apiKeyInCookie")}</option>
+                </select>
               </div>
             )}
           </div>

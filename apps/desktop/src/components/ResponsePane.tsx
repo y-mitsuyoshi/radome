@@ -753,7 +753,7 @@ export function ResponsePane() {
               ) : bodyView === "hex" ? (
                 <pre
                   data-testid="response-hex-dump"
-                  className="h-full overflow-auto whitespace-pre rounded border border-[#1F2B42] bg-[#0F1626] p-2 font-mono text-[10px] leading-4 tracking-[-0.015em] text-slate-200"
+                  className="h-full overflow-auto whitespace-pre rounded border border-[#1F2B42] bg-[#0F1626] p-2 font-mono text-[12px] leading-4 tracking-[-0.015em] text-slate-200"
                 >
                   {hexDumpText}
                 </pre>

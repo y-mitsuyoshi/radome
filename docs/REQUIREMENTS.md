@@ -1,5 +1,7 @@
 # Requirements & Acceptance Criteria: Radome（Milestone 1 基準）
 
+> **Later implementation note (2026-12):** this file is the M1 snapshot and is kept for history; current implemented state (V3: Workspace Manager/templates, folder settings, global variables, saved examples, network console, JSON tree viewer, HEX raw slice, data-driven desktop runner, workspace exports, OpenAPI bidirectional sync) is documented in README.md and docs/PARITY_AUDIT.md.
+
 | 項目 | 内容 |
 | --- | --- |
 | ドキュメント名 | Radome Requirements & Acceptance Criteria |
@@ -233,8 +235,8 @@
 | ID | 要件 | 優先度 | MS | 受け入れ基準 | 検証方法 |
 | --- | --- | --- | --- | --- | --- |
 | REQ-DESIGN-001 | OpenAPI 3.0/3.1 基本リンター（バージョン、`info.title`、leading slash、`operationId` 重複、`responses` 警告） | Should | M1（補助 API）/ M5（本格） | 重複 `operationId` を検出する | 単体テスト `openapi_linter_detects_duplicate_operation_ids` |
-| REQ-DESIGN-002 | axum による内蔵ローカルモックサーバー（静的ルート、`MockRoute.headers` 適用（不正なヘッダ名・値はスキップ）、遅延注入、リクエストキャプチャ、404 フォールバック） | Should | M1（補助 API）/ M5（本格） | ルート応答・追加ヘッダ・キャプチャが動作し、不正ヘッダで panic しない | 単体/結合テスト `embedded_axum_mock_serves_routes_and_captures_requests`, `embedded_axum_mock_applies_route_headers`（mock 3 件） |
-| REQ-DESIGN-003 | OpenAPI エディタ UI・ドキュメントプレビュー・コレクション生成/差分同期・Examples/Schema 由来動的応答・強制エラー UI | Should | M5 | UI から操作可能 | 計画（M5） |
+| REQ-DESIGN-002 | axum による内蔵ローカルモックサーバー（静的ルート、`MockRoute.headers` 適用（不正なヘッダ名・値はスキップ）、遅延注入、リクエストキャプチャ、404 フォールバック） | Should | M1（補助 API）/ M5（本格） | ルート応答・追加ヘッダ・キャプチャが動作し、不正ヘッダで panic しない | 単体/結合テスト `embedded_axum_mock_serves_routes_and_captures_requests`, `embedded_axum_mock_applies_route_headers`（mock 3 件）。V3: 保存済みレスポンス例のモック配信（`serve_examples_in_mock`）・OpenAPI Examples/Schema 由来ルート生成・Tools ドロワーのモック起動/停止を実装済み（README.md / docs/PARITY_AUDIT.md 参照） |
+| REQ-DESIGN-003 | OpenAPI エディタ UI・ドキュメントプレビュー・コレクション生成/差分同期・Examples/Schema 由来動的応答・強制エラー UI | Should | M5 | UI から操作可能 | 一部実装済み（V3）: OpenAPI コレクション生成（`generate_collection_from_openapi`）・ワークスペースからの OpenAPI 逆生成（`generate_openapi_from_workspace`）・OpenAPI からのモックルート生成・保存済みレスポンス例のモック配信（`serve_examples_in_mock`）は Tools ドロワー「OpenAPI & Mock」タブから操作可能。ドキュメントプレビュー・強制エラー UI は未確認/計画（README.md / docs/PARITY_AUDIT.md 参照） |
 
 ### 3.7 スクリプト・アサーション・Diff（REQ-SCRIPT）
 
@@ -300,7 +302,7 @@
 | REQ-CLI-002 | `radome send <url> [-X method] [-H "K: V"] [--preview-lines N]` はストリーミング HTTP 実行結果（ステータス・計測・サイズ・行数・storage）と先頭行を表示する。スピルはプロセス ID 単位のディレクトリ（`radome-cli-spill-<pid>`）を使い終了時に削除する | Must | M1 | 実行結果が表示され、不正ヘッダはネットワーク前にエラー。スピル残留なし | `tests/cli_smoke.rs` `send_rejects_malformed_header_without_network` + 単体テスト `spill_dir_is_scoped_to_process_id` |
 | REQ-CLI-003 | `radome run <collection_dir> [--junit <path>]` は `*.req.yaml` をソート順に実行し、HTTP status < 400 を PASS、それ以外・エラーを FAIL として集計し、JUnit XML を出力する | Must | M1 | 集計と JUnit XML が正しい | CLI スモーク・コードレビュー（専用 run テストは未追加） |
 | REQ-CLI-004 | `radome import <curl|insomnia|postman|openapi> <input> [-o out_dir]` と `radome snippet <curl|rust|go|ts|python> <file> [--include-secrets]` と `radome lint <spec>` を提供する | Should | M1 | 各サブコマンドが動作する。lint は不正仕様で exit 1、正当仕様で成功 | `tests/cli_smoke.rs` `lint_invalid_openapi_exits_failure`, `lint_valid_openapi_succeeds` + CLI スモーク（cli 単体 1 + smoke 4） |
-| REQ-CLI-005 | Collection Runner の並列実行、CSV/JSON データ駆動、JSON/HTML レポート、認証・アサーション統合 | Must | M4 | データ駆動テストと各レポートが動作 | 計画（M4） |
+| REQ-CLI-005 | Collection Runner の並列実行、CSV/JSON データ駆動、JSON/HTML レポート、認証・アサーション統合 | Must | M4 | データ駆動テストと各レポートが動作 | 一部実装済み（V3）: デスクトップ Collection Runner で反復回数・遅延・CSV/JSON 行によるデータ駆動実行と JUnit XML + JSON レポートを実装済み。CLI `radome run` のデータ駆動フラグと並列実行・HTML レポートは未実装/計画（README.md / docs/PARITY_AUDIT.md 参照） |
 
 ### 3.13 CI・セキュリティ監査（REQ-CI）
 
@@ -364,8 +366,8 @@
 | REQ-RESP-003 | `apps/desktop/src/App.tsx`: `<iframe sandbox="" srcDoc={...}>` | UI レビュー（`sandbox=""` tokens 空を DOM 確認） | 実装済み（検証済み・スナップショット） |
 | REQ-RESP-004 | —（`radome-script::diff_json` は JSON 構造 Diff の補助） | `json_structural_diff_reports_added_removed_and_changed` | 計画（M4/M5） |
 | REQ-DESIGN-001 | `crates/radome-mock/src/lib.rs`: `lint_openapi` | mock 3 passed（`openapi_linter_detects_duplicate_operation_ids`） | 実装済み（検証済み・スナップショット） |
-| REQ-DESIGN-002 | `crates/radome-mock/src/lib.rs`: `spawn_mock_server`, `RunningMockServer`, `MockRoute.headers` 適用 | mock 3 passed（`embedded_axum_mock_serves_routes_and_captures_requests`, `embedded_axum_mock_applies_route_headers`） | 実装済み（検証済み・スナップショット） |
-| REQ-DESIGN-003 | —（未実装） | — | 計画（M5） |
+| REQ-DESIGN-002 | `crates/radome-mock/src/lib.rs`: `spawn_mock_server`, `RunningMockServer`, `MockRoute.headers` 適用 | mock 3 passed（`embedded_axum_mock_serves_routes_and_captures_requests`, `embedded_axum_mock_applies_route_headers`） | 実装済み（検証済み・スナップショット）。V3 の保存済みレスポンス例モック配信（`serve_examples_in_mock`）は追加実装済み |
+| REQ-DESIGN-003 | V3: `crates/radome-app-core/src/export_ops.rs`（`generate_collection_from_openapi`, `generate_openapi_from_workspace`）、`crates/radome-mock/src/lib.rs`（OpenAPI Examples/Schema 由来ルート生成）、`crates/radome-app-core/src/workspace_ops.rs`（`serve_examples_in_mock`）、`ToolsDrawer.tsx`「OpenAPI & Mock」タブ | V3 実装（`export_ops` / `workspace_ops` / `radome-mock` テストで確認）。ドキュメントプレビュー・強制エラー UI は未確認 | 一部実装済み（V3・詳細は README.md / docs/PARITY_AUDIT.md） |
 | REQ-SCRIPT-001 | `crates/radome-script/src/lib.rs`: `evaluate_assertions`, `AssertionRule` | script 2 passed（`declarative_assertions_evaluate_correctly`） | 実装済み（検証済み・スナップショット） |
 | REQ-SCRIPT-002 | `crates/radome-script/src/lib.rs`: `diff_json` | script 2 passed（`json_structural_diff_reports_added_removed_and_changed`） | 実装済み（検証済み・スナップショット） |
 | REQ-SCRIPT-003 | `crates/radome-script/src/lib.rs`: `DEFAULT_SCRIPT_MEMORY_LIMIT_BYTES`, `DEFAULT_SCRIPT_TIMEOUT_MS`, `SandboxLimits`（実行ランタイムは未実装） | 定数レビュー | 計画（M4）。定数のみ実装済み |

@@ -417,6 +417,9 @@ describe("Radome V3 UX, Bugfixes & Full Parity", () => {
       expect.objectContaining({ relativePath: "collections/users" }),
     );
 
+    // Workspace creation resets draft tabs to a fresh blank tab (H1 fix); prepare a URL for this request.
+    useRadomeStore.setState({ url: "https://dev.local/v1/health" });
+
     // 3. Configure Request Settings tab and verify executeHttpRequest receives overrides
     act(() => {
       findButton(container, "Settings", true).click();

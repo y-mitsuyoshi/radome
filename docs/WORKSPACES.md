@@ -120,10 +120,10 @@ Implementation: `crates/radome-app-core/src/workspace_registry.rs`.
 ## 4. IPC, CLI, Server & Mock Notes
 
 - **Tauri IPC**: `list_workspaces` and `remove_workspace_entry` are registered
-  in `apps/desktop/src-tauri/src/lib.rs` (53 commands total in
+  in `apps/desktop/src-tauri/src/lib.rs` (69 commands total in
   `generate_handler!`).
 - **`radome-server`**: exposes the same `list_workspaces` /
-  `remove_workspace_entry` bridge arms (53 IPC arms total). The binary
+  `remove_workspace_entry` bridge arms (69 IPC arms total). The binary
   configures the workspace registry at startup: `main.rs` sets
   `ServerConfig.workspace_registry` from `default_workspace_registry_path()`
   (`RADOME_WORKSPACE_REGISTRY` override else the platform default; in the
@@ -162,7 +162,57 @@ Implementation: `crates/radome-app-core/src/workspace_registry.rs`.
   seeded with `./workspace` and implements list/remove/open behavior; it never
   writes `workspaces.json`.
 
-## 5. Limitations
+## 5. Workspace Manager & Templates
+
+The sidebar **Manage workspace…** button (`data-testid="workspace-manage-btn"`,
+inside the Workspaces switcher panel) closes the switcher and opens the
+**Workspace Manager** modal (`data-testid="workspace-manager-modal"`,
+`apps/desktop/src/components/WorkspaceManagerModal.tsx`) with four tabs:
+
+- **Active Workspace** (`config`): shows the active workspace path and edits
+  its `name`, `description`, and `ai_policy` (`disabled` / `local_only` /
+  `cloud_allowed`) via `update_workspace_config`, persisted to
+  `.radome/workspace.yaml` (`description` is optional and omitted when unset).
+  It also exports the active workspace inline (`export_workspace_collection`
+  with secret masking) in Insomnia v4 JSON, Postman v2.1 JSON, OpenAPI 3.1
+  YAML, or HAR 1.2 JSON.
+- **Create New** (`create`): path + optional name and a starter template —
+  `empty` (base environment only), `rest` (sample REST folders, requests, and
+  environments), `graphql` (GraphQL query/mutation examples and variables), or
+  `sandbox` (pre-wired for local mock/sandbox testing) — initialized via
+  `init_workspace_with_template` (the legacy `init_radome_workspace` uses the
+  empty template). Submit is disabled until a non-blank path is entered;
+  **Browse…** is a native Tauri dialog and a no-op in a plain browser.
+- **Open Existing** (`open`): opens an existing workspace path
+  (`open_radome_workspace`), with **Browse…**.
+- **Saved (N)** (`list`): lists registry entries with Active/Unavailable
+  badges; non-active available entries can be opened/switched and non-active
+  entries can be removed from the list (files stay on disk). The active entry
+  has no Open button and its Remove action is disabled.
+
+### Global variables
+
+Global variables are shared across all environments and folders of every
+workspace and form the lowest-precedence environment layer:
+`Global < workspace base < sub-environment < folder override < runtime ephemeral`
+(`EnvironmentStack::resolve_all` in `crates/radome-core/src/lib.rs`).
+`get_global_variables` / `save_global_variables` read and write a persistent
+YAML file (`schema_version`, `name: "global"`, `variables`):
+
+- **Location** (`default_global_env_path()` in
+  `crates/radome-app-core/src/workspace_registry.rs`): `RADOME_GLOBAL_ENV_PATH`
+  (full file path) overrides the platform location; otherwise `global-env.yaml`
+  sits next to the workspace registry (`workspaces.json`) in the platform
+  config directory — in the Docker image
+  `/home/radome/.config/radome/global-env.yaml`. `radome-server` and the Tauri
+  `.setup()` both configure this path at startup.
+- **UI**: **Vault & Env** (`EnvironmentVaultDrawer`) → **Global** tab
+  (`data-testid="env-global-tab-btn"`, panel
+  `data-testid="global-variables-panel"`): edit key/value rows and save
+  (`data-testid="save-globals-btn"`). If no path is configured (for example
+  under the dev mock IPC), values are kept in memory for the session only.
+
+## 6. Limitations
 
 - No remote/cloud sync and no shared team workspace registry; recent
   workspaces are local to the machine/user profile only (inside the Docker

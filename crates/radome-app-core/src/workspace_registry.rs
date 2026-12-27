@@ -381,7 +381,12 @@ impl AppCoreState {
                 let ws_file = Path::new(&entry.path)
                     .join(WORKSPACE_META_DIR)
                     .join("workspace.yaml");
-                let available = ws_file.is_file();
+                let parsed = if ws_file.is_file() {
+                    read_yaml::<WorkspaceConfig>(&ws_file).ok()
+                } else {
+                    None
+                };
+                let available = parsed.is_some();
                 let name = if available {
                     read_workspace_name(Path::new(&entry.path)).unwrap_or(entry.name)
                 } else {
@@ -1112,6 +1117,39 @@ mod tests {
         assert!(err.contains("already exists"), "unexpected error: {err}");
         assert_eq!(std::fs::read_to_string(&ws_yaml).unwrap(), original_yaml);
         assert!(state.has_workspace());
+    }
+
+    #[test]
+    fn list_workspaces_marks_corrupt_inactive_workspace_unavailable() {
+        let base = TestDir::new("corrupt-inactive");
+        let (state, _registry_path) = registry_state(base.path());
+        let alpha = base.path().join("alpha");
+        let beta = base.path().join("beta");
+        let alpha_abs = workspace_path_string(&alpha);
+        let beta_abs = workspace_path_string(&beta);
+        state
+            .init_workspace(alpha.to_string_lossy().into_owned(), "Alpha")
+            .unwrap();
+        state
+            .init_workspace(beta.to_string_lossy().into_owned(), "Beta")
+            .unwrap();
+        state
+            .open_workspace(alpha.to_string_lossy().into_owned())
+            .unwrap();
+
+        let beta_yaml = beta.join(WORKSPACE_META_DIR).join("workspace.yaml");
+        std::fs::write(&beta_yaml, "name: [broken").unwrap();
+
+        let list = state.list_workspaces().unwrap();
+        assert_eq!(list.active_path.as_deref(), Some(alpha_abs.as_str()));
+        assert!(list.current.is_some());
+        let beta_entry = list
+            .workspaces
+            .iter()
+            .find(|entry| workspace_paths_match(&entry.path, &beta_abs))
+            .unwrap();
+        assert!(!beta_entry.available);
+        assert_eq!(beta_entry.name, "Beta");
     }
 
     #[test]

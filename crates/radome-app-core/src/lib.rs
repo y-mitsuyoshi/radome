@@ -401,16 +401,21 @@ impl AppCoreState {
             self.apply_cookies_to_request(&url, &mut headers);
         }
 
-        let request_inherits_auth = match &args.auth {
-            None => true,
+        // `None`, empty, or `"inherit"` inherits folder auth; explicit `"none"` disables auth.
+        let (request_inherits_auth, request_explicit_none) = match &args.auth {
+            None => (true, false),
             Some(a) => {
                 let kind = a.auth_type.trim();
-                kind.is_empty()
-                    || kind.eq_ignore_ascii_case("none")
-                    || kind.eq_ignore_ascii_case("inherit")
+                if kind.is_empty() || kind.eq_ignore_ascii_case("inherit") {
+                    (true, false)
+                } else if kind.eq_ignore_ascii_case("none") {
+                    (false, true)
+                } else {
+                    (false, false)
+                }
             }
         };
-        let effective_raw_auth: Option<AuthConfigDto> = if request_inherits_auth {
+        let folder_auth_dto: Option<AuthConfigDto> = if request_inherits_auth {
             folder_inheritance
                 .as_ref()
                 .and_then(|fi| fi.auth.as_ref())
@@ -418,8 +423,15 @@ impl AppCoreState {
         } else {
             None
         };
+        let effective_raw_auth: Option<&AuthConfigDto> = if request_inherits_auth {
+            folder_auth_dto.as_ref()
+        } else if request_explicit_none {
+            None
+        } else {
+            args.auth.as_ref()
+        };
 
-        let expanded_auth = match effective_raw_auth.as_ref().or(args.auth.as_ref()) {
+        let expanded_auth = match effective_raw_auth {
             Some(auth) => Some(expand_auth_config(self, &tctx, auth)?),
             None => None,
         };
@@ -813,7 +825,7 @@ impl AppCoreState {
         })?;
         result
             .read_line_range(start_line, count)
-            .map_err(|err| PayloadUriError::Internal(err.to_string()))
+            .map_err(map_protocol_range_error)
     }
 
     pub fn read_raw_slice(
@@ -835,7 +847,7 @@ impl AppCoreState {
         })?;
         result
             .read_byte_range(offset, length)
-            .map_err(|err| PayloadUriError::Internal(err.to_string()))
+            .map_err(map_protocol_range_error)
     }
 
     pub fn read_raw_payload(
@@ -2113,7 +2125,7 @@ pub struct ExecutionSummaryDto {
     pub preview_text: Option<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AuthConfigDto {
     #[serde(rename = "type")]
@@ -2845,6 +2857,20 @@ pub fn validate_execute_args(args: &ExecuteHttpArgs) -> Result<(), String> {
     Ok(())
 }
 
+fn map_protocol_range_error(err: radome_protocols::ProtocolError) -> PayloadUriError {
+    match err {
+        radome_protocols::ProtocolError::InvalidPayloadState(msg) => {
+            PayloadUriError::BadRequest(msg)
+        }
+        radome_protocols::ProtocolError::Io(io_err)
+            if io_err.kind() == std::io::ErrorKind::NotFound =>
+        {
+            PayloadUriError::NotFound(io_err.to_string())
+        }
+        other => PayloadUriError::Internal(other.to_string()),
+    }
+}
+
 pub fn is_valid_execution_id(execution_id: &str) -> bool {
     !execution_id.is_empty()
         && execution_id.len() <= 64
@@ -3339,7 +3365,12 @@ pub(crate) fn apply_auth_config(
             if name.is_empty() || val.is_empty() {
                 return Ok(());
             }
-            let location = match auth.api_key_in.as_deref() {
+            let location = match auth
+                .api_key_in
+                .as_deref()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .as_deref()
+            {
                 Some("query") => ApiKeyLocation::Query,
                 Some("cookie") => ApiKeyLocation::Cookie,
                 _ => ApiKeyLocation::Header,
@@ -5417,6 +5448,439 @@ mod tests {
         assert!(!mock_routes.is_empty());
 
         let _ = std::fs::remove_dir_all(&base);
+        Ok(())
+    }
+
+    fn fresh_workspace_state(label: &str) -> Result<(AppCoreState, PathBuf, PathBuf), String> {
+        let spill = std::env::temp_dir().join(format!("radome-{label}-spill-{}", Ulid::new()));
+        let ws = std::env::temp_dir().join(format!("radome-{label}-ws-{}", Ulid::new()));
+        let engine = HttpEngine::new(spill.clone()).map_err(|e| e.to_string())?;
+        let state = AppCoreState::new(engine);
+        state.init_workspace(ws.to_string_lossy().into_owned(), "Test WS")?;
+        Ok((state, ws, spill))
+    }
+
+    #[test]
+    fn save_workspace_request_non_http_omits_http_section() -> Result<(), String> {
+        let (state, ws, spill) = fresh_workspace_state("nonhttp")?;
+        let rel = "collections/graphql/query.req.yaml";
+        state.save_workspace_request(
+            rel,
+            SaveWorkspaceRequestSpecDto {
+                name: "Query".to_owned(),
+                protocol: Some("graphql".to_owned()),
+                graphql: Some(GraphqlSpecDto {
+                    endpoint: "https://api.example/graphql".to_owned(),
+                    query: "{ ping }".to_owned(),
+                    ..GraphqlSpecDto::default()
+                }),
+                ..SaveWorkspaceRequestSpecDto::default()
+            },
+        )?;
+
+        let spec: RequestSpec = read_yaml(&ws.join(rel)).map_err(|e| e.to_string())?;
+        assert!(spec.http.is_none());
+        assert_eq!(
+            spec.graphql.as_ref().map(|g| g.endpoint.as_str()),
+            Some("https://api.example/graphql")
+        );
+
+        let _ = std::fs::remove_dir_all(&ws);
+        let _ = std::fs::remove_dir_all(&spill);
+        Ok(())
+    }
+
+    #[test]
+    fn save_workspace_request_preserves_omitted_tags_and_description() -> Result<(), String> {
+        let (state, ws, spill) = fresh_workspace_state("preserve")?;
+        let rel = "collections/demo/preserve.req.yaml";
+        state.save_workspace_request(
+            rel,
+            SaveWorkspaceRequestSpecDto {
+                name: "Preserve".to_owned(),
+                protocol: Some("http".to_owned()),
+                method: Some("GET".to_owned()),
+                url: Some("https://example.test/one".to_owned()),
+                description: Some("Keep me".to_owned()),
+                tags: vec!["smoke".to_owned(), "v1".to_owned()],
+                ..SaveWorkspaceRequestSpecDto::default()
+            },
+        )?;
+        state.save_workspace_request(
+            rel,
+            SaveWorkspaceRequestSpecDto {
+                name: "Preserve".to_owned(),
+                protocol: Some("http".to_owned()),
+                method: Some("POST".to_owned()),
+                url: Some("https://example.test/two".to_owned()),
+                ..SaveWorkspaceRequestSpecDto::default()
+            },
+        )?;
+
+        let spec: RequestSpec = read_yaml(&ws.join(rel)).map_err(|e| e.to_string())?;
+        assert_eq!(spec.tags, vec!["smoke".to_owned(), "v1".to_owned()]);
+        assert_eq!(spec.description.as_deref(), Some("Keep me"));
+        let http = spec
+            .http
+            .as_ref()
+            .ok_or_else(|| "missing http".to_owned())?;
+        assert_eq!(http.method, "POST");
+        assert_eq!(http.url, "https://example.test/two");
+
+        let _ = std::fs::remove_dir_all(&ws);
+        let _ = std::fs::remove_dir_all(&spill);
+        Ok(())
+    }
+
+    #[test]
+    fn delete_workspace_request_only_deletes_req_yaml_files() -> Result<(), String> {
+        let (state, ws, spill) = fresh_workspace_state("delete-req")?;
+        let folder = state.create_workspace_folder("", "Demo")?;
+        let CollectionNodeDto::Folder {
+            relative_path: Some(folder_rel),
+            ..
+        } = folder
+        else {
+            return Err("expected folder node".to_owned());
+        };
+        state.save_workspace_request(
+            &format!("{folder_rel}/ping.req.yaml"),
+            SaveWorkspaceRequestSpecDto {
+                name: "Ping".to_owned(),
+                ..SaveWorkspaceRequestSpecDto::default()
+            },
+        )?;
+        state.save_folder_meta(SaveFolderMetaArgsDto {
+            relative_path: folder_rel.clone(),
+            name: Some("Demo".to_owned()),
+            ..SaveFolderMetaArgsDto::default()
+        })?;
+        assert!(state.delete_workspace_request(&folder_rel).is_err());
+        assert!(
+            state
+                .delete_workspace_request(&format!("{folder_rel}/_folder.yaml"))
+                .is_err()
+        );
+        assert!(ws.join(&folder_rel).join("_folder.yaml").is_file());
+        state.delete_workspace_request(&format!("{folder_rel}/ping.req.yaml"))?;
+        assert!(!ws.join(&folder_rel).join("ping.req.yaml").exists());
+
+        let _ = std::fs::remove_dir_all(&ws);
+        let _ = std::fs::remove_dir_all(&spill);
+        Ok(())
+    }
+
+    #[test]
+    fn save_folder_meta_none_scheme_persists_explicit_override() -> Result<(), String> {
+        let (state, ws, spill) = fresh_workspace_state("folder-none")?;
+        let folder = state.create_workspace_folder("", "NoAuth")?;
+        let CollectionNodeDto::Folder {
+            relative_path: Some(folder_rel),
+            ..
+        } = folder
+        else {
+            return Err("expected folder node".to_owned());
+        };
+        state.save_folder_meta(SaveFolderMetaArgsDto {
+            relative_path: folder_rel.clone(),
+            auth: Some(FolderAuthConfigDto {
+                scheme: "none".to_owned(),
+                params: BTreeMap::new(),
+            }),
+            ..SaveFolderMetaArgsDto::default()
+        })?;
+
+        let spec: radome_core::FolderSpec =
+            read_yaml(&ws.join(&folder_rel).join("_folder.yaml")).map_err(|e| e.to_string())?;
+        assert_eq!(spec.auth.as_ref().map(|a| a.scheme.as_str()), Some("none"));
+
+        let _ = std::fs::remove_dir_all(&ws);
+        let _ = std::fs::remove_dir_all(&spill);
+        Ok(())
+    }
+
+    #[test]
+    fn list_workspace_tree_skips_corrupted_yaml_files() -> Result<(), String> {
+        let (state, ws, spill) = fresh_workspace_state("resilient-tree")?;
+        let folder = state.create_workspace_folder("", "Resilient")?;
+        let CollectionNodeDto::Folder {
+            relative_path: Some(folder_rel),
+            ..
+        } = folder
+        else {
+            return Err("expected folder".to_owned());
+        };
+        std::fs::write(
+            ws.join(&folder_rel).join("broken.req.yaml"),
+            ":::invalid: [",
+        )
+        .map_err(|e| e.to_string())?;
+        state.save_workspace_request(
+            &format!("{folder_rel}/good.req.yaml"),
+            SaveWorkspaceRequestSpecDto {
+                name: "Good Req".to_owned(),
+                method: Some("GET".to_owned()),
+                url: Some("https://example.test/ok".to_owned()),
+                ..SaveWorkspaceRequestSpecDto::default()
+            },
+        )?;
+
+        let tree = state.list_workspace_tree()?;
+        let found = tree.iter().any(|n| match n {
+            CollectionNodeDto::Folder { children, .. } => children.iter().any(|c| match c {
+                CollectionNodeDto::Request(r) => r.name == "Good Req",
+                CollectionNodeDto::Folder { .. } => false,
+            }),
+            CollectionNodeDto::Request(_) => false,
+        });
+        assert!(found);
+
+        let _ = std::fs::remove_dir_all(&ws);
+        let _ = std::fs::remove_dir_all(&spill);
+        Ok(())
+    }
+
+    #[test]
+    fn api_key_in_location_is_case_insensitive() -> Result<(), String> {
+        let (state, ws, spill) = fresh_workspace_state("apikey-case")?;
+        let mut auth = AuthConfigDto::default();
+        auth.auth_type = "api_key".to_owned();
+        auth.api_key_name = Some("api_key".to_owned());
+        auth.api_key_value = Some("abc123".to_owned());
+        auth.api_key_in = Some("Query".to_owned());
+        let mut url = "https://example.test/items".to_owned();
+        let mut headers = Vec::new();
+        apply_auth_config(&state, &auth, "GET", &mut url, &mut headers, b"")?;
+        assert!(url.contains("api_key=abc123"));
+
+        let mut cookie_auth = AuthConfigDto::default();
+        cookie_auth.auth_type = "api_key".to_owned();
+        cookie_auth.api_key_name = Some("sid".to_owned());
+        cookie_auth.api_key_value = Some("xyz".to_owned());
+        cookie_auth.api_key_in = Some("COOKIE".to_owned());
+        apply_auth_config(&state, &cookie_auth, "GET", &mut url, &mut headers, b"")?;
+        assert!(
+            headers
+                .iter()
+                .any(|(k, v)| k == "Cookie" && v.contains("sid=xyz"))
+        );
+
+        let _ = std::fs::remove_dir_all(&ws);
+        let _ = std::fs::remove_dir_all(&spill);
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn explicit_request_auth_none_disables_inherited_folder_auth() -> Result<(), String> {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .map_err(|e| e.to_string())?;
+        let addr = listener.local_addr().map_err(|e| e.to_string())?;
+        let server = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    let req_str = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+                    let has_auth = req_str.contains("\r\nauthorization:");
+                    let body = format!("{{\"hasAuth\":{has_auth}}}");
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let (state, ws, spill) = fresh_workspace_state("auth-none-override")?;
+        state.set_vault_secret("FOLDER_TOK", "secret-folder-token".to_owned())?;
+        let folder = state.create_workspace_folder("", "Secured")?;
+        let CollectionNodeDto::Folder {
+            relative_path: Some(folder_rel),
+            ..
+        } = folder
+        else {
+            return Err("expected folder".to_owned());
+        };
+        state.save_folder_meta(SaveFolderMetaArgsDto {
+            relative_path: folder_rel.clone(),
+            auth: Some(FolderAuthConfigDto {
+                scheme: "bearer".to_owned(),
+                params: BTreeMap::from([(
+                    "token".to_owned(),
+                    "{{ secret.FOLDER_TOK }}".to_owned(),
+                )]),
+            }),
+            ..SaveFolderMetaArgsDto::default()
+        })?;
+
+        // 1) `inherit` (or omitted auth) inherits the folder Bearer token.
+        let mut inherit_auth = AuthConfigDto::default();
+        inherit_auth.auth_type = "inherit".to_owned();
+        let inherited_res = state
+            .execute_http_request(ExecuteHttpArgs {
+                method: "GET".to_owned(),
+                url: format!("http://{addr}/check"),
+                headers: Vec::new(),
+                body: None,
+                auth: Some(inherit_auth),
+                tls: None,
+                proxy: None,
+                body_mode: None,
+                multipart_fields: None,
+                binary_file_path: None,
+                binary_data_base64: None,
+                binary_file_name: None,
+                binary_content_type: None,
+                env_name: None,
+                env_overrides: None,
+                use_cookie_jar: Some(false),
+                folder_path: Some(folder_rel.clone()),
+                relative_path: None,
+                follow_redirects: None,
+                max_redirects: None,
+                timeout_ms: None,
+            })
+            .await?;
+        assert!(
+            inherited_res
+                .preview_text
+                .as_deref()
+                .unwrap_or("")
+                .contains("\"hasAuth\":true")
+        );
+
+        // 2) Explicit `none` suppresses the inherited folder Bearer token.
+        let mut none_auth = AuthConfigDto::default();
+        none_auth.auth_type = "none".to_owned();
+        let opt_out_res = state
+            .execute_http_request(ExecuteHttpArgs {
+                method: "GET".to_owned(),
+                url: format!("http://{addr}/check"),
+                headers: Vec::new(),
+                body: None,
+                auth: Some(none_auth),
+                tls: None,
+                proxy: None,
+                body_mode: None,
+                multipart_fields: None,
+                binary_file_path: None,
+                binary_data_base64: None,
+                binary_file_name: None,
+                binary_content_type: None,
+                env_name: None,
+                env_overrides: None,
+                use_cookie_jar: Some(false),
+                folder_path: Some(folder_rel),
+                relative_path: None,
+                follow_redirects: None,
+                max_redirects: None,
+                timeout_ms: None,
+            })
+            .await?;
+        assert!(
+            opt_out_res
+                .preview_text
+                .as_deref()
+                .unwrap_or("")
+                .contains("\"hasAuth\":false")
+        );
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(&ws);
+        let _ = std::fs::remove_dir_all(&spill);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn runner_fails_unknown_assertion_sanitizes_junit_and_warns_truncated_rows()
+    -> Result<(), String> {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .map_err(|e| e.to_string())?;
+        let addr = listener.local_addr().map_err(|e| e.to_string())?;
+        let server = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    let body = "ok\x00\x07\x1b";
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let (state, ws, spill) = fresh_workspace_state("runner-hardening")?;
+        state.save_workspace_request(
+            "collections/check.req.yaml",
+            SaveWorkspaceRequestSpecDto {
+                name: "Ctrl\x00Check".to_owned(),
+                method: Some("GET".to_owned()),
+                url: Some(format!("http://{addr}/ctrl")),
+                assertions: Some(vec![workspace_ops::RequestAssertionDto {
+                    id: "a1".to_owned(),
+                    target: "bogus_target".to_owned(),
+                    expression: String::new(),
+                    operator: "eq".to_owned(),
+                    expected: "200".to_owned(),
+                    enabled: true,
+                }]),
+                ..SaveWorkspaceRequestSpecDto::default()
+            },
+        )?;
+
+        let mut rows_json = String::from("[");
+        for i in 0..105usize {
+            if i > 0 {
+                rows_json.push(',');
+            }
+            let _ = std::fmt::Write::write_fmt(&mut rows_json, format_args!("{{\"i\":{i}}}"));
+        }
+        rows_json.push(']');
+
+        let report = state
+            .run_collection_with_options(RunCollectionOptionsDto {
+                folder_path: None,
+                env_name: None,
+                stop_on_error: true,
+                iterations: None,
+                delay_ms: None,
+                data_csv: None,
+                data_json: Some(rows_json),
+            })
+            .await?;
+
+        assert_eq!(report.failed, 1);
+        assert!(
+            report.cases[0]
+                .failures
+                .iter()
+                .any(|f| f.contains("unsupported assertion target"))
+        );
+        assert_eq!(report.warnings.len(), 1);
+        assert!(report.warnings[0].contains("truncated"));
+        assert!(!report.junit_xml.contains('\x00'));
+        assert!(!report.junit_xml.contains('\x07'));
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(&ws);
+        let _ = std::fs::remove_dir_all(&spill);
         Ok(())
     }
 }

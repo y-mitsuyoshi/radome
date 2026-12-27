@@ -2,6 +2,7 @@
 //! `OpenAPI` 3.1.0 YAML, and HAR 1.2 JSON with strict secret masking.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 
 use radome_core::{EnvironmentFile, HeaderItem, ProtocolKind, RequestSpec};
 use serde::{Deserialize, Serialize};
@@ -1233,6 +1234,7 @@ fn sanitize_and_split_url(
     };
 
     let base_without_query = sanitize_url_userinfo(raw_base, mask_secrets, masked_count);
+    let base_without_query = sanitize_url_path(&base_without_query, mask_secrets, masked_count);
 
     let mut query_params = Vec::new();
     let mut rebuilt_query_parts = Vec::new();
@@ -1269,6 +1271,8 @@ fn sanitize_and_split_url(
         }
     }
 
+    let fragment = fragment.map(|frag| sanitize_fragment(&frag, mask_secrets, masked_count));
+
     let mut full_url = base_without_query.clone();
     if !rebuilt_query_parts.is_empty() {
         full_url.push('?');
@@ -1285,6 +1289,71 @@ fn sanitize_and_split_url(
         fragment,
         full_url,
     }
+}
+
+fn sanitize_fragment(fragment: &str, mask_secrets: bool, masked_count: &mut usize) -> String {
+    if !mask_secrets {
+        return fragment.to_owned();
+    }
+    let mut rebuilt = Vec::new();
+    let mut masked_here = 0usize;
+    for pair in fragment.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (raw_k, raw_v_opt) = match pair.split_once('=') {
+            Some((k, v)) => (k, Some(v)),
+            None => (pair, None),
+        };
+        let decoded_k = percent_decode_query_key(raw_k);
+        let raw_v = raw_v_opt.unwrap_or("");
+        let sensitive = looks_like_secret_key(&decoded_k);
+        if (sensitive && !is_safe_secret_placeholder(raw_v)) || looks_like_raw_secret_value(raw_v) {
+            masked_here += 1;
+            let redacted = format!("<REDACTED:{}>", canonical_redaction_label(&decoded_k));
+            rebuilt.push(format!("{raw_k}={redacted}"));
+        } else {
+            rebuilt.push(pair.to_owned());
+        }
+    }
+    if masked_here > 0 {
+        *masked_count += masked_here;
+        return rebuilt.join("&");
+    }
+    if looks_like_raw_secret_value(fragment) {
+        *masked_count += 1;
+        return "<REDACTED:FRAGMENT>".to_owned();
+    }
+    fragment.to_owned()
+}
+
+fn sanitize_url_path(base: &str, mask_secrets: bool, masked_count: &mut usize) -> String {
+    if !mask_secrets {
+        return base.to_owned();
+    }
+    let Some((scheme, rest)) = base.split_once("://") else {
+        return base.to_owned();
+    };
+    let Some(idx) = rest.find('/') else {
+        return base.to_owned();
+    };
+    let (authority, path) = (&rest[..idx], &rest[idx..]);
+    let mut rebuilt = Vec::new();
+    let mut masked_here = 0usize;
+    for segment in path.split('/') {
+        let trimmed = segment.trim();
+        if !trimmed.is_empty() && looks_like_raw_secret_value(trimmed) {
+            masked_here += 1;
+            rebuilt.push("<REDACTED:PATH_SECRET>");
+        } else {
+            rebuilt.push(segment);
+        }
+    }
+    if masked_here == 0 {
+        return base.to_owned();
+    }
+    *masked_count += masked_here;
+    format!("{scheme}://{authority}{}", rebuilt.join("/"))
 }
 
 fn sanitize_url_userinfo(base: &str, mask_secrets: bool, masked_count: &mut usize) -> String {
@@ -1352,6 +1421,13 @@ fn sanitize_env_value(
         *masked_count += 1;
         return format!("<REDACTED:{}>", canonical_redaction_label(key));
     }
+    if value.contains("://") {
+        let before = *masked_count;
+        let sanitized = sanitize_and_split_url(value, true, masked_count);
+        if *masked_count > before {
+            return sanitized.full_url;
+        }
+    }
     value.to_owned()
 }
 
@@ -1360,7 +1436,12 @@ fn sanitize_body(body: &str, mask_secrets: bool, masked_count: &mut usize) -> St
         return body.to_owned();
     }
     let Ok(mut val) = serde_json::from_str::<Value>(body) else {
-        return body.to_owned();
+        let (sanitized, masked_here) = sanitize_non_json_body(body);
+        if masked_here == 0 {
+            return body.to_owned();
+        }
+        *masked_count += masked_here;
+        return sanitized;
     };
     let mut masked_here = 0usize;
     mask_sensitive_json_value(&mut val, 0, &mut masked_here);
@@ -1369,6 +1450,304 @@ fn sanitize_body(body: &str, mask_secrets: bool, masked_count: &mut usize) -> St
     }
     *masked_count += masked_here;
     serde_json::to_string(&val).unwrap_or_else(|_| body.to_owned())
+}
+
+fn looks_like_form_urlencoded(body: &str) -> bool {
+    if body.contains('<') || body.contains('\n') || body.contains('\r') || !body.contains('=') {
+        return false;
+    }
+    let mut parts = body.split('&').filter(|part| !part.is_empty());
+    let Some(first) = parts.next() else {
+        return false;
+    };
+    first.contains('=') && parts.all(|part| part.contains('='))
+}
+
+fn sanitize_non_json_body(body: &str) -> (String, usize) {
+    if looks_like_form_urlencoded(body) {
+        return sanitize_form_urlencoded_body(body);
+    }
+    let (xml_body, mut masked_here) = mask_xml_secret_tags(body);
+    let (kv_body, kv_masked) = mask_text_key_values(&xml_body);
+    masked_here += kv_masked;
+    let (raw_body, raw_masked) = mask_standalone_raw_secrets(&kv_body);
+    masked_here += raw_masked;
+    if masked_here == 0 {
+        (body.to_owned(), 0)
+    } else {
+        (raw_body, masked_here)
+    }
+}
+
+fn sanitize_form_urlencoded_body(body: &str) -> (String, usize) {
+    if !looks_like_form_urlencoded(body) {
+        return (body.to_owned(), 0);
+    }
+    let parts: Vec<&str> = body.split('&').filter(|part| !part.is_empty()).collect();
+    let mut rebuilt = Vec::with_capacity(parts.len());
+    let mut masked_here = 0usize;
+    for part in parts {
+        let Some((raw_k, raw_v)) = part.split_once('=') else {
+            continue;
+        };
+        let decoded_k = percent_decode_query_key(raw_k);
+        if (looks_like_secret_key(&decoded_k) && !is_safe_secret_placeholder(raw_v))
+            || looks_like_raw_secret_value(raw_v)
+        {
+            masked_here += 1;
+            rebuilt.push(format!(
+                "{raw_k}=<REDACTED:{}>",
+                canonical_redaction_label(&decoded_k)
+            ));
+        } else {
+            rebuilt.push(part.to_owned());
+        }
+    }
+    if masked_here == 0 {
+        (body.to_owned(), 0)
+    } else {
+        (rebuilt.join("&"), masked_here)
+    }
+}
+
+const PLAINTEXT_SENSITIVE_KEYS: &[&str] = &[
+    "password",
+    "passwd",
+    "secret",
+    "client_secret",
+    "token",
+    "access_token",
+    "refresh_token",
+    "id_token",
+    "auth_token",
+    "session_token",
+    "api_key",
+    "apikey",
+    "api-key",
+    "x-api-key",
+    "authorization",
+];
+
+const SENSITIVE_XML_TAGS: &[&str] = &[
+    "password",
+    "passwd",
+    "secret",
+    "client_secret",
+    "token",
+    "access_token",
+    "refresh_token",
+    "api_key",
+    "apikey",
+    "authorization",
+];
+
+fn is_plaintext_secret_key(raw: &str) -> bool {
+    let lower = raw.trim().to_ascii_lowercase();
+    PLAINTEXT_SENSITIVE_KEYS.contains(&lower.as_str())
+}
+
+fn is_text_key_char(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || ch == '_' || ch == '-'
+}
+
+fn mask_xml_secret_tags(input: &str) -> (String, usize) {
+    if !input.contains('<') {
+        return (input.to_owned(), 0);
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut masked_here = 0usize;
+    let mut i = 0usize;
+    while i < input.len() {
+        let ch = input[i..].chars().next().unwrap_or('\0');
+        if ch == '<'
+            && let Some(rel_end) = input[i + 1..].find('>')
+        {
+            let tag_close = i + 1 + rel_end;
+            let tag_inner = &input[i + 1..tag_close];
+            let name_end = tag_inner
+                .find(|c: char| c.is_whitespace() || c == '/')
+                .unwrap_or(tag_inner.len());
+            let name = &tag_inner[..name_end];
+            let lower_name = name.to_ascii_lowercase();
+            if SENSITIVE_XML_TAGS.contains(&lower_name.as_str()) && !tag_inner.ends_with('/') {
+                let content_start = tag_close + 1;
+                let close_tag = format!("</{name}>");
+                if let Some(rel_close) = input[content_start..].find(&close_tag) {
+                    let inner = &input[content_start..content_start + rel_close];
+                    if !inner.is_empty() && !is_safe_secret_placeholder(inner) {
+                        out.push_str(&input[i..content_start]);
+                        let _ = write!(out, "<REDACTED:{}>", canonical_redaction_label(name));
+                        masked_here += 1;
+                        i = content_start + rel_close;
+                        continue;
+                    }
+                }
+            }
+        }
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    (out, masked_here)
+}
+
+#[allow(clippy::too_many_lines)]
+fn mask_text_key_values(input: &str) -> (String, usize) {
+    let mut out = String::with_capacity(input.len());
+    let mut masked_here = 0usize;
+    let mut i = 0usize;
+    while i < input.len() {
+        let ch = input[i..].chars().next().unwrap_or('\0');
+        let at_boundary = input[..i]
+            .chars()
+            .next_back()
+            .is_none_or(|prev| !is_text_key_char(prev));
+        if is_text_key_char(ch) && at_boundary {
+            let key_start = i;
+            let mut key_end = i;
+            while key_end < input.len() {
+                let c = input[key_end..].chars().next().unwrap_or('\0');
+                if is_text_key_char(c) {
+                    key_end += c.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            let key = &input[key_start..key_end];
+            let mut sep_idx = key_end;
+            while sep_idx < input.len() {
+                let c = input[sep_idx..].chars().next().unwrap_or('\0');
+                if c == ' ' || c == '\t' || c == '"' || c == '\'' {
+                    sep_idx += c.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            if sep_idx < input.len() {
+                let sep = input[sep_idx..].chars().next().unwrap_or('\0');
+                if (sep == '=' || sep == ':') && is_plaintext_secret_key(key) {
+                    let mut val_start = sep_idx + sep.len_utf8();
+                    while val_start < input.len() {
+                        let c = input[val_start..].chars().next().unwrap_or('\0');
+                        if c == ' ' || c == '\t' {
+                            val_start += c.len_utf8();
+                        } else {
+                            break;
+                        }
+                    }
+                    if val_start < input.len() {
+                        let first = input[val_start..].chars().next().unwrap_or('\0');
+                        let label = canonical_redaction_label(key);
+                        if first == '"' || first == '\'' {
+                            let after_quote = val_start + first.len_utf8();
+                            if let Some(rel_close) = input[after_quote..].find(first) {
+                                let close_idx = after_quote + rel_close;
+                                let inner = &input[after_quote..close_idx];
+                                if !inner.is_empty() && !is_safe_secret_placeholder(inner) {
+                                    out.push_str(&input[i..after_quote]);
+                                    let _ = write!(out, "<REDACTED:{label}>");
+                                    masked_here += 1;
+                                    i = close_idx;
+                                    continue;
+                                }
+                            }
+                        } else {
+                            let mut val_end = val_start;
+                            if input[val_start..].starts_with("{{")
+                                && let Some(rel_close) = input[val_start + 2..].find("}}")
+                            {
+                                val_end = val_start + 2 + rel_close + 2;
+                            }
+                            while val_end < input.len() {
+                                let c = input[val_end..].chars().next().unwrap_or('\0');
+                                if c.is_whitespace()
+                                    || matches!(c, '&' | '"' | '\'' | '<' | '>' | ',' | ';')
+                                {
+                                    break;
+                                }
+                                val_end += c.len_utf8();
+                            }
+                            let value = &input[val_start..val_end];
+                            if !value.is_empty() && !is_safe_secret_placeholder(value) {
+                                out.push_str(&input[i..val_start]);
+                                let _ = write!(out, "<REDACTED:{label}>");
+                                masked_here += 1;
+                                i = val_end;
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    (out, masked_here)
+}
+
+fn is_raw_secret_token_delimiter(ch: char) -> bool {
+    ch.is_whitespace()
+        || matches!(
+            ch,
+            '"' | '\'' | '`' | '<' | '>' | '&' | ',' | ';' | '(' | ')' | '[' | ']' | '{' | '}'
+        )
+}
+
+fn trim_token_punctuation(token: &str) -> &str {
+    token.trim_matches(|c: char| {
+        matches!(
+            c,
+            '.' | ','
+                | ';'
+                | ':'
+                | '!'
+                | '?'
+                | '"'
+                | '\''
+                | '`'
+                | '('
+                | ')'
+                | '['
+                | ']'
+                | '{'
+                | '}'
+        )
+    })
+}
+
+fn flush_raw_secret_token(token: &mut String, out: &mut String, masked_here: &mut usize) {
+    if token.is_empty() {
+        return;
+    }
+    let candidate = trim_token_punctuation(token.trim());
+    let mut is_raw = looks_like_raw_secret_value(candidate);
+    if !is_raw && let Some((_, suffix)) = token.rsplit_once('=') {
+        let suffix = trim_token_punctuation(suffix.trim());
+        is_raw = looks_like_raw_secret_value(suffix);
+    }
+    if is_raw {
+        *masked_here += 1;
+        out.push_str("<REDACTED:SECRET>");
+    } else {
+        out.push_str(token);
+    }
+    token.clear();
+}
+
+fn mask_standalone_raw_secrets(input: &str) -> (String, usize) {
+    let mut out = String::with_capacity(input.len());
+    let mut masked_here = 0usize;
+    let mut token = String::new();
+    for ch in input.chars() {
+        if is_raw_secret_token_delimiter(ch) {
+            flush_raw_secret_token(&mut token, &mut out, &mut masked_here);
+            out.push(ch);
+        } else {
+            token.push(ch);
+        }
+    }
+    flush_raw_secret_token(&mut token, &mut out, &mut masked_here);
+    (out, masked_here)
 }
 
 fn mask_sensitive_json_value(val: &mut Value, depth: usize, masked_here: &mut usize) {
@@ -1470,12 +1849,40 @@ fn is_pure_template_value(val: &str) -> bool {
     saw_template
 }
 
+fn looks_like_base64_token(val: &str) -> bool {
+    !val.is_empty()
+        && val
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'-' | b'_'))
+}
+
 fn looks_like_raw_secret_value(val: &str) -> bool {
     let trimmed = val.trim();
     if trimmed.is_empty() || is_safe_secret_placeholder(trimmed) {
         return false;
     }
+    if let Some((scheme, rest)) = trimmed.split_once(' ') {
+        let basic_body = rest.trim();
+        if scheme.eq_ignore_ascii_case("basic")
+            && basic_body.len() >= 8
+            && looks_like_base64_token(basic_body)
+        {
+            return true;
+        }
+    }
     let body = strip_known_auth_scheme(trimmed).unwrap_or(trimmed);
+    if body.starts_with("eyJ")
+        && body.len() >= 20
+        && body.matches('.').count() >= 2
+        && body
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.' | '='))
+    {
+        return true;
+    }
+    if body.starts_with("whsec_") {
+        return true;
+    }
     [
         "sk_live_",
         "sk_test_",
@@ -2056,6 +2463,202 @@ mod tests {
             "integer"
         );
         assert_eq!(post_schema["properties"]["notes"]["type"], "null");
+    }
+
+    const TEST_JWT: &str = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c";
+
+    #[test]
+    fn raw_secret_value_detection_covers_basic_jwt_and_webhook_secrets() {
+        assert!(looks_like_raw_secret_value("Basic dXNlcjpwYXNz"));
+        assert!(looks_like_raw_secret_value(TEST_JWT));
+        assert!(looks_like_raw_secret_value("whsec_abc123"));
+        assert!(looks_like_raw_secret_value("Bearer sk_live_abcdef123456"));
+        assert!(looks_like_raw_secret_value("sk_live_abcdef123456"));
+        assert!(!looks_like_raw_secret_value("Bearer {{ secret.TOKEN }}"));
+        assert!(!looks_like_raw_secret_value("Basic {{ secret.TOKEN }}"));
+        assert!(!looks_like_raw_secret_value("eyJshort"));
+        assert!(!looks_like_raw_secret_value(
+            "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.onlyone"
+        ));
+        assert!(!looks_like_raw_secret_value("hello world"));
+    }
+
+    #[test]
+    fn form_urlencoded_body_masks_secrets_and_preserves_placeholders() {
+        let mut count = 0usize;
+        let masked = sanitize_body(
+            "password=rawsecret&user=alice&api_key=abc",
+            true,
+            &mut count,
+        );
+        assert_eq!(count, 2);
+        assert!(!masked.contains("rawsecret"));
+        assert!(!masked.contains("api_key=abc"));
+        assert!(masked.contains("password=<REDACTED:PASSWORD>"));
+        assert!(masked.contains("user=alice"));
+        assert!(masked.contains("api_key=<REDACTED:API_KEY>"));
+
+        let mut placeholder_count = 0usize;
+        let preserved = sanitize_body(
+            "password=$secret:DB_PASS&refresh_token={{ secret.REFRESH }}&user=alice",
+            true,
+            &mut placeholder_count,
+        );
+        assert_eq!(placeholder_count, 0);
+        assert_eq!(
+            preserved,
+            "password=$secret:DB_PASS&refresh_token={{ secret.REFRESH }}&user=alice"
+        );
+
+        let mut mixed_count = 0usize;
+        let mixed = sanitize_body(
+            "password=$secret:DB_PASS&api_key=abc",
+            true,
+            &mut mixed_count,
+        );
+        assert_eq!(mixed_count, 1);
+        assert!(mixed.contains("password=$secret:DB_PASS"));
+        assert!(mixed.contains("api_key=<REDACTED:API_KEY>"));
+        assert!(!mixed.contains("abc"));
+    }
+
+    #[test]
+    fn xml_and_plain_text_bodies_mask_secrets() {
+        let mut count = 0usize;
+        let xml = sanitize_body(
+            "<auth><password>rawsecret</password><user>alice</user></auth>",
+            true,
+            &mut count,
+        );
+        assert_eq!(count, 1);
+        assert!(!xml.contains("rawsecret"));
+        assert!(xml.contains("<password><REDACTED:PASSWORD></password>"));
+        assert!(xml.contains("<user>alice</user>"));
+
+        let mut auth_count = 0usize;
+        let authorization = sanitize_body(
+            "Authorization: Bearer sk_live_abcdef123456",
+            true,
+            &mut auth_count,
+        );
+        assert!(auth_count >= 1);
+        assert!(!authorization.contains("sk_live_abcdef123456"));
+        assert!(authorization.contains("<REDACTED:AUTHORIZATION>"));
+
+        let mut jwt_count = 0usize;
+        let jwt_body = format!("user=alice\ntoken={TEST_JWT}");
+        let jwt_masked = sanitize_body(&jwt_body, true, &mut jwt_count);
+        assert_eq!(jwt_count, 1);
+        assert!(!jwt_masked.contains(TEST_JWT));
+        assert!(jwt_masked.contains("token=<REDACTED:TOKEN>"));
+        assert!(jwt_masked.contains("user=alice"));
+
+        let mut standalone_count = 0usize;
+        let standalone = sanitize_body(
+            "credentials include eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c and ghp_abc123DEF",
+            true,
+            &mut standalone_count,
+        );
+        assert_eq!(standalone_count, 2);
+        assert!(!standalone.contains(TEST_JWT));
+        assert!(!standalone.contains("ghp_abc123DEF"));
+        assert!(standalone.contains("<REDACTED:SECRET>"));
+    }
+
+    #[test]
+    fn url_userinfo_path_query_and_fragment_secrets_are_masked() {
+        let mut count = 0usize;
+        let parsed = sanitize_and_split_url(
+            "https://user:pass@api.example.com/v1/keys/sk_live_abc123?api_key=secret#access_token=rawfrag",
+            true,
+            &mut count,
+        );
+        assert_eq!(count, 4);
+        assert!(!parsed.full_url.contains("user:pass"));
+        assert!(!parsed.full_url.contains("sk_live_abc123"));
+        assert!(!parsed.full_url.contains("api_key=secret"));
+        assert!(!parsed.full_url.contains("rawfrag"));
+        assert!(parsed.full_url.contains("<REDACTED:URL_CREDENTIALS>"));
+        assert!(parsed.full_url.contains("/v1/keys/<REDACTED:PATH_SECRET>"));
+        assert!(parsed.full_url.contains("api_key=<REDACTED:API_KEY>"));
+        assert!(
+            parsed
+                .full_url
+                .contains("access_token=<REDACTED:ACCESS_TOKEN>")
+        );
+        assert_eq!(
+            parsed.fragment.as_deref(),
+            Some("access_token=<REDACTED:ACCESS_TOKEN>")
+        );
+
+        let mut frag_count = 0usize;
+        let raw_fragment = sanitize_and_split_url(
+            "https://api.example.com/callback#eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c",
+            true,
+            &mut frag_count,
+        );
+        assert_eq!(frag_count, 1);
+        assert_eq!(
+            raw_fragment.fragment.as_deref(),
+            Some("<REDACTED:FRAGMENT>")
+        );
+        assert!(!raw_fragment.full_url.contains(TEST_JWT));
+        assert!(raw_fragment.full_url.ends_with("#<REDACTED:FRAGMENT>"));
+    }
+
+    #[test]
+    fn env_values_with_embedded_url_credentials_are_masked() {
+        let mut count = 0usize;
+        let db = sanitize_env_value(
+            "DATABASE_URL",
+            "postgres://dbuser:dbpass@db.example/app",
+            true,
+            &mut count,
+        );
+        assert_eq!(count, 1);
+        assert!(!db.contains("dbuser"));
+        assert!(!db.contains("dbpass"));
+        assert!(db.contains("<REDACTED:URL_CREDENTIALS>@db.example/app"));
+
+        let dsn = sanitize_env_value(
+            "SENTRY_DSN",
+            "https://abc123@o1.ingest.example/1",
+            true,
+            &mut count,
+        );
+        assert_eq!(count, 2);
+        assert!(!dsn.contains("abc123"));
+        assert!(dsn.contains("<REDACTED:URL_CREDENTIALS>@o1.ingest.example/1"));
+
+        let base = sanitize_env_value("BASE_URL", "https://api.example.com", true, &mut count);
+        assert_eq!(count, 2);
+        assert_eq!(base, "https://api.example.com");
+    }
+
+    #[test]
+    fn jwt_secrets_are_masked_in_headers_query_and_env() {
+        let mut count = 0usize;
+        let header = HeaderItem {
+            name: "X-Session".to_owned(),
+            value: TEST_JWT.to_owned(),
+            enabled: true,
+        };
+        let masked_header = sanitize_header_value(&header, true, &mut count);
+        assert!(!masked_header.contains(TEST_JWT));
+        assert!(masked_header.starts_with("<REDACTED:"));
+
+        let url = sanitize_and_split_url(
+            &format!("https://api.example.com/me?data={TEST_JWT}"),
+            true,
+            &mut count,
+        );
+        assert!(!url.full_url.contains(TEST_JWT));
+        assert!(url.full_url.contains("data=<REDACTED:DATA>"));
+
+        let env = sanitize_env_value("SESSION_BLOB", TEST_JWT, true, &mut count);
+        assert!(!env.contains(TEST_JWT));
+        assert!(env.contains("<REDACTED:"));
+        assert_eq!(count, 3);
     }
 
     #[test]

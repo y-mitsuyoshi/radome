@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   executeGraphQlRequest,
   executeGrpcRequest,
@@ -173,6 +173,7 @@ export function GrpcConsole() {
   const protoPath = grpcConfig.protoPath ?? "specs/echo.proto";
   const setProtoPath = (next: string) => setGrpcConfig({ protoPath: next });
   const [services, setServices] = useState<Array<{ service: string; methods: string[] }>>([
+    { service: "radome.sandbox.EchoService", methods: ["Echo"] },
     { service: "grpc.health.v1.Health", methods: ["Check", "Watch"] },
   ]);
   const service = grpcConfig.service ?? "grpc.health.v1.Health";
@@ -280,36 +281,42 @@ export function GrpcConsole() {
           placeholder="specs/service.proto"
           className="radome-input rounded border border-[#1F2B42] bg-[#0F1626] px-2 py-1 font-mono text-xs"
         />
-        <select
+        <input
+          type="text"
+          list="radome-grpc-services"
           aria-label={t("proto.grpc.serviceAria")}
           value={service}
           onChange={(e) => {
             const nextSvc = e.target.value;
             setService(nextSvc);
-            const firstMethod = services.find((s) => s.service === nextSvc)?.methods[0] ?? "";
-            setMethod(firstMethod);
+            const matched = services.find((s) => s.service === nextSvc);
+            if (matched && matched.methods[0]) {
+              setMethod(matched.methods[0]);
+            }
           }}
+          placeholder={t("proto.grpc.servicePlaceholder")}
           className="radome-input rounded border border-[#1F2B42] bg-[#0F1626] px-2 py-1 font-mono text-xs"
-        >
+        />
+        <datalist id="radome-grpc-services">
           {services.map((s) => (
-            <option key={s.service} value={s.service}>
-              {s.service}
-            </option>
+            <option key={s.service} value={s.service} />
           ))}
-        </select>
+        </datalist>
         <div className="flex gap-1">
-          <select
+          <input
+            type="text"
+            list="radome-grpc-methods"
             aria-label={t("proto.grpc.methodAria")}
             value={method}
             onChange={(e) => setMethod(e.target.value)}
+            placeholder={t("proto.grpc.methodPlaceholder")}
             className="radome-input min-w-0 flex-1 rounded border border-[#1F2B42] bg-[#0F1626] px-2 py-1 font-mono text-xs"
-          >
+          />
+          <datalist id="radome-grpc-methods">
             {currentMethods.map((m) => (
-              <option key={m} value={m}>
-                {m}
-              </option>
+              <option key={m} value={m} />
             ))}
-          </select>
+          </datalist>
           <select
             aria-label={t("proto.grpc.streamAria")}
             value={streamMode}
@@ -519,21 +526,35 @@ export function SseConsole() {
   const [events, setEvents] = useState<SseEventItem[]>([]);
   const [combineLlm, setCombineLlm] = useState(true);
   const [busy, setBusy] = useState(false);
+  const [stoppedNotice, setStoppedNotice] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const streamSeqRef = useRef(0);
 
   const sseUrl = url.trim() || "https://api.example.invalid/v1/chat/stream";
 
   const handleConnect = async () => {
+    const seq = ++streamSeqRef.current;
     setBusy(true);
+    setStoppedNotice(false);
     setError(null);
     try {
       const next = await sseConnect(sseUrl);
+      if (streamSeqRef.current !== seq) return;
       setEvents(next);
     } catch (err) {
+      if (streamSeqRef.current !== seq) return;
       setError(err instanceof Error ? err.message : String(err));
     } finally {
-      setBusy(false);
+      if (streamSeqRef.current === seq) {
+        setBusy(false);
+      }
     }
+  };
+
+  const handleStop = () => {
+    streamSeqRef.current += 1;
+    setBusy(false);
+    setStoppedNotice(true);
   };
 
   const combinedText = combineSseLlmChunks(events);
@@ -561,15 +582,37 @@ export function SseConsole() {
           />
           {t("proto.sse.combineLlm")}
         </label>
-        <button
-          type="button"
-          disabled={busy}
-          onClick={() => void handleConnect()}
-          className="shrink-0 whitespace-nowrap rounded bg-[#22D3EE] px-3 py-1.5 font-semibold text-[#0B1120] hover:bg-cyan-300 disabled:opacity-50"
-        >
-          {busy ? t("proto.sse.streaming") : t("proto.sse.subscribe")}
-        </button>
+        {busy ? (
+          <button
+            type="button"
+            data-testid="sse-stop-btn"
+            onClick={handleStop}
+            className="shrink-0 whitespace-nowrap rounded bg-rose-600 px-3 py-1.5 font-semibold text-white hover:bg-rose-500"
+          >
+            {t("proto.sse.stop")}
+          </button>
+        ) : (
+          <button
+            type="button"
+            onClick={() => void handleConnect()}
+            className="shrink-0 whitespace-nowrap rounded bg-[#22D3EE] px-3 py-1.5 font-semibold text-[#0B1120] hover:bg-cyan-300"
+          >
+            {t("proto.sse.subscribe")}
+          </button>
+        )}
       </div>
+
+      {busy && (
+        <div role="status" className="rounded border border-[#1F2B42] bg-[#0F1626] px-2.5 py-1 text-slate-300">
+          {t("proto.sse.streaming")}
+        </div>
+      )}
+
+      {stoppedNotice && !busy && (
+        <div role="status" className="rounded border border-amber-900/60 bg-amber-950/30 px-2.5 py-1 text-amber-200">
+          {t("proto.sse.stopped")}
+        </div>
+      )}
 
       {error && (
         <div role="alert" className="rounded border border-rose-900 bg-rose-950/60 p-2 text-rose-200">

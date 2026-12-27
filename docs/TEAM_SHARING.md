@@ -12,7 +12,7 @@ via `radome init` / desktop Init/Open Workspace:
 ```text
 <workspace>/
 ├── .radome/
-│   ├── workspace.yaml          # schema_version, id, name, ai_policy
+│   ├── workspace.yaml          # schema_version, id, name, ai_policy, description (optional)
 │   ├── team-policy.yaml        # team/org policy, AI floor, prod guard, notes
 │   └── secrets.vault.enc       # optional encrypted vault (ciphertext only)
 ├── environments/
@@ -32,11 +32,22 @@ via `radome init` / desktop Init/Open Workspace:
 - Environment variables support references: `{{ env.NAME }}`,
   `{{ secret.NAME }}`, or `$secret:NAME` (resolved from the vault/OS keyring
   when unlocked).
-- **Active environment**: resolution order is `base < active env < folder <
-  runtime` (shown in the drawer). The active environment selection is UI
+- **Active environment**: resolution order is `Global < Workspace base <
+  Sub-environment < Folder override < Runtime ephemeral` (shown in the
+  drawer). The active environment selection is UI
   session state (not written to `.radome/workspace.yaml`); on load the desktop
   picks an existing non-production environment (preferring `sandbox`) when the
   current selection is absent.
+- **Global variables**: the lowest-precedence `Global` layer is stored in
+  `global-env.yaml` (`get_global_variables` / `save_global_variables`).
+  `RADOME_GLOBAL_ENV_PATH` overrides the path; otherwise the file sits next to
+  `workspaces.json` in the platform config directory (in the Docker image
+  `/home/radome/.config/radome/global-env.yaml`). Edit it in the
+  Environment/Vault drawer **Global** tab.
+- **Workspace metadata**: `.radome/workspace.yaml` stores `schema_version`,
+  `id`, `name`, `ai_policy`, and an optional `description`; `name`,
+  `description`, and `ai_policy` are editable from the Workspace Manager
+  (`update_workspace_config`).
 
 ## 2. Encrypted Vault (`.radome/secrets.vault.enc`)
 
@@ -135,22 +146,27 @@ Fields: `schema_version`, `team_name`, `organization`, `ai_policy`,
 
 ## 5. Desktop UI Flows
 
-`EnvironmentVaultDrawer` has three tabs:
+`EnvironmentVaultDrawer` has four tabs:
 
 1. **Environments** (`env`): list/select active environment, mark production,
    edit variables, save `environments/<name>.yaml`, create/delete envs
    (`base` cannot be deleted), inspect merged variables.
-2. **Vault Secrets** (`vault`): status card (path, KDF summary, lock state),
+2. **Global** (`global`): edit shared key/value rows and save
+   `global-env.yaml` (`RADOME_GLOBAL_ENV_PATH` override, else next to
+   `workspaces.json`; in Docker `/home/radome/.config/radome/global-env.yaml`).
+3. **Vault Secrets** (`vault`): status card (path, KDF summary, lock state),
    unlock/initialize, lock, rotate passphrase, add/reveal/hide/delete secrets;
    secret values are masked in the list.
-3. **Team & Sharing** (`team`): edit/save `.radome/team-policy.yaml`, export
+4. **Team & Sharing** (`team`): edit/save `.radome/team-policy.yaml`, export
    team bundle (checkbox to include encrypted `secrets.vault.enc`), paste and
    import bundle JSON with an overwrite checkbox.
 
 Underlying app-core IPC/operations: `vault_status`,
 `vault_unlock_or_init`, `vault_lock`, `vault_rotate_passphrase`,
-`list/set/reveal/delete_vault_secret`, `get_team_policy`, `save_team_policy`,
-`export_team_bundle`, `import_team_bundle`, plus environment CRUD.
+`list/set/reveal/delete_vault_secret`, `get_global_variables`,
+`save_global_variables`, `update_workspace_config`, `get_team_policy`,
+`save_team_policy`, `export_team_bundle`, `import_team_bundle`, plus
+environment CRUD.
 
 ## 6. Security Caveats & Git Guidance
 

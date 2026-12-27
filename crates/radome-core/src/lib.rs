@@ -262,7 +262,11 @@ fn is_pure_template_secret_ref(input: &str) -> bool {
     let mut rest = input.trim();
     // Allow an optional well-known auth scheme prefix followed by whitespace before templates.
     for prefix in ["bearer ", "basic ", "token ", "apikey ", "digest ", "hawk "] {
-        if rest.len() > prefix.len() && rest[..prefix.len()].eq_ignore_ascii_case(prefix) {
+        if rest.len() > prefix.len()
+            && rest
+                .get(..prefix.len())
+                .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+        {
             rest = rest[prefix.len()..].trim_start();
             break;
         }
@@ -828,8 +832,23 @@ pub fn resolve_workspace_rel_path(workspace_root: &Path, rel: &str) -> Result<Pa
         ));
     }
     let mut joined = workspace_root.to_path_buf();
+    let mut still_exists = true;
     for segment in normalized.split('/') {
         joined.push(segment);
+        if !still_exists {
+            continue;
+        }
+        match fs::symlink_metadata(&joined) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(CoreError::PathTraversal(format!(
+                        "{normalized} (symlink component)"
+                    )));
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => still_exists = false,
+            Err(err) => return Err(CoreError::Io(err)),
+        }
     }
     Ok(joined)
 }
@@ -1887,5 +1906,113 @@ mod tests {
             let loaded = load_workspace_requests(dir.path()).unwrap();
             assert!(loaded.len() >= expected_min_reqs);
         }
+    }
+
+    #[test]
+    fn multibyte_auth_values_do_not_panic_and_raw_values_are_dropped() {
+        for token in [
+            "ああ",
+            "日本語",
+            "Bearer 日本語",
+            "Basic あいう",
+            "hawk ああ",
+            "bearer ああ",
+        ] {
+            let auth = RequestAuthSpec {
+                auth_type: "bearer".to_owned(),
+                token: Some(token.to_owned()),
+                password: Some(token.to_owned()),
+                api_key_value: Some(token.to_owned()),
+                oauth_access_token: Some(token.to_owned()),
+                ..RequestAuthSpec::default()
+            }
+            .sanitized_for_persistence();
+            assert_eq!(auth.token, None, "raw multibyte token `{token}` must drop");
+            assert_eq!(auth.password, None);
+            assert_eq!(auth.api_key_value, None);
+            assert_eq!(auth.oauth_access_token, None);
+        }
+
+        let safe = RequestAuthSpec {
+            auth_type: "Bearer".to_owned(),
+            token: Some("Bearer {{ secret.TOKEN }}".to_owned()),
+            ..RequestAuthSpec::default()
+        }
+        .sanitized_for_persistence();
+        assert_eq!(safe.auth_type, "bearer");
+        assert_eq!(safe.token.as_deref(), Some("Bearer {{ secret.TOKEN }}"));
+
+        // `FolderAuthConfig` shares the same template-secret check and must not panic either.
+        let folder_auth = workspace::FolderAuthConfig {
+            scheme: "Bearer".to_owned(),
+            params: BTreeMap::from([
+                ("token".to_owned(), "ああ".to_owned()),
+                ("access_token".to_owned(), "日本語".to_owned()),
+                (
+                    "refresh_token".to_owned(),
+                    "Bearer {{ secret.REFRESH }}".to_owned(),
+                ),
+            ]),
+        }
+        .sanitized_for_persistence();
+        assert_eq!(folder_auth.scheme, "bearer");
+        assert!(!folder_auth.params.contains_key("token"));
+        assert!(!folder_auth.params.contains_key("access_token"));
+        assert_eq!(
+            folder_auth.params.get("refresh_token").map(String::as_str),
+            Some("Bearer {{ secret.REFRESH }}")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_workspace_rel_path_rejects_symlink_components() {
+        use std::os::unix::fs::symlink;
+
+        let root_dir = tempfile::tempdir().unwrap();
+        let outside_dir = tempfile::tempdir().unwrap();
+        let root = root_dir.path();
+        let outside = outside_dir.path();
+        fs::create_dir_all(root.join("collections")).unwrap();
+        fs::write(outside.join("target.txt"), "outside").unwrap();
+        fs::write(root.join("collections").join("regular.req.yaml"), "ok").unwrap();
+
+        // Symlinked directory component must be rejected.
+        symlink(outside, root.join("collections").join("link")).unwrap();
+        let err = resolve_workspace_rel_path(root, "collections/link/x.req.yaml").unwrap_err();
+        assert!(
+            matches!(err, CoreError::PathTraversal(ref msg) if msg.contains("symlink")),
+            "expected symlink PathTraversal, got {err:?}"
+        );
+
+        // Symlinked file component must be rejected.
+        symlink(
+            outside.join("target.txt"),
+            root.join("collections").join("leak.req.yaml"),
+        )
+        .unwrap();
+        let err = resolve_workspace_rel_path(root, "collections/leak.req.yaml").unwrap_err();
+        assert!(
+            matches!(err, CoreError::PathTraversal(ref msg) if msg.contains("symlink")),
+            "expected symlink PathTraversal, got {err:?}"
+        );
+
+        // Regular and not-yet-existing paths keep resolving to the lexical join.
+        assert_eq!(
+            resolve_workspace_rel_path(root, "collections/regular.req.yaml").unwrap(),
+            root.join("collections").join("regular.req.yaml")
+        );
+        assert_eq!(
+            resolve_workspace_rel_path(root, "collections/newdir/new.req.yaml").unwrap(),
+            root.join("collections").join("newdir").join("new.req.yaml")
+        );
+
+        // A workspace root that is itself a symlink path chosen by the user remains valid.
+        let root_link = outside_dir.path().join("root-link");
+        symlink(root, &root_link).unwrap();
+        assert_eq!(
+            resolve_workspace_rel_path(&root_link, "collections/regular.req.yaml").unwrap(),
+            root_link.join("collections").join("regular.req.yaml")
+        );
     }
 }

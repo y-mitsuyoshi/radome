@@ -20,7 +20,7 @@
 | App Identifier | `dev.radome.app` | macOS Bundle ID / Windows MSIX / Linux AppID |
 | デスクトップパッケージ名 | `radome-desktop` | `apps/desktop/package.json`（`private: true`）・`src-tauri/Cargo.toml` のパッケージ名（lib 名 `radome_desktop_lib`） |
 | CLI バイナリ名 | `radome` | `radome init`, `radome send`, `radome run`, `radome import`, `radome snippet`, `radome lint` |
-| クレート命名 | `radome-core`, `radome-crypto`, `radome-protocols`, `radome-auth`, `radome-script`, `radome-mock`, `radome-compat`, `radome-ai`, `radome-cli` | 役割ごとに責務・依存境界を分離（workspace メンバーは 9 クレート） |
+| クレート命名 | `radome-core`, `radome-crypto`, `radome-protocols`, `radome-auth`, `radome-script`, `radome-mock`, `radome-compat`, `radome-ai`, `radome-app-core`, `radome-server`, `radome-sandbox`, `radome-cli` | 役割ごとに責務・依存境界を分離（workspace メンバーは 12 クレート） |
 | Tauri クレート | `apps/desktop/src-tauri`（`radome-desktop`） | workspace から `exclude`（理由は §3.1）。独自の lints と CI ジョブ `tauri-check` を持つ |
 | ワークスペース設定 DIR | `.radome/` | Git 管理下の `workspace.yaml` および `secrets.vault.enc` を格納 |
 | ローカルデータ DIR | OS 標準パス配下の `radome` | Windows: `%LOCALAPPDATA%\radome` / macOS: `~/Library/Application Support/dev.radome.app` / Linux: `~/.local/share/radome` |
@@ -59,7 +59,7 @@
 | フレームワーク | TypeScript 5.7 + React 19 + Vite 6 + Tailwind CSS v4（`@tailwindcss/vite`） |
 | 状態管理・仮想化・エディタ | Zustand 5、`@tanstack/react-virtual` 3.11、CodeMirror 6（`@codemirror/{state,view,commands,language,lang-json}`） |
 | Tauri 連携 | `@tauri-apps/api` 2.2（`invoke`）、`@tauri-apps/cli` 2.2 |
-| テスト | Vitest 3 + jsdom 25（DOM コンポーネントテスト用 devDependency。`pnpm test` = `vitest run`）。テストは 5 ファイル 49 件（`payloadRange.test.ts` 12, `tauri.test.ts` 15, `mockIpc.test.ts` 8, `useRadomeStore.test.ts` 8, `VirtualizedResponseViewer.test.tsx` 6） |
+| テスト | Vitest 3 + jsdom 25（DOM コンポーネントテスト用 devDependency。`pnpm test` = `vitest run`）。テストは 14 ファイル（`pnpm -C apps/desktop check` で実行; 例: `RadomeV3Parity.test.tsx`, `RadomeParity.test.tsx`, `RadomeDesktop.test.tsx`, `Sidebar.test.tsx`, `VirtualizedResponseViewer.test.tsx`, `lib/*.test.ts`, `store/*.test.ts`） |
 | スクリプト | `dev`（vite, port 1420 / strictPort）、`build`（vite build）、`typecheck`（`tsc --noEmit`）、`test`（vitest run）、`check`（`typecheck && test && build`）、`tauri` |
 | 環境変数型 | `src/vite-env.d.ts` に `ImportMetaEnv.VITE_RADOME_MOCK?: string` を定義 |
 | Lint | 専用 ESLint スクリプトは未設定（`check` は typecheck + test + build。ドキュメント・guardrails もこの実態に合わせる） |
@@ -80,7 +80,7 @@
 
 ### 3.1 ワークスペース方針
 
-- ルート `Cargo.toml` の workspace メンバーは `crates/*` の **9 クレート**。
+- ルート `Cargo.toml` の workspace メンバーは `crates/*` の **12 クレート**（`radome-ai`, `radome-app-core`, `radome-auth`, `radome-cli`, `radome-compat`, `radome-core`, `radome-crypto`, `radome-mock`, `radome-protocols`, `radome-sandbox`, `radome-script`, `radome-server`）。
 - `apps/desktop/src-tauri` は `exclude = ["apps/desktop/src-tauri"]` で **workspace から除外**する。理由: ヘッドレス環境（WSL / CI の Ubuntu ランナー等）で GTK / WebKitGTK のシステムライブラリなしにコアクレートの `fmt` / `clippy` / `test` を実行できるようにするため。Tauri クレートは独自の `[lints]` と `Cargo.lock` を持ち、CI の `tauri-check` ジョブ（3-OS、Linux は apt で開発依存を導入）で `cargo fmt --manifest-path ... -- --check`、`cargo check --locked --manifest-path apps/desktop/src-tauri/Cargo.toml`、Linux のみ `cargo test --locked --manifest-path apps/desktop/src-tauri/Cargo.toml --lib` を実行して検証する。
 - `Cargo.lock`（ルート）、`apps/desktop/pnpm-lock.yaml`、`apps/desktop/src-tauri/Cargo.lock` はリポジトリに保持する（`.gitignore` で無視しない）。
 - ルート直下の未参照 `src/`（`src/main.rs`）は本マイルストーンで削除済み。
@@ -163,7 +163,7 @@ radome/
 | `radome-mock` | `lint_openapi`（基本ルール）、`spawn_mock_server`（axum、静的ルート・`MockRoute.headers` 適用・遅延・キャプチャ） | Schema/Examples 由来の動的応答、強制エラー UI、OpenAPI エディタ連携 |
 | `radome-compat` | `import_curl`（値付きフラグ消費）、`import_insomnia_v4`、`import_postman_v21`、`import_openapi3`、`generate_snippet`（curl/rust/go/ts/python、機密ヘッダマスク、cURL `'` エスケープ） | Insomnia v5、Bruno、HAR、Swagger 2.0、Ruby/HTTPie、OpenAPI 同期 |
 | `radome-cli` | `init` / `send` / `run`（`*.req.yaml`、JUnit XML）/ `import` / `snippet` / `lint`、per-PID スピル + 終了時クリーンアップ、`tests/cli_smoke.rs` | 並列実行、CSV/JSON データ駆動、JSON/HTML レポート、アサーション統合 |
-| `radome-desktop` | Tauri コマンド 4 種、`radome-payload://`（`parse_payload_uri`・no-store/nosniff）、`AppState`（`HttpEngine` + `ExecutionStore` FIFO 16 + スピル削除/起動時 stale cleanup）、引数上限 16 MiB/256 headers、プラグイン 2 種 | ワークスペース/履歴/認証/モック/AI コマンド、アップデータ、3-OS バンドル |
+| `radome-desktop` | Tauri コマンド 69 コマンド（workspace/folder metadata, global variables, saved examples, workspace export, OpenAPI sync, runner options, raw payload slice 等）、`radome-payload://`（`parse_payload_uri`・no-store/nosniff）、`AppState`（`HttpEngine` + `ExecutionStore` FIFO 16 + スピル削除/起動時 stale cleanup）、引数上限 16 MiB/256 headers、プラグイン 2 種 | ワークスペース/履歴/認証/モック/AI コマンド、アップデータ、3-OS バンドル |
 
 > 注: `radome-script` / `radome-mock` / `radome-compat` は M1 でも上記の補助 API と単体テストを持つが、本マイルストーンの確認済みスコープでは本格拡張を行わない。
 
@@ -328,10 +328,18 @@ CREATE INDEX IF NOT EXISTS idx_history_req_time
 - `crates/radome-app-core/src/workspace_registry.rs` がローカル JSON レジストリ（`{ schema_version, active_path, workspaces: [{ path, name }] }`）を管理する。保存先は `RADOME_WORKSPACE_REGISTRY`（フルパス）優先、未設定時は Windows `%APPDATA%\Radome\workspaces.json`、macOS `$HOME/Library/Application Support/Radome/workspaces.json`、Linux `$XDG_CONFIG_HOME/radome/workspaces.json`（未設定時 `$HOME/.config/radome/workspaces.json`）。
 - 直近 20 件（`MAX_REGISTRY_ENTRIES = 20`）を新しい順で保持し、保存するのはパスと表示名のみ（シークレット・トークン・Vault パスフレーズは保存しない）。破損・未知スキーマは読み込み時に空として許容し、重複パスは正規化して排除、保存は一時ファイル + rename（Windows は明示的置換フォールバック、fsync なし）。保存エラー（読み取り専用の設定ディレクトリ等）は呼び出し元へエラーとして返る。パスの正規化（絶対化、`.`/`..` の字句的畳み込み、末尾区切り除去、Windows ドライブルートは区切り保持）はレコード作成時（init/open/restore）と全パス比較で行い、既存・手編集のレジストリエントリは保存時の文字列のまま一覧する。`list_workspaces` はアクティブワークスペースのメタデータが読めない/欠落していても失敗せず、保存済み一覧と `current: null`、アクティブエントリを `available: false` として返し、その状況でも `remove_workspace_entry` は非アクティブエントリの削除に成功する。
 - `init_workspace` / `open_workspace` 成功時に `record_workspace_opened` がレジストリを更新し、`list_workspaces` / `remove_workspace_entry` / `restore_last_workspace` を提供する。アクティブなワークスペースの一覧削除は拒否し、一覧からの削除はディスク上のファイルを削除しない。既存の `.radome/workspace.yaml` があるパスへの初期化は「already exists … open it instead」エラーで拒否して既存ワークスペースを上書きせず、空パスは拒否、空の名前は `"Radome Workspace"` に既定化する。
-- Tauri `.setup()` と `radome-server` の双方が起動時にレジストリを構成して `restore_last_workspace()` を実行し、前回のアクティブワークスペースを自動復元する。Tauri は `generate_handler!`、`radome-server` は IPC match の双方で 53 コマンド（`list_workspaces` / `remove_workspace_entry` を含む）を配線する。
+- Tauri `.setup()` と `radome-server` の双方が起動時にレジストリを構成して `restore_last_workspace()` を実行し、前回のアクティブワークスペースを自動復元する。Tauri は `generate_handler!`、`radome-server` は IPC match の双方で 69 コマンド（`list_workspaces` / `remove_workspace_entry` を含む）を配線する。
 - `radome-server` は `ServerConfig.workspace_registry` を `main.rs` で `default_workspace_registry_path()`（`RADOME_WORKSPACE_REGISTRY` 上書き、未設定時はプラットフォーム既定。Docker イメージでは `/home/radome/.config/radome/workspaces.json`）から設定する。`ServerState::from_config` はレジストリパス設定時に `restore_last_workspace()` を呼び、有効な保存済みアクティブワークスペースがない場合は `RADOME_DEMO_WORKSPACE` を `"Radome Docker Demo"` として open/init するフォールバックを行う。デモワークスペースの `.radome/workspace.yaml` が破損/読めない場合は stderr に警告を出してワークスペースなしで起動し（クラッシュループしない）、UI から作成/オープンできる。init/open はレジストリへ自動記録され、`list_workspaces` / `remove_workspace_entry` / `init_radome_workspace` / `open_radome_workspace` は HTTP IPC ブリッジ経由で動作するため、ブラウザ / Docker デモの Sidebar Workspaces 切り替えは Tauri アプリと同じく保存済み全ワークスペースを一覧する。
 - Docker デモでは `docker-compose.yml` が named volume `radome-workspace:/workspace` と `radome-config:/home/radome/.config/radome` をマウントし、`/workspace` 配下のワークスペースとレジストリをコンテナ再作成後も保持する（`Dockerfile` が `/home/radome/.config/radome` を `radome` 所有で作成）。`docker compose down -v` は保存データを削除する。
 - ワークスペース切替・初期化時は `set_workspace_state` が `workspace_root` / AI ポリシーを差し替え、アンロード済みチーム Vault スロット（`unlocked_vault`）をクリアする。フロントエンドは `useWorkspaceStore` の `switchWorkspace` / `openWorkspace` でツリー・環境・Vault 状態・チームポリシー・ワークスペース一覧を再取得する。New workspace… / Open path… フォームは空入力で開始し、パス未入力の間は送信を無効化する。詳細は `docs/WORKSPACES.md`。
+- V3 追加: Workspace Manager（Config: 名前/説明/AI ポリシー更新 + アクティブ workspace の inline export、Create: `empty`/`rest`/`graphql`/`sandbox` テンプレート、Open Existing、Saved list）。`init_workspace_with_template` / `update_workspace_config` / `workspace.yaml` の `description`。
+- Global variables: `default_global_env_path()`（`RADOME_GLOBAL_ENV_PATH` で上書き、既定は registry 隣の `global-env.yaml`、Docker では `/home/radome/.config/radome/global-env.yaml`）。優先順位は `Global < Workspace base < Sub-environment < Folder override < Runtime ephemeral`。
+- Folder/collection CRUD: `save_folder_meta`（headers/auth/variables、`scheme: none` で親 auth を無効化）、`save_workspace_request`（assertions/scripts/chain/settings/examples/protocol blocks を round-trip、非 HTTP は `http` ブロックなし、tags/description は省略時保持）、`move/rename/duplicate/delete_workspace_*`、DnD 移動、symlink 脱出防止と lexical 正規化。
+- Saved response examples: `save_response_example` / `delete_response_example` / `serve_examples_in_mock`。
+- OpenAPI bidirectional sync: `generate_collection_from_openapi` / `generate_openapi_from_workspace` / `generate_mock_routes_from_openapi`。
+- Workspace exports: `export_workspace_collection`（Insomnia v4 / Postman v2.1 / OpenAPI 3.1 / HAR 1.2; HTTP リクエストのみ、非 HTTP/構造化 query/form/multipart は省略、秘密マスクはベストエフォート）。
+- Data-driven Collection Runner: `run_collection` の `iterations` / `delayMs` / `dataCsv` / `dataJson`、JUnit XML + JSON レポート（CLI `radome run` はデータ駆動フラグ未対応）。
+- HEX raw slice: `read_payload_raw_slice`（生バイトを範囲取得し HEX 表示）。Network Console / JSON Tree Viewer / layout split toggle / inline variables popover。
 
 ---
 
@@ -607,7 +615,7 @@ pnpm -C apps/desktop dev
   - URL に `mock-error` を含む / `mock://error` で始まる: ネットワーク失敗を模擬する reject。
   - `sha256Hex` は 64 桁 16 進の決定的 mock ダイジェスト（実 SHA-256 ではない）。リクエストヘッダ値は応答へエコーしない。
 - `fetchPayloadLines(executionId, startLine, count)` は mock 側の行データから該当範囲を返し、`count` は 2000 にクランプ、`start` は負値を 0 にクランプ、未知 ID は reject する。
-- **実装状況（2026-12-20〜21 スナップショット）**: 実装済み。フロントエンドテスト 5 ファイル 49 件（`payloadRange.test.ts` 12, `tauri.test.ts` 15, `mockIpc.test.ts` 8, `useRadomeStore.test.ts` 8, `VirtualizedResponseViewer.test.tsx` 6）が pass、本番 bundle はクリーン（`radome-mock-fixture` 不在・`execute_http_request` あり）、実ブラウザ UI レビュー（Playwright / msedge）で mock 経路を検証済み（`UI_REVIEW.md`、AC-10 PASS）。最終回帰・独立監査は未実施。
+- **実装状況（2026-12-20〜21 スナップショット）**: 実装済み。フロントエンドテスト 14 ファイル（`pnpm -C apps/desktop check` 実行）が pass、本番 bundle はクリーン（`radome-mock-fixture` 不在・`execute_http_request` あり）、実ブラウザ UI レビュー（Playwright / msedge）で mock 経路を検証済み（`UI_REVIEW.md`、AC-10 PASS）。最終回帰・独立監査は未実施。
 
 ---
 

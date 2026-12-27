@@ -52,9 +52,11 @@ impl FolderAuthConfig {
         let mut safe_params = BTreeMap::new();
         for (k, v) in &self.params {
             let lower = k.trim().to_ascii_lowercase();
+            let url_like =
+                lower.ends_with("_url") || lower.ends_with("_uri") || lower.ends_with("_endpoint");
             let is_secret_param = FOLDER_AUTH_SECRET_KEYS.contains(&lower.as_str())
                 || lower.contains("secret")
-                || lower.contains("token")
+                || (lower.contains("token") && !url_like)
                 || lower.contains("password");
             if is_secret_param {
                 let allow_vault_key_name = lower.ends_with("_ref");
@@ -170,7 +172,7 @@ pub fn resolve_folder_inheritance(
 
     let mut state = InheritedFolderState::default();
     let mut cur_dir = collections_root;
-    apply_folder_meta_at(&cur_dir, true, &mut state)?;
+    apply_folder_meta_at(&cur_dir, true, &mut state);
 
     if let Some(sub_rel) = folder_rel.strip_prefix("collections/") {
         for segment in sub_rel.split('/').filter(|s| !s.is_empty()) {
@@ -178,7 +180,7 @@ pub fn resolve_folder_inheritance(
             if !cur_dir.is_dir() {
                 break;
             }
-            apply_folder_meta_at(&cur_dir, false, &mut state)?;
+            apply_folder_meta_at(&cur_dir, false, &mut state);
         }
     }
 
@@ -191,14 +193,10 @@ pub fn resolve_folder_inheritance(
     })
 }
 
-fn apply_folder_meta_at(
-    dir: &Path,
-    is_collections_root: bool,
-    state: &mut InheritedFolderState,
-) -> Result<(), CoreError> {
+fn apply_folder_meta_at(dir: &Path, is_collections_root: bool, state: &mut InheritedFolderState) {
     let folder_yaml = dir.join(FOLDER_META_FILENAME);
     let folder_spec = if folder_yaml.is_file() {
-        Some(read_yaml::<FolderSpec>(&folder_yaml)?)
+        read_yaml::<FolderSpec>(&folder_yaml).ok()
     } else {
         None
     };
@@ -229,7 +227,6 @@ fn apply_folder_meta_at(
     {
         state.folder_chain.push(dir_name.to_owned());
     }
-    Ok(())
 }
 
 #[derive(Clone, Default)]
@@ -269,7 +266,7 @@ fn walk_collection_dir(
     out: &mut Vec<LoadedWorkspaceRequest>,
 ) -> Result<(), CoreError> {
     let mut state = parent_state.clone();
-    apply_folder_meta_at(dir, is_collections_root, &mut state)?;
+    apply_folder_meta_at(dir, is_collections_root, &mut state);
 
     let folder_rel = dir
         .strip_prefix(workspace_root)
@@ -294,7 +291,7 @@ fn walk_collection_dir(
         if file_type.is_dir() {
             let sub_meta = path.join(FOLDER_META_FILENAME);
             let sub_sort = if sub_meta.is_file() {
-                read_yaml::<FolderSpec>(&sub_meta)?.sort_order
+                read_yaml::<FolderSpec>(&sub_meta).map_or(0, |m| m.sort_order)
             } else {
                 0
             };
@@ -304,7 +301,9 @@ fn walk_collection_dir(
                 .strip_prefix(workspace_root)
                 .map_err(|_| CoreError::InvalidPath(path.to_string_lossy().into_owned()))?;
             let rel_path = normalize_posix_rel_path(rel)?;
-            let mut request: RequestSpec = read_yaml(&path)?;
+            let Ok(mut request) = read_yaml::<RequestSpec>(&path) else {
+                continue;
+            };
             let own_headers = request
                 .http
                 .as_ref()
@@ -509,5 +508,57 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let loaded = load_workspace_requests(dir.path()).unwrap();
         assert_eq!(loaded, Vec::<LoadedWorkspaceRequest>::new());
+    }
+
+    #[test]
+    fn folder_auth_sanitization_keeps_token_urls_but_drops_raw_secrets() {
+        let config = FolderAuthConfig {
+            scheme: " OAuth2 ".to_owned(),
+            params: BTreeMap::from([
+                (
+                    "token_url".to_owned(),
+                    "https://auth.example/token".to_owned(),
+                ),
+                (
+                    "oauth_token_url".to_owned(),
+                    "https://auth.example/token2".to_owned(),
+                ),
+                ("token".to_owned(), "raw-secret-value".to_owned()),
+                ("access_token".to_owned(), "{{ secret.ACCESS }}".to_owned()),
+                ("client_secret".to_owned(), "raw-client".to_owned()),
+            ]),
+        };
+        let sanitized = config.sanitized_for_persistence();
+        assert_eq!(sanitized.scheme, "oauth2");
+        assert_eq!(
+            sanitized.params.get("token_url").map(String::as_str),
+            Some("https://auth.example/token")
+        );
+        assert_eq!(
+            sanitized.params.get("oauth_token_url").map(String::as_str),
+            Some("https://auth.example/token2")
+        );
+        assert_eq!(
+            sanitized.params.get("access_token").map(String::as_str),
+            Some("{{ secret.ACCESS }}")
+        );
+        assert!(!sanitized.params.contains_key("token"));
+        assert!(!sanitized.params.contains_key("client_secret"));
+    }
+
+    #[test]
+    fn corrupted_folder_or_request_yaml_does_not_abort_loading_valid_requests() {
+        let dir = tempfile::tempdir().unwrap();
+        init_workspace_dir(dir.path(), "Resilient Tree").unwrap();
+        let good_dir = dir.path().join("collections").join("good");
+        fs::create_dir_all(&good_dir).unwrap();
+        fs::write(good_dir.join(FOLDER_META_FILENAME), ":::not valid yaml[[[").unwrap();
+        fs::write(good_dir.join("broken.req.yaml"), ":::bad: [yaml").unwrap();
+        let ok_req = RequestSpec::new_http("Healthy", "GET", "https://api.test/ok");
+        write_yaml_lf(&good_dir.join("healthy.req.yaml"), &ok_req).unwrap();
+
+        let loaded = load_workspace_requests(dir.path()).unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].request.name, "Healthy");
     }
 }
